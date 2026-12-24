@@ -130,9 +130,10 @@ typedef struct _OHF_ADAPTER {
     NDIS_HANDLE FilterHandle;       /* handle del módulo NDIS */
 
     volatile LONG State;            /* OHFILTER_STATE_* */
-    volatile LONG PausePending;     /* 1 si Pause devolvió PENDING */
+    volatile LONG PausePending;     /* 1 mientras Pause espera drenaje */
     volatile LONG RefCount;
     KEVENT RundownEvent;            /* se señaliza al llegar a 0 refs */
+    KEVENT PauseEvent;              /* Pause síncrono: sin NBLs en vuelo */
 
     /* NBLs pasados a otra capa y aún no completados/devueltos.
      * Pause no puede completarse mientras sean > 0. */
@@ -343,20 +344,16 @@ static VOID OhfCountChain(PNET_BUFFER_LIST Chain,
     }
 }
 
-/* Si hay un Pause pendiente y ya no queda ningún NBL en vuelo,
- * transiciona Pausing -> Paused (una sola vez, vía CAS) y completa
- * el pause. Se llama desde SendComplete, ReturnNetBufferLists, las
- * rutas de compleción inmediata de Send/Receive cuando no estamos
- * Running, y desde el propio Pause.
+/* Pause SÍNCRONO (patrón del sample ndislwf de Microsoft y de los
+ * LWF de producción): OhfPause espera en PauseEvent a que los
+ * pendientes lleguen a cero y devuelve SUCCESS; nunca PENDING ni
+ * NdisFPauseComplete, así no existe la ventana de completar un
+ * pause antes de que NDIS sepa que es asíncrono.
  *
- * Nota de carrera conocida y aceptada: si el último pendiente se
- * completa en otra CPU mientras Pause aún no ha devuelto
- * NDIS_STATUS_PENDING, NdisFPauseComplete puede llamarse justo antes
- * de ese retorno. El CAS garantiza que se llama exactamente una vez
- * y Pause devuelve PENDING en ese caso, que es el emparejamiento que
- * espera NDIS; el sample oficial de Microsoft tiene la misma ventana
- * sin CAS. No hay forma de cerrarla del todo sin cooperación de
- * NDIS, porque el retorno de Pause no es un evento observable. */
+ * Esta función solo despierta a OhfPause cuando el último NBL en
+ * vuelo se completa. Se llama desde SendComplete,
+ * ReturnNetBufferLists y las rutas de compleción inmediata de
+ * Send/Receive. Seguro a DISPATCH_LEVEL (KeSetEvent lo es). */
 static VOID OhfMaybeCompletePause(OHF_ADAPTER *Adapter)
 {
     if (OhfAtomicRead(&Adapter->State) != OHFILTER_STATE_PAUSING) {
@@ -369,13 +366,7 @@ static VOID OhfMaybeCompletePause(OHF_ADAPTER *Adapter)
         OhfAtomicRead(&Adapter->OutstandingReceives) != 0) {
         return;
     }
-    if (InterlockedCompareExchange(&Adapter->State,
-                                   OHFILTER_STATE_PAUSED,
-                                   OHFILTER_STATE_PAUSING) ==
-        OHFILTER_STATE_PAUSING) {
-        InterlockedExchange(&Adapter->PausePending, 0);
-        NdisFPauseComplete(Adapter->FilterHandle);
-    }
+    KeSetEvent(&Adapter->PauseEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* Copia un NDIS_STRING a un buffer fijo con NUL final, truncando si
@@ -444,6 +435,7 @@ static NDIS_STATUS OhfAttach(NDIS_HANDLE NdisFilterHandle,
     Adapter->State = OHFILTER_STATE_PAUSED; /* hasta el primer Restart */
     Adapter->RefCount = 1;                  /* referencia del módulo */
     KeInitializeEvent(&Adapter->RundownEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Adapter->PauseEvent, NotificationEvent, FALSE);
 
     OhfCopyName(Adapter->Name, OHFILTER_NAME_CHARS,
                 AttachParameters->BaseMiniportName);
@@ -543,13 +535,19 @@ static NDIS_STATUS OhfRestart(NDIS_HANDLE FilterModuleContext,
     return NDIS_STATUS_SUCCESS;
 }
 
-/* Pause: cerramos la puerta a nuevos envíos/recepciones (los handlers
- * de datos comprueban State y completan/devuelven de inmediato si no
- * estamos Running) y esperamos a que los NBLs ya pasados a otra capa
- * se completen. Si no hay ninguno, éxito inmediato; si los hay,
- * PENDING y OhfMaybeCompletePause llamará a NdisFPauseComplete
- * cuando el último se complete. Nunca retenemos NBLs propios, así
- * que no hay nada más que drenar. */
+/* Pause SÍNCRONO: cerramos la puerta a nuevos envíos/recepciones
+ * (los handlers de datos comprueban State y completan/devuelven de
+ * inmediato si no estamos Running) y esperamos aquí, a PASSIVE_LEVEL,
+ * a que los NBLs ya pasados a otra capa se completen. Devolvemos
+ * SUCCESS solo con los contadores a cero; nunca PENDING.
+ *
+ * Orden anti-carrera: se limpia el evento y se marca PausePending
+ * ANTES de publicar PAUSING y de leer los pendientes. Un handler de
+ * datos que incrementó pendientes antes de ver PAUSING completará su
+ * NBL y llamará a OhfMaybeCompletePause, que señaliza el evento; uno
+ * que llegue después ve PAUSING y completa/devuelve de inmediato sin
+ * dejar pendientes. El bucle re-comprueba los contadores tras cada
+ * despertar, así una señalización espuria o anticipada no basta. */
 static NDIS_STATUS OhfPause(NDIS_HANDLE FilterModuleContext,
                             PNDIS_FILTER_PAUSE_PARAMETERS PauseParameters)
 {
@@ -557,22 +555,20 @@ static NDIS_STATUS OhfPause(NDIS_HANDLE FilterModuleContext,
 
     UNREFERENCED_PARAMETER(PauseParameters);
 
+    KeClearEvent(&Adapter->PauseEvent);
+    InterlockedExchange(&Adapter->PausePending, 1);
     InterlockedExchange(&Adapter->State, OHFILTER_STATE_PAUSING);
 
-    if (OhfAtomicRead(&Adapter->OutstandingSends) == 0 &&
-        OhfAtomicRead(&Adapter->OutstandingReceives) == 0 &&
-        InterlockedCompareExchange(&Adapter->State,
-                                   OHFILTER_STATE_PAUSED,
-                                   OHFILTER_STATE_PAUSING) ==
-            OHFILTER_STATE_PAUSING) {
-        return NDIS_STATUS_SUCCESS;
+    while (OhfAtomicRead(&Adapter->OutstandingSends) != 0 ||
+           OhfAtomicRead(&Adapter->OutstandingReceives) != 0) {
+        KeWaitForSingleObject(&Adapter->PauseEvent, Executive,
+                              KernelMode, FALSE, NULL);
+        KeClearEvent(&Adapter->PauseEvent);
     }
 
-    InterlockedExchange(&Adapter->PausePending, 1);
-    /* Por si el último pendiente se completó entre la comprobación
-     * anterior y marcar PausePending. */
-    OhfMaybeCompletePause(Adapter);
-    return NDIS_STATUS_PENDING;
+    InterlockedExchange(&Adapter->PausePending, 0);
+    InterlockedExchange(&Adapter->State, OHFILTER_STATE_PAUSED);
+    return NDIS_STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -638,6 +634,9 @@ static VOID OhfSendNetBufferListsComplete(NDIS_HANDLE FilterModuleContext,
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
     ULONG ChainCount = 0;
 
+    if (NetBufferLists == NULL) {
+        return;
+    }
     OhfCountChain(NetBufferLists, &ChainCount, NULL, NULL);
 
     /* Primero pasar hacia arriba, después descontar: si descontáramos
@@ -685,22 +684,39 @@ static VOID OhfReceiveNetBufferLists(NDIS_HANDLE FilterModuleContext,
     if (OhfAtomicRead(&Adapter->State) == OHFILTER_STATE_RUNNING) {
         InterlockedAdd64(&Adapter->RxPackets, (LONG64)Packets);
         InterlockedAdd64(&Adapter->RxBytes, (LONG64)Bytes);
-        /* Con NDIS_RECEIVE_FLAGS_RESOURCES la capa superior devuelve
-         * los NBLs síncronamente dentro de esta llamada; nuestro
-         * handler de Return descontará los pendientes de forma
-         * reentrante y el balance sigue siendo correcto. */
         NdisFIndicateReceiveNetBufferLists(Adapter->FilterHandle,
                                            NetBufferLists, PortNumber,
                                            NumberOfNetBufferLists,
                                            ReceiveFlags);
-    } else {
-        ULONG ReturnFlags = 0;
-
-        if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
-            ReturnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+        /* RESOURCES (NDIS_TEST_RECEIVE_CANNOT_PEND): NDIS NO llamará
+         * a nuestro FilterReturnNetBufferLists; la propiedad de los
+         * NBLs volvió al retornar la indicación. Hay que descontar
+         * aquí los pendientes, o el contador se fuga y el siguiente
+         * Pause nunca drena (causa probable del BSOD al enlazar:
+         * Pause colgado + RX en Pausing). Patrón TrackReceives del
+         * sample de Microsoft. Sin RESOURCES, descuenta Return. */
+        if (NDIS_TEST_RECEIVE_CANNOT_PEND(ReceiveFlags)) {
+            InterlockedAdd(&Adapter->OutstandingReceives,
+                           -(LONG)ChainCount);
+            OhfMaybeCompletePause(Adapter);
         }
-        NdisFReturnNetBufferLists(Adapter->FilterHandle, NetBufferLists,
-                                  ReturnFlags);
+    } else {
+        /* No Running (Pausing/Paused): descartamos devolviendo los
+         * NBLs al miniport, SALVO con RESOURCES: en ese caso el
+         * contrato NDIS prohíbe NdisFReturnNetBufferLists (la
+         * propiedad vuelve sola al retornar este handler) y llamarlo
+         * es una doble devolución que corrompe las listas del
+         * miniport -> BSOD. Con RESOURCES: no tocar los NBLs, solo
+         * descontar nuestro pendiente y retornar. */
+        if (NDIS_TEST_RECEIVE_CAN_PEND(ReceiveFlags)) {
+            ULONG ReturnFlags = 0;
+
+            if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
+                ReturnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+            }
+            NdisFReturnNetBufferLists(Adapter->FilterHandle,
+                                      NetBufferLists, ReturnFlags);
+        }
         InterlockedAdd(&Adapter->OutstandingReceives, -(LONG)ChainCount);
         OhfMaybeCompletePause(Adapter);
     }
@@ -713,6 +729,9 @@ static VOID OhfReturnNetBufferLists(NDIS_HANDLE FilterModuleContext,
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
     ULONG ChainCount = 0;
 
+    if (NetBufferLists == NULL) {
+        return;
+    }
     OhfCountChain(NetBufferLists, &ChainCount, NULL, NULL);
 
     /* Mismo orden que en SendComplete: primero devolver hacia abajo,

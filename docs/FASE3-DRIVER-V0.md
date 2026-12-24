@@ -653,3 +653,43 @@ Etapas 4-6 auditadas sin cambios: symlink
 `\DosDevices\OpenHotspotFilter` → `\Device\OpenHotspotFilter`,
 características NDIS 6.30 rev. 2 con handlers completos y
 `NdisFRegisterFilterDriver` con rollback en orden inverso.
+
+### Corrección 10 (2026-12-24, BSOD al instalar/enlazar: RESOURCES en RX)
+
+Al instalar el paquete con `IoCreateDeviceSecure` en el MiniOS 19045
+de Leo hubo pantallazo azul al enlazar. Sin minidump ni stop code
+(el servicio ni siquiera quedó instalado), la auditoría
+(`analysis/OHFILTER-BSOD-AUDIT.md`, contraste clean-room con
+Connectify en `analysis/CONNECTIFY-DRIVER.md`) señala un bug clásico
+RESOURCES en `OhfReceiveNetBufferLists`, dos manifestaciones:
+
+1. No-Running: se llamaba a `NdisFReturnNetBufferLists` sin mirar
+   `NDIS_RECEIVE_FLAGS_RESOURCES`. Con RESOURCES el contrato NDIS
+   prohíbe Return (la propiedad vuelve al retornar el handler):
+   doble devolución → corrupción de las listas del miniport → BSOD.
+2. Running: se incrementaba `OutstandingReceives` y se indicaba con
+   los flags verbatim, pero con RESOURCES NDIS no llama a
+   `FilterReturnNetBufferLists`: el contador se fugaba, el siguiente
+   Pause (netcfg pausa cada pila al enlazar) quedaba PENDING para
+   siempre y todo RX posterior caía en la rama del punto 1.
+
+Corrección: con `NDIS_TEST_RECEIVE_CANNOT_PEND`, en Running se
+descuentan los pendientes tras retornar
+`NdisFIndicateReceiveNetBufferLists` + `OhfMaybeCompletePause`
+(patrón TrackReceives del sample de Microsoft); en no-Running no se
+tocan los NBLs, solo se descuenta y se retorna. Sin RESOURCES, el
+comportamiento no cambia (descuenta Return / Return explícito).
+
+Además, Pause pasa a ser **síncrono** estilo sample/Connectify:
+`OhfPause` espera en `PauseEvent` a que los contadores lleguen a
+cero y devuelve SUCCESS; nunca PENDING ni `NdisFPauseComplete`
+(elimina la ventana de completar antes de retornar PENDING).
+`OhfMaybeCompletePause` solo señaliza el evento. Send/SendComplete/
+Return revisados por simetría: no hay equivalente RESOURCES en
+send (SendComplete siempre llega); añadidas guardas NULL en
+SendComplete y Return.
+
+Pendiente: push (dispara Actions), firmar/empaquetar en VM,
+reinstalar con tráfico vivo y forzar ciclos pause/restart. Si el
+BSOD persiste: build sin OID de MAC, ethernet-only vs wlan-only,
+Driver Verifier sobre ohfilter.
