@@ -1,0 +1,125 @@
+<Window x:Class="OpenHotspot.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Open Hotspot"
+        Width="560" Height="720" MinWidth="480" MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Background="#F7FAFA">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Cabecera -->
+        <Border Grid.Row="0" Background="{StaticResource HeaderBrush}" Padding="22,16">
+            <StackPanel>
+                <TextBlock Text="Open Hotspot" FontSize="24" FontWeight="SemiBold" Foreground="White" />
+                <TextBlock Text="Comparte tu conexión creando una red Wi-Fi propia."
+                           FontSize="13" Foreground="#B9D2D2" Margin="0,2,0,0" />
+            </StackPanel>
+        </Border>
+
+        <!-- Contenido -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="22,18,22,10">
+
+                <Label Content="Nombre de la red (SSID)" Target="{Binding ElementName=SsidBox}" />
+                <TextBox x:Name="SsidBox" MaxLength="32" />
+
+                <Label Content="Clave" Margin="0,14,0,0" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid Grid.Column="0">
+                        <PasswordBox x:Name="PasswordBox" />
+                        <TextBox x:Name="PasswordTextBox" Visibility="Collapsed" />
+                    </Grid>
+                    <Button x:Name="GenerateButton" Grid.Column="1" Content="Generar"
+                            Style="{StaticResource SecondaryButton}" Margin="8,0,0,0"
+                            Click="GenerateButton_Click" />
+                </Grid>
+                <CheckBox x:Name="ShowPasswordCheck" Content="Mostrar clave"
+                          Margin="0,6,0,0" Foreground="{StaticResource MutedBrush}"
+                          Checked="ShowPasswordCheck_Changed" Unchecked="ShowPasswordCheck_Changed" />
+
+                <Label Content="Conexión a compartir" Margin="0,14,0,0"
+                       Target="{Binding ElementName=UpstreamCombo}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="UpstreamCombo" Grid.Column="0"
+                              SelectionChanged="UpstreamCombo_SelectionChanged" />
+                    <Button x:Name="RefreshButton" Grid.Column="1" Content="Actualizar"
+                            Style="{StaticResource SecondaryButton}" Margin="8,0,0,0"
+                            Click="RefreshButton_Click" />
+                </Grid>
+
+                <CheckBox x:Name="AutoStartCheck"
+                          Content="Iniciar el hotspot automáticamente al abrir la aplicación"
+                          Margin="0,14,0,0" Foreground="{StaticResource MutedBrush}" />
+
+                <Button x:Name="ToggleButton" Content="Iniciar hotspot"
+                        Style="{StaticResource PrimaryButton}" Margin="0,18,0,0"
+                        Click="ToggleButton_Click" />
+
+                <!-- Estado -->
+                <Border Background="White" BorderBrush="{StaticResource BorderBrush}"
+                        BorderThickness="1" CornerRadius="6" Padding="14,10" Margin="0,16,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StateDot" Width="12" Height="12" Fill="#8A9A9D"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="StateText" Text="Detenido" FontSize="15"
+                                   FontWeight="SemiBold" Foreground="#22383D"
+                                   Margin="10,0,0,0" VerticalAlignment="Center"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Avisos y errores -->
+                <Border Background="{StaticResource NoticeBrush}"
+                        BorderBrush="{StaticResource NoticeBorderBrush}"
+                        BorderThickness="1" CornerRadius="6" Padding="14,10" Margin="0,12,0,0">
+                    <StackPanel>
+                        <TextBlock Text="Avisos" FontWeight="SemiBold" Foreground="#6B5510" />
+                        <TextBlock x:Name="NoticeText" Text="Sin avisos." Margin="0,4,0,0"
+                                   Foreground="#4A3D10" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Clientes -->
+                <TextBlock x:Name="ClientsTitle" Text="Clientes conectados (0)"
+                           FontWeight="SemiBold" Foreground="#22383D" Margin="0,18,0,6" />
+                <ListView x:Name="ClientsList" Height="132" BorderBrush="{StaticResource BorderBrush}">
+                    <ListView.View>
+                        <GridView>
+                            <GridViewColumn Header="MAC" Width="150"
+                                            DisplayMemberBinding="{Binding Mac}" />
+                            <GridViewColumn Header="IP" Width="120"
+                                            DisplayMemberBinding="{Binding Ip}" />
+                            <GridViewColumn Header="Nombre" Width="110"
+                                            DisplayMemberBinding="{Binding Name}" />
+                            <GridViewColumn Header="Desde" Width="130"
+                                            DisplayMemberBinding="{Binding Since}" />
+                        </GridView>
+                    </ListView.View>
+                </ListView>
+
+                <TextBlock Text="Código QR para unirse a la red: pendiente en esta versión."
+                           FontSize="12" Foreground="{StaticResource MutedBrush}" Margin="0,12,0,0" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Pie: ubicación del registro -->
+        <Border Grid.Row="2" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0"
+                Padding="22,8">
+            <TextBlock x:Name="LogPathText" FontSize="12"
+                       Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+        </Border>
+    </Grid>
+</Window>

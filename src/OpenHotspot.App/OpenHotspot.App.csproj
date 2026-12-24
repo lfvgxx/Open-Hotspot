@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>OpenHotspot</AssemblyName>
+    <RootNamespace>OpenHotspot.App</RootNamespace>
+    <!-- Temporal (fase 1): la app pide elevación porque el motor configura
+         ICS/Wi-Fi Direct directamente. El refinamiento posterior es un
+         servicio de Windows + IPC, para que la interfaz corra sin admin.
+         Ver README.md de esta carpeta. -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OpenHotspot.Core\OpenHotspot.Core.csproj" />
+  </ItemGroup>
+
+</Project>

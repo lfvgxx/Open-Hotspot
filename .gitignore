@@ -1,0 +1,31 @@
+# .NET
+bin/
+obj/
+out/
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+TestResults/
+*.trx
+coverage*.xml
+artifacts/
+
+# NuGet
+*.nupkg
+packages/
+
+# Salidas de scripts locales
+scripts/inventario-*.txt
+logs/
+*.log
+
+# Sistema / editores
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp

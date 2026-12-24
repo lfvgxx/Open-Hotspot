@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ohctl</AssemblyName>
+    <RootNamespace>OpenHotspot.Cli</RootNamespace>
+    <!-- Sin manifiesto de administrador a propósito: ohctl debe poder
+         ejecutarse sin elevar para status/clients/help. start/stop lo
+         comprueban en tiempo de ejecución y el motor lanza un error
+         accionable si falta elevación. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OpenHotspot.Core\OpenHotspot.Core.csproj" />
+  </ItemGroup>
+
+</Project>
