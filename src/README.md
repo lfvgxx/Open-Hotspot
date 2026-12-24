@@ -18,6 +18,10 @@ Código de la aplicación (fase 1 en adelante), según la arquitectura de
 - `OpenHotspot.Cli/` — `ohctl`: `start`, `stop`, `status`, `clients`,
   `diagnostics`, `rename`, `qr`, `mode`, `dns`, `leases`, `reserve`,
   `unreserve` por IPC con fallback directo.
+- `OpenHotspot.FilterCtl/` — `ohfilterctl`: `version`, `counters`
+  (`--watch N` con tasas) y `reset` contra el driver NDIS propio
+  `ohfilter.sys` (fase 3 v0 pass-through) por IOCTL. Ver
+  [../docs/FASE3-DRIVER-V0.md](../docs/FASE3-DRIVER-V0.md).
 
 Modo «red propia» experimental (WinNAT + DHCP/DNS propios):
 [../docs/FASE-RED-PROPIA.md](../docs/FASE-RED-PROPIA.md). Guía de

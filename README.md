@@ -28,7 +28,23 @@ detrás de un selector de modo; ICS sigue siendo el modo estable por
 defecto. Requiere Hyper-V (proveedor NetNat) y pasar las puertas de
 prueba del spike D en el PC real. Guía en
 [docs/FASE-RED-PROPIA.md](docs/FASE-RED-PROPIA.md); investigación en
-[docs/SPIKE-D.md](docs/SPIKE-D.md).
+[docs/SPIKE-D.md](docs/SPIKE-D.md). Ojo: el PC de Leo corre MiniOS
+(Windows 10 Pro 19045 recortado, sin Hyper-V ni WinNAT), así que en
+ese PC el modo WinNAT no puede arrancar y la vía de la red propia es
+el driver de la fase 3.
+
+**Fase 3 v0 en curso — driver NDIS propio pass-through.** Como los
+productos comerciales de hotspot, Open Hotspot tendrá su propio
+driver de filtro (`ohfilter.sys`, clean-room) para hacer el NAT sin
+depender de ICS ni de WinNAT. La v0 solo cuenta paquetes/bytes por
+adaptador y expone IOCTLs de versión/contadores/reset: no modifica
+el tráfico, no hace NAT todavía y no toca el modo ICS. Incluye la
+herramienta de prueba `ohfilterctl` y scripts idempotentes de
+comprobar/instalar/desinstalar (test-signing + reinicio, Secure Boot
+desactivado, fotos de red antes/después). Guía, riesgos y prueba
+con puertas en [docs/FASE3-DRIVER-V0.md](docs/FASE3-DRIVER-V0.md).
+Pendiente: probar la v0 en el PC de Leo; después, captura a
+user-mode, NAT en el driver e integración con DHCP/DNS propios.
 
 - [x] Plan completo por fases: [docs/PLAN.md](docs/PLAN.md)
 - [x] Fase 0: spikes A (AP), B (ICS) y C (inventario) — ver
@@ -50,7 +66,13 @@ prueba del spike D en el PC real. Guía en
       experimental sobre WinNAT (spike D: ICS solo-NAT no soportado).
       Pendiente: prueba con puertas en el PC de Leo
       (docs/FASE-RED-PROPIA.md)
-- [ ] Fase 3: driver NDIS propio (NAT/firewall/límites por cliente)
+- [ ] Fase 3 v0: driver NDIS propio pass-through (`ohfilter.sys`,
+      solo contadores + IOCTLs), `ohfilterctl` y scripts de
+      instalación — guía en
+      [docs/FASE3-DRIVER-V0.md](docs/FASE3-DRIVER-V0.md). Pendiente:
+      prueba con puertas en el PC de Leo
+- [ ] Fase 3 completa: NAT en el driver, integración DHCP/DNS
+      propios, firewall/límites por cliente y firma real
 
 ## Estructura
 
@@ -62,14 +84,18 @@ Open Hotspot/
 │  ├─ OpenHotspot.Core/       motor, IPC, DPAPI, clientes, QR, diagnóstico
 │  ├─ OpenHotspot.Service/    servicio Windows (motor elevado + pipe IPC)
 │  ├─ OpenHotspot.App/        ventana WPF
-│  └─ OpenHotspot.Cli/        ohctl: start/stop/status/clients/diagnostics/rename/qr
+│  ├─ OpenHotspot.Cli/        ohctl: start/stop/status/clients/diagnostics/rename/qr
+│  └─ OpenHotspot.FilterCtl/  ohfilterctl: version/counters/reset del driver
+├─ driver/
+│  └─ ohfilter/               ohfilter.sys (filtro NDIS v0) + INF + contrato IOCTL
 ├─ spikes/
 │  ├─ SpikeA-WiFiDirect/      AP Wi-Fi Direct legacy en consola C#
 │  └─ SpikeB-Ics/             compartir internet con ICS (INetSharingManager)
 ├─ scripts/
 │  ├─ instalar-servicio.ps1    instala/actualiza el servicio (idempotente)
 │  ├─ desinstalar-servicio.ps1 para y borra el servicio (no borra ajustes)
-│  └─ inventario-adaptador.ps1  inventario de red/Wi-Fi (solo lectura)
+│  ├─ inventario-adaptador.ps1  inventario de red/Wi-Fi (solo lectura)
+│  └─ driver/                  comprobar/instalar/desinstalar ohfilter.sys
 └─ docs/
    ├─ PLAN.md                 plan completo por fases
    ├─ FASE0.md                guía de la fase 0
@@ -78,6 +104,7 @@ Open Hotspot/
    ├─ FASE2-BLOQUE1.md        detalle técnico servicio/IPC/DPAPI/QR
    ├─ SPIKE-D.md              investigación: ICS solo-NAT vs WinNAT
    ├─ FASE-RED-PROPIA.md      modo red propia experimental (WinNAT+DHCP/DNS)
+   ├─ FASE3-DRIVER-V0.md      driver propio v0: riesgos, instalación y prueba
    └─ decisiones.md           resultados y decisiones de los spikes
 ```
 

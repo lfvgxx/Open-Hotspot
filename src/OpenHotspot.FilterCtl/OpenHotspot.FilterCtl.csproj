@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      OpenHotspot.FilterCtl: ohfilterctl, herramienta de prueba en modo
+      usuario para el driver NDIS propio ohfilter.sys (fase 3 v0,
+      pass-through: solo cuenta paquetes/bytes por adaptador).
+      - net10.0-windows10.0.19041.0, x64, sin paquetes NuGet: habla con
+        el driver por P/Invoke a CreateFile/DeviceIoControl (kernel32).
+      - Sin manifiesto de administrador a propósito: si el ACL del
+        dispositivo exige administradores, la herramienta lo detecta
+        (ERROR_ACCESS_DENIED) y explica que hay que abrir PowerShell
+        como administrador, en vez de elevar en silencio.
+      - Contrato IOCTL compartido con el driver: ver Contract.cs y
+        docs/FASE3-DRIVER-V0.md (debe coincidir con
+        driver/ohfilter/ohfilter_ioctl.h).
+    -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ohfilterctl</AssemblyName>
+    <RootNamespace>OpenHotspot.FilterCtl</RootNamespace>
+    <Version>0.1.0</Version>
+    <InformationalVersion>0.1.0-fase3-v0</InformationalVersion>
+  </PropertyGroup>
+
+</Project>

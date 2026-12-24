@@ -1,5 +1,8 @@
 # Build de Open Hotspot: compila la solucion completa en Release
-# (Core + App WPF + CLI ohctl + servicio Windows + spikes de la fase 0).
+# (Core + App WPF + CLI ohctl + servicio Windows + ohfilterctl de la
+# fase 3 v0 + spikes de la fase 0). El driver ohfilter.sys no se
+# compila aqui: es codigo C en driver\ohfilter\ (ver
+# docs\FASE3-DRIVER-V0.md).
 #
 # Uso (desde la raiz del proyecto):
 #   powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -57,8 +60,9 @@ if ($LASTEXITCODE -ne 0) {
 $app = Join-Path $raiz "src\OpenHotspot.App\bin\Release\$tfm\OpenHotspot.exe"
 $cli = Join-Path $raiz "src\OpenHotspot.Cli\bin\Release\$tfm\ohctl.exe"
 $servicio = Join-Path $raiz "src\OpenHotspot.Service\bin\Release\$tfm\OpenHotspot.Service.exe"
+$filterctl = Join-Path $raiz "src\OpenHotspot.FilterCtl\bin\Release\$tfm\ohfilterctl.exe"
 
-foreach ($exe in @($app, $cli, $servicio)) {
+foreach ($exe in @($app, $cli, $servicio, $filterctl)) {
     if (-not (Test-Path $exe)) {
         Write-Host "ERROR: la compilacion dijo OK pero no aparece $exe"
         exit 1
@@ -70,6 +74,7 @@ Write-Host 'Compilacion correcta.'
 Write-Host "App (WPF) : $app"
 Write-Host "CLI       : $cli"
 Write-Host "Servicio  : $servicio"
+Write-Host "ohfilterctl: $filterctl (prueba del driver fase 3 v0; ver docs\FASE3-DRIVER-V0.md)"
 Write-Host ''
 Write-Host 'Para probar la fase 2 (servicio + app/CLI por IPC):'
 Write-Host '  1. Instala el servicio (PowerShell como administrador, desde la raiz):'
