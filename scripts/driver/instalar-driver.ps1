@@ -358,6 +358,26 @@ try {
     $consulta = & netcfg.exe -q nt_ohfilter 2>&1
     if ($LASTEXITCODE -eq 0) { $yaInstalado = $true }
 } catch { }
+if ($yaInstalado -and -not (Obtener-ServicioDriver)) {
+    # Instalacion a medias: el componente consta en netcfg pero Windows
+    # no creo el servicio del driver (pasa si una primera pasada registro
+    # el componente y el .sys no pudo cargar). Darlo por bueno dejaba el
+    # driver sin cargar para siempre, asi que se desinstala el componente
+    # y se sigue con una instalacion limpia en esta misma pasada.
+    Write-Host 'El componente nt_ohfilter consta instalado pero no existe el'
+    Write-Host 'servicio OpenHotspotFilter: es una instalacion a medias.'
+    Write-Host 'Se desinstala el componente y se reinstala limpio ahora.'
+    if ($PSCmdlet.ShouldProcess('nt_ohfilter', 'netcfg -u nt_ohfilter (reparar instalacion a medias)')) {
+        $salidaDes = & netcfg.exe -v -u nt_ohfilter 2>&1
+        $codigoDes = $LASTEXITCODE
+        $salidaDes | ForEach-Object { Write-Host "  $_" }
+        if ($codigoDes -ne 0) {
+            Salir-ConError ("netcfg -u fallo (codigo $codigoDes) al reparar la instalacion a medias. " +
+                'Reinicia Windows y repite; si sigue fallando, pasa esta salida completa.')
+        }
+        $yaInstalado = $false
+    }
+}
 if ($yaInstalado) {
     Write-Host 'El componente nt_ohfilter ya estaba instalado (idempotente: no se reinstala).'
     Write-Host 'Para actualizar el .sys, desinstala primero con desinstalar-driver.ps1 y repite.'
@@ -410,6 +430,30 @@ if ($ctl) {
     $codigoCtl = $LASTEXITCODE
     $salidaVersion | ForEach-Object { Write-Host "    $_" }
     if ($codigoCtl -ne 0 -and -not $WhatIfPreference) {
+        # Diagnostico automatico: que la salida ya traiga la causa probable
+        # (firma/catalogo/enlace) sin pedir comandos extra a mano.
+        Write-Host ''
+        Write-Host 'Diagnostico automatico (eventos del sistema sobre ohfilter):'
+        try {
+            $eventos = Get-WinEvent -LogName System -MaxEvents 300 -ErrorAction Stop |
+                Where-Object { $_.Message -match 'ohfilter' } | Select-Object -First 5
+            if ($eventos) {
+                $eventos | ForEach-Object {
+                    Write-Host ("  [{0}] Id {1}: {2}" -f $_.TimeCreated, $_.Id, ($_.Message -replace '\s+', ' '))
+                }
+            } else {
+                Write-Host '  (sin eventos recientes que mencionen ohfilter)'
+            }
+        } catch {
+            Write-Host '  (no se pudo leer el registro de eventos)'
+        }
+        Write-Host 'Enlaces del filtro a adaptadores:'
+        try {
+            Get-NetAdapterBinding -ComponentID nt_ohfilter -ErrorAction Stop |
+                ForEach-Object { Write-Host ("  {0}: Enabled={1}" -f $_.Name, $_.Enabled) }
+        } catch {
+            Write-Host '  (sin enlaces o no se pudieron consultar)'
+        }
         Salir-ConError ('el dispositivo \\.\OpenHotspotFilter no responde tras instalar. ' +
             'Comprueba test-signing + reinicio, Secure Boot y el servicio (sc.exe query OpenHotspotFilter). ' +
             'Si la red sigue viva, puedes revertir con desinstalar-driver.ps1 y pasar esta salida completa.')
