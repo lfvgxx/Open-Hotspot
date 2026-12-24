@@ -304,22 +304,30 @@ guía es la primera validación real.
   `8bc86e8dcf131047a4aa095ec00a53e0f1d3878201ec2843d4d0bfd6b365337c`.
 - `ohfilter.cat`: generado y firmado con el mismo certificado por
   `driver/tools/make-cat.py`, implementación propia del formato de
-  catálogo (PKCS#7 `CatalogList` SHA-256) contrastada campo a campo
-  contra un catálogo oficial de los kits WDK (`delta.cat`): misma
-  cabecera, atributos de miembro (`File`, GUID de tipo de sujeto,
-  `SpcIndirectDataContent` con el hash Authenticode del `.sys` y el
-  SHA-256 del INF) y atributo `OSAttr 2:10.0`; sin page hashes de PE
-  (opcionales). Validado estructuralmente y con verificación de
-  hashes/firma en Linux; **confianza media**: el formato no tiene
-  especificación pública completa, así que Windows podría rechazarlo
-  aunque la estructura sea fiel al ejemplo oficial.
+  catálogo (PKCS#7 `CatalogList`) contrastada campo a campo contra un
+  catálogo oficial de los kits WDK (`delta.cat`): misma cabecera,
+  atributos de miembro (`File`, GUID de tipo de sujeto,
+  `SpcIndirectDataContent`) y atributo `OSAttr 2:10.0`; sin page
+  hashes de PE (opcionales).
+  **Corrección 2026-12-24 (error 577):** la primera versión solo
+  llevaba entradas SHA-256 y Windows 10 19045 la rechazó al instalar
+  («Driver package INF file hash is not present in catalog file»,
+  0xE000024B; `sc start` ERROR 577, Signer Score Unsigned). Un
+  catálogo versión 2 (MakeCat `CatalogVersion=2`,
+  `HashAlgorithms=SHA256`) lleva **cada archivo dos veces**: entrada
+  SHA-256 y entrada SHA-1 replicada, porque la búsqueda del hash del
+  paquete se hace también en contexto SHA-1. El generador ahora emite
+  ambas (4 miembros: INF y SYS en SHA-256 y SHA-1) y el paquete se
+  regeneró sin tocar `.sys` ni INF. Verificado en Linux: hashes
+  recalculados presentes en ambas entradas, `messageDigest` y firma
+  RSA correctos, ASN.1 comparable al oficial. Pendiente la carga real.
 - Hashes SHA-256 del paquete entregado en `driver/ohfilter/package/`:
 
   | Archivo | Bytes | SHA-256 |
   |---|---:|---|
   | `ohfilter.sys` | 27 104 | `05be54e453650fa79c50937a8f8207c099cbbf6c797c1a669ce56adbe5e044a4` |
   | `ohfilter.inf` | 6 243 | `be437a377a7f5edc2c19962389e4b18e70616ed40699e7db382ce3284c011d7b` |
-  | `ohfilter.cat` | 2 327 | `d18254b1cf4f272d4480138fe4715c334aa8c54254444077b06cb19bb5ef2c16` |
+  | `ohfilter.cat` | 3 010 | `f4b27ee538a193431f0d2753d799d3684a2e4d13bd905b6dd16629d96b5cb220` |
   | `ohfilter.cer` | 850 | `bdec98c5451671d6d0b4f65457dc12c9766a203d064a176e1595f92827ac1573` |
 
 ### Si Windows rechaza el catálogo (plan B)

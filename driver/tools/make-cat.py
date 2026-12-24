@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Genera y firma un catalogo (.cat) SHA-256 de paquete de driver.
+"""Genera y firma un catalogo (.cat) v2 de paquete de driver.
+
+Catalogo version 2: cada archivo lleva DOS entradas de miembro,
+SHA-256 y SHA-1 (replicadas, como hace MakeCat con
+CatalogVersion=2/HashAlgorithms=SHA256). La primera version de este
+generador solo emitia SHA-256 y Windows 10 19045 lo rechazo al
+instalar: "Driver package INF file hash is not present in catalog
+file" (0xE000024B) y ERROR 577 al cargar, porque la busqueda del
+hash del paquete se hace tambien/en contexto SHA-1.
 
 Implementacion original a partir de la estructura publica del formato
 de catalogo de Microsoft (PKCS#7 SignedData con contenido
@@ -78,6 +86,8 @@ def explicit(n, content):
 
 NULL = b'\x05\x00'
 OID_SHA256 = oid([2, 16, 840, 1, 101, 3, 4, 2, 1])
+OID_SHA1 = oid([1, 3, 14, 3, 2, 26])
+HASH_ALGS = {'sha256': OID_SHA256, 'sha1': OID_SHA1}
 OID_RSA = oid([1, 2, 840, 113549, 1, 1, 1])
 OID_SIGNED_DATA = oid([1, 2, 840, 113549, 1, 7, 2])
 OID_CATALOG_LIST = oid([1, 3, 6, 1, 4, 1, 311, 10, 1])
@@ -142,7 +152,7 @@ def cert_issuer_serial(cert_der):
     return issuer, serial
 
 # ---------- hash de miembro ----------
-def pe_authenticode_hash(data):
+def pe_authenticode_hash(data, alg_name='sha256'):
     if data[:2] != b'MZ':
         raise ValueError('not a PE file')
     pe_off = struct.unpack_from('<I', data, 0x3c)[0]
@@ -163,7 +173,7 @@ def pe_authenticode_hash(data):
     cert_entry_off = dirs_off + 4 * 8
     _cert_addr, cert_size = struct.unpack_from('<II', data, cert_entry_off)
     headers_end = opt + opt_size + nsections * 40
-    h = hashlib.sha256()
+    h = hashlib.new(alg_name)
     h.update(data[:checksum_off])
     h.update(data[checksum_off + 4:cert_entry_off])
     h.update(data[cert_entry_off + 8:headers_end])
@@ -182,16 +192,16 @@ def pe_authenticode_hash(data):
         h.update(data[hashed:file_size])
     return h.digest()
 
-def member_hash(path):
+def member_hash(path, alg_name='sha256'):
     data = open(path, 'rb').read()
     if data[:2] == b'MZ':
-        return pe_authenticode_hash(data), True
-    return hashlib.sha256(data).digest(), False
+        return pe_authenticode_hash(data, alg_name), True
+    return hashlib.new(alg_name, data).digest(), False
 
 # ---------- construccion ----------
-def member(path):
+def member(path, alg_name='sha256'):
     name = os.path.basename(path)
-    digest, is_pe = member_hash(path)
+    digest, is_pe = member_hash(path, alg_name)
     reference_tag = octet((digest.hex().upper() + '\0').encode('utf-16-le'))
     guid = GUID_PE if is_pe else GUID_INF
     attr_info = seq(OID_CAT_MEMBER_INFO,
@@ -209,16 +219,17 @@ def member(path):
         # Valor generico tal como aparece para el .inf en delta.cat:
         # [2] { [0] vacio }.
         data_attr = seq(OID_SPC_GENERIC, tlv(0xa2, tlv(0x80, b'')))
-    indirect = seq(data_attr, seq(alg(OID_SHA256), octet(digest)))
+    indirect = seq(data_attr, seq(alg(HASH_ALGS[alg_name]), octet(digest)))
     attr_indirect = seq(OID_SPC_INDIRECT, setof([indirect]))
     return seq(reference_tag, setof([attr_info, attr_file, attr_indirect])), digest
 
 def catalog_list(paths):
     members, digests = [], []
     for p in paths:
-        m, d = member(p)
-        members.append(m)
-        digests.append(d)
+        for alg_name in ('sha256', 'sha1'):
+            m, d = member(p, alg_name)
+            members.append(m)
+            digests.append(d)
     # Identificador del catalogo: 16 bytes derivados de los hashes
     # de miembro (determinista; en catalogos oficiales es un GUID).
     cat_id = hashlib.sha256(b''.join(sorted(digests))).digest()[:16]
@@ -263,11 +274,13 @@ def create(out_path, cert_pem, key_pem, paths):
                       explicit(0, cert_der), setof([signer_info]))
     blob = seq(OID_SIGNED_DATA, explicit(0, signed_data))
     open(out_path, 'wb').write(blob)
-    print(f'catalog: {out_path} bytes={len(blob)} members={len(paths)}')
+    print(f'catalog: {out_path} bytes={len(blob)} members={len(paths) * 2}')
     for p in paths:
-        d, is_pe = member_hash(p)
-        print(f'  {os.path.basename(p)} {"PE-authenticode" if is_pe else "plain"}'
-              f' sha256={d.hex()}')
+        for alg_name in ('sha256', 'sha1'):
+            d, is_pe = member_hash(p, alg_name)
+            print(f'  {os.path.basename(p)}'
+                  f' {"PE-authenticode" if is_pe else "plain"}'
+                  f' {alg_name}={d.hex()}')
 
 def verify(cat_path, cert_pem, paths):
     data = open(cat_path, 'rb').read()
@@ -289,10 +302,11 @@ def verify(cat_path, cert_pem, paths):
         tag = data[parts[0][2]:parts[0][3]].decode('utf-16-le').rstrip('\0')
         member_tags.add(tag)
     for p in paths:
-        d, _is_pe = member_hash(p)
-        present = d.hex().upper() in member_tags
-        print(f'member {os.path.basename(p)} hash present: {present}')
-        ok = ok and present
+        for alg_name in ('sha256', 'sha1'):
+            d, _is_pe = member_hash(p, alg_name)
+            present = d.hex().upper() in member_tags
+            print(f'member {os.path.basename(p)} {alg_name} present: {present}')
+            ok = ok and present
     si_set = children(data, sd[-1][2], sd[-1][3])
     si = children(data, si_set[0][2], si_set[0][3])
     attrs = children(data, si[3][2], si[3][3])
