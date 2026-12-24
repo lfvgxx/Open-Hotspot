@@ -7,9 +7,11 @@
 //   ServiceInstalled  servicio OpenHotspot instalado / corriendo
 //   IcsAvailable      ICS (uso compartido) disponible para este proceso
 //   UpstreamGateway   conexión a compartir con puerta de enlace
-//   SubnetConflict    la upstream no vive en la subred que ICS quiere usar
+//   SubnetConflict    la upstream no vive en la subred de los clientes
 //   IcsInUseElsewhere ICS no está activo en otra conexión ajena
 //   ForeignLwf        sin filtros de red ajenos que bloqueen el NAT
+//   (solo red propia) OwnNetworkMode, WinNatProvider, ForeignNat,
+//                     DefaultRoute, OwnNetworkPorts
 //
 // Nunca lanza: cada problema sale como DiagnosticCheck. Severidad Error =
 // bloqueante (IsBlocking). El aviso de servicio no instalado/corriendo es
@@ -37,14 +39,37 @@ public static class HotspotDiagnostics
     public static IReadOnlyList<DiagnosticCheck> RunAll(
         string? upstreamConnectionName,
         HotspotLogger? logger = null,
-        bool runningInsideService = false)
+        bool runningInsideService = false,
+        HotspotSettings? settings = null)
     {
         HotspotLogger log = logger ?? new HotspotLogger();
+        bool ownMode = settings?.NetworkMode == NetworkMode.OwnNetwork;
         var checks = new List<DiagnosticCheck>
         {
             CheckWifiAdapter(),
             CheckService(runningInsideService),
         };
+        if (ownMode)
+        {
+            checks.Add(new DiagnosticCheck(
+                "OwnNetworkMode",
+                "Modo red propia (experimental)",
+                DiagnosticSeverity.Informativo,
+                "Está seleccionado el modo red propia: NAT WinNAT y DHCP/DNS " +
+                "de Open Hotspot en vez de ICS. Exige el proveedor NetNat " +
+                "(Hyper-V), no admite otro NAT en el PC y el upstream sale " +
+                "por la ruta por defecto. Guía y riesgos en " +
+                "docs\\FASE-RED-PROPIA.md."));
+            HotspotValidation.NormalizeOwnNetwork(settings!);
+            if (HotspotValidation.ValidateOwnNetwork(settings!) is { } ownError)
+            {
+                checks.Add(new DiagnosticCheck(
+                    "InvalidOwnNetworkSettings",
+                    "Ajustes de red propia",
+                    DiagnosticSeverity.Error,
+                    ownError));
+            }
+        }
 
         try
         {
@@ -79,7 +104,12 @@ public static class HotspotDiagnostics
 
             List<IcsConnection> connections = manager.Enumerate();
             List<ConnectionInfo> infos = connections.Select(c => c.Info).ToList();
-            IPAddress scope = Diagnostics.ScopeAddress();
+            IPAddress scope = ownMode
+                              && IPAddress.TryParse(
+                                  settings!.OwnNetworkGatewayAddress,
+                                  out IPAddress? ownGateway)
+                ? ownGateway
+                : Diagnostics.ScopeAddress();
 
             (ConnectionInfo? upstream, DiagnosticWarning? problem) =
                 Diagnostics.ResolveUpstream(infos, upstreamConnectionName, scope);
@@ -118,13 +148,19 @@ public static class HotspotDiagnostics
             {
                 if (Diagnostics.HasSubnetConflict(upstream, scope))
                 {
-                    DiagnosticWarning conflict =
-                        Diagnostics.SubnetConflictWarning(upstream, scope);
                     checks.Add(new DiagnosticCheck(
                         "SubnetConflict",
                         "Conflicto de subred",
                         DiagnosticSeverity.Error,
-                        conflict.Message));
+                        ownMode
+                            ? $"Conflicto de subred: la conexión upstream " +
+                              $"«{upstream.Name}» ya está en la red " +
+                              $"{HotspotValidation.SubnetPrefix(scope)}, la misma " +
+                              "que la red propia quiere usar para los clientes. " +
+                              "Cambia la IP gateway de la red propia en los " +
+                              "ajustes a otra subred libre o elige otra conexión " +
+                              "upstream."
+                            : Diagnostics.SubnetConflictWarning(upstream, scope).Message));
                 }
                 else
                 {
@@ -132,23 +168,54 @@ public static class HotspotDiagnostics
                         "SubnetConflict",
                         "Conflicto de subred",
                         DiagnosticSeverity.Correcto,
-                        $"Sin conflicto: los clientes usarán la subred de {scope}/24, " +
-                        $"distinta de la de «{upstream.Name}»."));
+                        ownMode
+                            ? $"Sin conflicto: los clientes usarán la subred " +
+                              $"{HotspotValidation.SubnetPrefix(scope)}, distinta " +
+                              $"de la de «{upstream.Name}»."
+                            : $"Sin conflicto: los clientes usarán la subred de {scope}/24, " +
+                              $"distinta de la de «{upstream.Name}»."));
                 }
 
-                List<IcsConnection> elsewhere = IcsManager.FindSharingElsewhere(
-                    connections, upstream.Guid, downstreamGuid: null);
-                checks.Add(elsewhere.Count > 0
-                    ? new DiagnosticCheck(
-                        "IcsInUseElsewhere",
-                        "ICS en otra conexión",
-                        DiagnosticSeverity.Error,
-                        Diagnostics.IcsInUseElsewhereMessage(elsewhere))
-                    : new DiagnosticCheck(
-                        "IcsInUseElsewhere",
-                        "ICS en otra conexión",
-                        DiagnosticSeverity.Correcto,
-                        "ICS no está activo en ninguna otra conexión."));
+                if (ownMode)
+                {
+                    List<IcsConnection> sharing = connections
+                        .Where(c => c.Info.SharingEnabled)
+                        .ToList();
+                    checks.Add(sharing.Count > 0
+                        ? new DiagnosticCheck(
+                            "IcsInUseElsewhere",
+                            "ICS activo",
+                            DiagnosticSeverity.Error,
+                            "ICS está activo en " +
+                            string.Join(", ", sharing.Select(c => $"«{c.Info.Name}»")) +
+                            " y la red propia no puede convivir con él: su " +
+                            "DHCP/DNS competiría por los puertos 67/53. Detén el " +
+                            "hotspot en modo ICS (o el hotspot móvil de Windows) " +
+                            "antes de arrancar en red propia.")
+                        : new DiagnosticCheck(
+                            "IcsInUseElsewhere",
+                            "ICS activo",
+                            DiagnosticSeverity.Correcto,
+                            "ICS no está activo; los puertos 67/53 quedan para " +
+                            "el DHCP/DNS propios (salvo DHCP standalone al " +
+                            "arrancar el AP, que el motor detecta y gestiona)."));
+                }
+                else
+                {
+                    List<IcsConnection> elsewhere = IcsManager.FindSharingElsewhere(
+                        connections, upstream.Guid, downstreamGuid: null);
+                    checks.Add(elsewhere.Count > 0
+                        ? new DiagnosticCheck(
+                            "IcsInUseElsewhere",
+                            "ICS en otra conexión",
+                            DiagnosticSeverity.Error,
+                            Diagnostics.IcsInUseElsewhereMessage(elsewhere))
+                        : new DiagnosticCheck(
+                            "IcsInUseElsewhere",
+                            "ICS en otra conexión",
+                            DiagnosticSeverity.Correcto,
+                            "ICS no está activo en ninguna otra conexión."));
+                }
             }
 
             var lwfAdapters = new List<ConnectionInfo>();
@@ -178,6 +245,8 @@ public static class HotspotDiagnostics
                         warning.Message));
                 }
             }
+            if (ownMode)
+                checks.AddRange(CheckOwnNetwork(settings!, upstream, scope, log));
         }
         catch (HotspotException ex)
         {
@@ -211,6 +280,151 @@ public static class HotspotDiagnostics
             .Where(c => c.Severity is DiagnosticSeverity.Aviso or DiagnosticSeverity.Error)
             .Select(c => new DiagnosticWarning(c.Code, c.Message, c.IsBlocking))
             .ToList();
+
+    /// <summary>
+    /// Comprobaciones específicas de la red propia (puertas 1 y 2 del
+    /// spike D + ruta por defecto + puertos). Hace una consulta PowerShell
+    /// de solo lectura (Get-NetNat/Get-NetRoute); si falla, sale como
+    /// aviso, no como error de diagnóstico entero.
+    /// </summary>
+    private static List<DiagnosticCheck> CheckOwnNetwork(
+        HotspotSettings settings, ConnectionInfo? upstream, IPAddress gateway,
+        HotspotLogger log)
+    {
+        var checks = new List<DiagnosticCheck>();
+        string prefix = HotspotValidation.SubnetPrefix(gateway);
+        var manager = new WinNatManager(log);
+        WinNatQueryResult query;
+        try
+        {
+            query = manager.QueryAsync(
+                    upstream?.Name, gateway: gateway,
+                    timeout: TimeSpan.FromSeconds(20))
+                .GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            checks.Add(new DiagnosticCheck(
+                "WinNatProvider",
+                "WinNAT (Hyper-V)",
+                DiagnosticSeverity.Aviso,
+                "No se pudo comprobar WinNAT: " + ex.Message +
+                " El arranque en red propia lo volverá a comprobar antes de " +
+                "tocar nada."));
+            return checks;
+        }
+
+        if (!query.ProviderAvailable)
+        {
+            checks.Add(new DiagnosticCheck(
+                "WinNatProvider",
+                "WinNAT (Hyper-V)",
+                DiagnosticSeverity.Error,
+                "Get-NetNat no responde en este Windows" +
+                (string.IsNullOrWhiteSpace(query.ProviderError)
+                    ? "."
+                    : $" («{query.ProviderError}»).") +
+                " El modo red propia necesita el proveedor NetNat, que llega " +
+                "con Hyper-V (edición Pro, virtualización en BIOS y reinicio). " +
+                "Sin él, usa el modo ICS. Detalle en docs\\FASE-RED-PROPIA.md."));
+            return checks;
+        }
+
+        checks.Add(new DiagnosticCheck(
+            "WinNatProvider",
+            "WinNAT (Hyper-V)",
+            DiagnosticSeverity.Correcto,
+            "El proveedor WinNAT responde (Get-NetNat funciona): la puerta 1 " +
+            "del spike D está superada en este PC."));
+
+        try
+        {
+            bool adopt = manager.ValidateNatPreflight(query, prefix);
+            checks.Add(new DiagnosticCheck(
+                "ForeignNat",
+                "NAT WinNAT existente",
+                DiagnosticSeverity.Correcto,
+                adopt
+                    ? $"Ya existe nuestro NAT «{WinNatManager.NatName}» ({prefix}); " +
+                      "se adoptará al arrancar (resto de una sesión anterior)."
+                    : "No hay ningún NAT WinNAT en el PC: el nuestro podrá " +
+                      "crearse sin conflicto."));
+        }
+        catch (HotspotException ex)
+        {
+            checks.Add(new DiagnosticCheck(
+                ex.Code,
+                "NAT WinNAT existente",
+                DiagnosticSeverity.Error,
+                ex.Message));
+        }
+
+        if (upstream is not null)
+        {
+            if (query.DefaultRoutes.Count == 0)
+            {
+                checks.Add(new DiagnosticCheck(
+                    "DefaultRoute",
+                    "Ruta por defecto",
+                    DiagnosticSeverity.Aviso,
+                    "No se detectó ruta por defecto IPv4. WinNAT saca a los " +
+                    "clientes por la ruta por defecto del PC: sin ella, " +
+                    "tendrán red local pero no internet."));
+            }
+            else
+            {
+                DefaultRouteInfo best = query.DefaultRoutes[0];
+                bool viaUpstream = string.Equals(
+                    best.InterfaceAlias, upstream.Name,
+                    StringComparison.OrdinalIgnoreCase);
+                checks.Add(new DiagnosticCheck(
+                    "DefaultRoute",
+                    "Ruta por defecto",
+                    viaUpstream
+                        ? DiagnosticSeverity.Correcto
+                        : DiagnosticSeverity.Error,
+                    viaUpstream
+                        ? $"La ruta por defecto sale por «{best.InterfaceAlias}» " +
+                          $"(puerta {best.NextHop}), la conexión elegida."
+                        : $"La ruta por defecto sale por «{best.InterfaceAlias}» " +
+                          $"(puerta {best.NextHop}), no por «{upstream.Name}». " +
+                          "WinNAT no fija el upstream como ICS: elige " +
+                          $"«{best.InterfaceAlias}» como conexión a compartir o " +
+                          "ajusta las métricas de interfaz."));
+            }
+        }
+
+        IReadOnlyList<string> conflicts =
+            OwnNetworkPortProbe.FindConflicts(gateway);
+        checks.Add(conflicts.Count == 0
+            ? new DiagnosticCheck(
+                "OwnNetworkPorts",
+                "Puertos DHCP/DNS (67/53)",
+                DiagnosticSeverity.Correcto,
+                "UDP 67 y UDP/TCP 53 están libres para el DHCP/DNS propios.")
+            : new DiagnosticCheck(
+                "OwnNetworkPorts",
+                "Puertos DHCP/DNS (67/53)",
+                DiagnosticSeverity.Aviso,
+                "Ya hay escucha en " + string.Join("; ", conflicts) +
+                ". Si es el DHCP standalone de ICS al arrancar el AP, el motor " +
+                "parará SharedAccess durante la sesión y lo restaurará al " +
+                "salir; si es otro programa, habrá que cerrarlo."));
+
+        if (settings.DnsBlockingEnabled
+            && settings.DnsBlocklistPath is { } blocklistPath
+            && !File.Exists(blocklistPath))
+        {
+            checks.Add(new DiagnosticCheck(
+                "DnsBlocklistMissing",
+                "Lista de bloqueo DNS",
+                DiagnosticSeverity.Aviso,
+                $"El archivo de lista de bloqueo «{blocklistPath}» no existe; " +
+                "no se bloqueará ningún dominio hasta corregirlo."));
+        }
+
+        return checks;
+    }
 
     private static DiagnosticCheck CheckWifiAdapter()
     {

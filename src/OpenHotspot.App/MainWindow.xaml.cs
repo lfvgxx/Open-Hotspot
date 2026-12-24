@@ -57,6 +57,8 @@ public partial class MainWindow : Window
     private bool _messageIsError;
     private readonly HashSet<string> _renamesInFlight =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _reservationsByMac =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public ObservableCollection<ClientRow> Clients { get; } = [];
     public ObservableCollection<DiagnosticRow> Diagnostics { get; } = [];
@@ -354,7 +356,21 @@ public partial class MainWindow : Window
         SetPassword(settings.Password);
         AutoStartServiceCheck.IsChecked = settings.AutoStartOnServiceStart;
         AutoStartAppCheck.IsChecked = settings.AutoStartHotspot;
+        NetworkModeCombo.SelectedIndex =
+            settings.NetworkMode == NetworkMode.OwnNetwork ? 1 : 0;
+        GatewayBox.Text = settings.OwnNetworkGatewayAddress;
+        PoolStartBox.Text = settings.DhcpPoolStart ?? "";
+        PoolEndBox.Text = settings.DhcpPoolEnd ?? "";
+        LocalDomainBox.Text = settings.LocalDomain ?? "";
+        DnsUpstreamAutoCheck.IsChecked = settings.DnsUpstreamAuto;
+        DnsUpstreamBox.Text = string.Join(", ", settings.DnsUpstreamServers);
+        DnsBlockingCheck.IsChecked = settings.DnsBlockingEnabled;
+        BlockResponseCombo.SelectedIndex =
+            settings.DnsBlockResponse == DnsBlockResponseMode.ZeroAddress ? 1 : 0;
+        BlocklistPathBox.Text = settings.DnsBlocklistPath ?? "";
         _loadingUi = false;
+        UpdateOwnNetworkPanelVisibility();
+        UpdateReservations(settings.DhcpReservations);
         UpdateQr();
     }
 
@@ -372,7 +388,122 @@ public partial class MainWindow : Window
                 : null);
         settings.AutoStartOnServiceStart = AutoStartServiceCheck.IsChecked == true;
         settings.AutoStartHotspot = AutoStartAppCheck.IsChecked == true;
+        settings.NetworkMode = SelectedNetworkMode;
+        settings.OwnNetworkGatewayAddress = GatewayBox.Text.Trim();
+        settings.DhcpPoolStart = NullIfBlank(PoolStartBox.Text);
+        settings.DhcpPoolEnd = NullIfBlank(PoolEndBox.Text);
+        settings.LocalDomain = NullIfBlank(LocalDomainBox.Text);
+        settings.DnsUpstreamAuto = DnsUpstreamAutoCheck.IsChecked == true;
+        settings.DnsUpstreamServers = DnsUpstreamBox.Text
+            .Split(new[] { ',', ';', ' ', '\t' },
+                   StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
+        settings.DnsBlockingEnabled = DnsBlockingCheck.IsChecked == true;
+        settings.DnsBlockResponse =
+            (BlockResponseCombo.SelectedItem as ComboBoxItem)?.Tag as string
+            == "ZeroAddress"
+                ? DnsBlockResponseMode.ZeroAddress
+                : DnsBlockResponseMode.NxDomain;
+        settings.DnsBlocklistPath = NullIfBlank(BlocklistPathBox.Text);
+        // Las reservas se gestionan desde la fila del cliente; Collect
+        // parte de CloneSettings(_settings), así que se conservan.
+        HotspotValidation.NormalizeOwnNetwork(settings);
         return settings;
+    }
+
+    private NetworkMode SelectedNetworkMode =>
+        (NetworkModeCombo.SelectedItem as ComboBoxItem)?.Tag as string
+        == "OwnNetwork"
+            ? NetworkMode.OwnNetwork
+            : NetworkMode.Ics;
+
+    private static string? NullIfBlank(string text) =>
+        string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
+    private void UpdateOwnNetworkPanelVisibility()
+    {
+        OwnNetworkPanel.Visibility = SelectedNetworkMode == NetworkMode.OwnNetwork
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        DnsUpstreamBox.IsEnabled = DnsUpstreamAutoCheck.IsChecked != true;
+    }
+
+    private void NetworkModeCombo_SelectionChanged(
+        object sender, SelectionChangedEventArgs e)
+    {
+        UpdateOwnNetworkPanelVisibility();
+        if (!_loadingUi && !_initializing)
+            QueueDiagnostics();
+    }
+
+    private void DnsUpstreamAutoCheck_Changed(object sender, RoutedEventArgs e) =>
+        UpdateOwnNetworkPanelVisibility();
+
+    private void BlocklistBrowseButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Lista de bloqueo DNS (formato hosts)",
+            Filter = "Listas de bloqueo (*.txt)|*.txt|Todos los archivos (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) == true)
+            BlocklistPathBox.Text = dialog.FileName;
+    }
+
+    private async void BlocklistReloadButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_backend is null)
+            return;
+        try
+        {
+            OwnNetworkDnsStatus status = await _backend.ReloadDnsBlocklistAsync();
+            UpdateDnsStatsText(status);
+            ShowMessage(
+                status.Running
+                    ? $"Lista de bloqueo recargada: {status.BlockedDomainCount} dominio(s)."
+                    : "El DNS propio no está en marcha; la lista se cargará al " +
+                      "arrancar en modo red propia.",
+                isError: false);
+        }
+        catch (HotspotException ex) when (IsServiceError(ex))
+        {
+            EnterNoServiceState(ex);
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"No se pudo recargar la lista: {ex.Message}", isError: true);
+        }
+    }
+
+    private void UpdateReservations(
+        IReadOnlyList<DhcpReservationSetting> reservations)
+    {
+        _reservationsByMac.Clear();
+        foreach (DhcpReservationSetting reservation in reservations)
+            _reservationsByMac[reservation.MacAddress] = reservation.IpAddress;
+        foreach (ClientRow row in Clients)
+            row.SetReservation(_reservationsByMac.GetValueOrDefault(row.Mac));
+    }
+
+    private void UpdateDnsStatsText(OwnNetworkDnsStatus status)
+    {
+        if (status.Statistics is not { } stats)
+        {
+            DnsStatsText.Text =
+                "DNS propio detenido. Las estadísticas aparecerán aquí al " +
+                "arrancar en red propia.";
+            return;
+        }
+        string upstreams = status.Upstreams.Count > 0
+            ? string.Join(", ", status.Upstreams)
+            : "—";
+        DnsStatsText.Text =
+            $"DNS propio {(status.Running ? "en marcha" : "detenido (última sesión)")}: " +
+            $"{stats.Queries} consulta(s), {stats.Blocked} bloqueada(s), " +
+            $"{stats.CacheHits} de caché, {stats.Forwarded} reenviada(s), " +
+            $"{stats.ServFail} SERVFAIL · {status.BlockedDomainCount} dominio(s) " +
+            $"en la lista · upstream {upstreams}.";
     }
 
     /// <summary>
@@ -388,14 +519,8 @@ public partial class MainWindow : Window
         return settings;
     }
 
-    private static HotspotSettings CloneSettings(HotspotSettings settings) => new()
-    {
-        Ssid = settings.Ssid,
-        Password = settings.Password,
-        UpstreamConnectionName = settings.UpstreamConnectionName,
-        AutoStartHotspot = settings.AutoStartHotspot,
-        AutoStartOnServiceStart = settings.AutoStartOnServiceStart,
-    };
+    private static HotspotSettings CloneSettings(HotspotSettings settings) =>
+        settings.Clone();
 
     private async void AutoStartCheck_Changed(object sender, RoutedEventArgs e)
     {
@@ -627,6 +752,14 @@ public partial class MainWindow : Window
         }
 
         HotspotSettings settings = CollectSettingsFromUi();
+        if (settings.NetworkMode == NetworkMode.OwnNetwork
+            && HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
+        {
+            ShowMessage(ownError, isError: true);
+            OwnNetworkPanel.Visibility = Visibility.Visible;
+            GatewayBox.Focus();
+            return;
+        }
         _busy = true;
         _state = HotspotState.Arrancando;
         UpdateStateUi();
@@ -733,6 +866,33 @@ public partial class MainWindow : Window
                 await _backend.GetClientsAsync(_preferences.ShowClientHistory);
             UpdateClientRows(clients.Clients);
 
+            if (SelectedNetworkMode == NetworkMode.OwnNetwork
+                || snapshot.NetworkMode == NetworkMode.OwnNetwork)
+            {
+                try
+                {
+                    IpcLeasesResult leases = await _backend.GetLeasesAsync();
+                    _settings.DhcpReservations = leases.Reservations
+                        .Select(r => new DhcpReservationSetting
+                        {
+                            MacAddress = r.MacAddress,
+                            IpAddress = r.IpAddress,
+                            Name = r.Name,
+                        })
+                        .ToList();
+                    UpdateReservations(leases.Reservations);
+                    UpdateDnsStatsText(await _backend.GetDnsStatsAsync());
+                }
+                catch (HotspotException ex) when (IsServiceError(ex))
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"Sondeo DNS/leases: {ex.Message}");
+                }
+            }
+
             if (stateChanged && !_busy)
                 QueueDiagnostics();
         }
@@ -800,7 +960,12 @@ public partial class MainWindow : Window
                     $"{since}{_connectedCount} cliente(s) conectado(s)" +
                     (_snapshot?.DownstreamConnectionName is { } downstream
                         ? $" · adaptador «{downstream}»"
-                        : "");
+                        : "") +
+                    (_snapshot?.NetworkMode == NetworkMode.OwnNetwork
+                        ? $" · red propia (gateway {_snapshot.GatewayAddress}, " +
+                          $"DHCP {(_snapshot.DhcpServerRunning ? "sí" : "no")}, " +
+                          $"DNS {(_snapshot.DnsServerRunning ? "sí" : "no")})"
+                        : " · ICS");
                 ToggleButton.Content = "Detener hotspot";
                 break;
             case HotspotState.Deteniendo:
@@ -837,6 +1002,20 @@ public partial class MainWindow : Window
         UpstreamCombo.IsEnabled = editable;
         RefreshButton.IsEnabled = editable;
         ShowPasswordCheck.IsEnabled = hasBackend;
+
+        NetworkModeCombo.IsEnabled = editable;
+        GatewayBox.IsEnabled = editable;
+        PoolStartBox.IsEnabled = editable;
+        PoolEndBox.IsEnabled = editable;
+        LocalDomainBox.IsEnabled = editable;
+        DnsUpstreamAutoCheck.IsEnabled = editable;
+        DnsUpstreamBox.IsEnabled = editable
+            && DnsUpstreamAutoCheck.IsChecked != true;
+        DnsBlockingCheck.IsEnabled = editable;
+        BlockResponseCombo.IsEnabled = editable;
+        BlocklistPathBox.IsEnabled = editable;
+        BlocklistBrowseButton.IsEnabled = editable;
+        BlocklistReloadButton.IsEnabled = hasBackend && !_busy;
 
         // Autoarranques: editables también con el hotspot activo.
         AutoStartServiceCheck.IsEnabled = hasBackend && !_busy;
@@ -910,6 +1089,8 @@ public partial class MainWindow : Window
             }
         }
 
+        foreach (ClientRow row in Clients)
+            row.SetReservation(_reservationsByMac.GetValueOrDefault(row.Mac));
         _connectedCount = ordered.Count(c => c.IsConnected);
         ClientsTitle.Text = "Clientes";
         ClientsSubtitle.Text = _state == HotspotState.Activo
@@ -997,6 +1178,42 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void ClientReserveButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_backend is null
+            || (sender as FrameworkElement)?.DataContext is not ClientRow row)
+        {
+            return;
+        }
+        try
+        {
+            IpcReservationsResult result = row.IsReserved
+                ? await _backend.UnreserveClientAsync(row.Mac)
+                : await _backend.ReserveClientAsync(
+                    row.Mac, row.IpAddress, row.DisplayName);
+            _settings.DhcpReservations = result.Reservations
+                .Select(r => new DhcpReservationSetting
+                {
+                    MacAddress = r.MacAddress,
+                    IpAddress = r.IpAddress,
+                    Name = r.Name,
+                })
+                .ToList();
+            UpdateReservations(result.Reservations);
+            ShowMessage(result.Message, isError: false);
+            _logger.Info($"Reserva DHCP desde la app para {row.Mac}: {result.Message}");
+        }
+        catch (HotspotException ex) when (IsServiceError(ex))
+        {
+            EnterNoServiceState(ex);
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"No se pudo cambiar la reserva: {ex.Message}", isError: true);
+            _logger.Warn($"Reserva cliente {row.Mac}: {ex.Message}");
+        }
+    }
+
     // ------------------------------------------------------------------
     // Diagnóstico
     // ------------------------------------------------------------------
@@ -1039,12 +1256,23 @@ public partial class MainWindow : Window
     {
         string? upstream = SelectedConnection?.Name
                            ?? _settings.UpstreamConnectionName;
+        HotspotSettings diagSettings;
+        try
+        {
+            diagSettings = CollectSettingsFromUi();
+        }
+        catch
+        {
+            diagSettings = CloneSettings(_settings);
+            diagSettings.NetworkMode = SelectedNetworkMode;
+        }
         IReadOnlyList<DiagnosticCheck> checks;
         try
         {
             checks = _backend is not null
-                ? await _backend.GetDiagnosticsAsync(upstream)
-                : await Task.Run(() => HotspotDiagnostics.RunAll(upstream, _logger));
+                ? await _backend.GetDiagnosticsAsync(upstream, diagSettings)
+                : await Task.Run(() => HotspotDiagnostics.RunAll(
+                    upstream, _logger, settings: diagSettings));
         }
         catch (HotspotException ex) when (IsServiceError(ex))
         {
@@ -1268,6 +1496,7 @@ public partial class MainWindow : Window
         private string _vendorLine = "";
         private string _statusLine = "";
         private bool _isConnected;
+        private string? _reservedIp;
 
         public ClientRow(HotspotClient client, DateTimeOffset now)
         {
@@ -1278,6 +1507,26 @@ public partial class MainWindow : Window
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public string Mac { get; }
+
+        /// <summary>IP actual conocida del cliente (para reservarla).</summary>
+        public string? IpAddress { get; private set; }
+
+        /// <summary>Nombre a mostrar (personalizado o detectado).</summary>
+        public string? DisplayName { get; private set; }
+
+        public bool IsReserved => _reservedIp is not null;
+
+        public string ReserveButtonText =>
+            _reservedIp is not null ? $"Quitar reserva ({_reservedIp})" : "Reservar IP";
+
+        public void SetReservation(string? reservedIp)
+        {
+            if (_reservedIp == reservedIp)
+                return;
+            _reservedIp = reservedIp;
+            Raise(nameof(IsReserved));
+            Raise(nameof(ReserveButtonText));
+        }
 
         public string EditedName
         {
@@ -1352,9 +1601,11 @@ public partial class MainWindow : Window
             string vendor = client.IsRandomizedMac
                 ? "MAC aleatoria"
                 : client.Vendor ?? "Fabricante desconocido";
-            string ip = string.IsNullOrWhiteSpace(client.IpAddress)
-                ? "sin IP conocida"
+            IpAddress = string.IsNullOrWhiteSpace(client.IpAddress)
+                ? null
                 : client.IpAddress;
+            DisplayName = client.Name;
+            string ip = IpAddress ?? "sin IP conocida";
             VendorLine = $"{vendor} · {ip} · {client.MacAddress}";
 
             IsConnected = client.IsConnected;

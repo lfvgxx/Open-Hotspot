@@ -66,6 +66,11 @@ internal static class Program
                 "clients" => await ClientsAsync(rest),
                 "diagnostics" => await DiagnosticsAsync(rest),
                 "rename" => await RenameAsync(rest),
+                "mode" => await ModeAsync(rest),
+                "dns" => await DnsAsync(rest),
+                "leases" => await LeasesAsync(rest),
+                "reserve" => await ReserveAsync(rest),
+                "unreserve" => await UnreserveAsync(rest),
                 "qr" => await QrAsync(rest),
                 "help" or "--help" or "-h" or "/?" => Help(),
                 _ => UnknownCommand(args[0]),
@@ -209,6 +214,7 @@ internal static class Program
         string? ssid = null;
         string? password = null;
         string? upstream = null;
+        string? networkModeText = null;
         bool force = false;
 
         for (int i = 0; i < rest.Length; i++)
@@ -223,6 +229,9 @@ internal static class Program
                     break;
                 case "--upstream":
                     if (!TryTakeValue(rest, ref i, out upstream)) return UsageError("--upstream necesita un valor.");
+                    break;
+                case "--mode":
+                    if (!TryTakeValue(rest, ref i, out networkModeText)) return UsageError("--mode necesita un valor (ics u own).");
                     break;
                 case "--force":
                     force = true;
@@ -247,14 +256,23 @@ internal static class Program
             return 1;
         }
 
+        NetworkMode? networkMode = null;
+        if (networkModeText is not null)
+        {
+            networkMode = ParseNetworkMode(networkModeText);
+            if (networkMode is null)
+                return UsageError($"Modo de red no reconocido: {networkModeText}. Usa «ics» u «own».");
+        }
+
         ResolvedMode mode = await ResolveModeAsync(preference);
         return mode.UseService
-            ? await StartViaServiceAsync(mode, ssid, password, upstream, force)
-            : await StartDirectAsync(preference, ssid, password, upstream, force);
+            ? await StartViaServiceAsync(mode, ssid, password, upstream, force, networkMode)
+            : await StartDirectAsync(preference, ssid, password, upstream, force, networkMode);
     }
 
     private static async Task<int> StartViaServiceAsync(
-        ResolvedMode mode, string? ssid, string? password, string? upstream, bool force)
+        ResolvedMode mode, string? ssid, string? password, string? upstream, bool force,
+        NetworkMode? networkMode = null)
     {
         // Un hotspot en modo directo (app elevada u ohctl en primer plano)
         // chocaría con el del servicio: avisar antes de tocar nada.
@@ -276,6 +294,7 @@ internal static class Program
             Password = password,
             UpstreamConnectionName = upstream,
             ForceSubnetConflict = force,
+            NetworkMode = networkMode,
         });
 
         PrintSnapshot(snapshot);
@@ -287,7 +306,7 @@ internal static class Program
 
     private static async Task<int> StartDirectAsync(
         ModePreference preference, string? ssid, string? password,
-        string? upstream, bool force)
+        string? upstream, bool force, NetworkMode? networkMode = null)
     {
         if (LiveRuntimeState() is { } runtime)
         {
@@ -314,6 +333,19 @@ internal static class Program
         if (ssid is not null) settings.Ssid = ssid;
         if (password is not null) settings.Password = password;
         if (upstream is not null) settings.UpstreamConnectionName = upstream;
+        if (networkMode is { } wantedMode) settings.NetworkMode = wantedMode;
+        HotspotValidation.NormalizeOwnNetwork(settings);
+        if (settings.NetworkMode == NetworkMode.OwnNetwork
+            && HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
+        {
+            Console.Error.WriteLine($"Error: {ownError}");
+            return 1;
+        }
+        if (ssid is not null || password is not null || upstream is not null
+            || networkMode is not null)
+        {
+            SettingsStore.Save(settings);
+        }
 
         if (HotspotValidation.ValidateSsid(settings.Ssid) is { } ssidError)
         {
@@ -539,6 +571,10 @@ internal static class Program
                 Console.WriteLine($"  Red (SSID):            {runtime.Ssid}");
                 Console.WriteLine($"  Conexión a compartir:  {runtime.UpstreamConnectionName ?? "—"}");
                 Console.WriteLine($"  Adaptador del hotspot: {runtime.DownstreamConnectionName ?? "—"}");
+                Console.WriteLine($"  Modo de red:           {(runtime.NetworkMode == "OwnNetwork" ? "red propia (experimental)" : "ICS de Windows (estable)")}" +
+                                  (runtime.GatewayAddress is not null
+                                      ? $" (gateway {runtime.GatewayAddress})"
+                                      : ""));
                 Console.WriteLine($"  Desde:                 {runtime.StartedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
                 Console.WriteLine($"  Proceso:               {runtime.ProcessId}");
             }
@@ -718,8 +754,10 @@ internal static class Program
         {
             var logger = new HotspotLogger();
             using var engine = new HotspotEngine(logger);
+            HotspotSettings diagSettings = SettingsStore.Load();
             checks = engine.RunDiagnostics(
-                upstream ?? SettingsStore.Load().UpstreamConnectionName);
+                upstream ?? diagSettings.UpstreamConnectionName,
+                settings: diagSettings);
         }
 
         int errors = PrintChecks(checks);
@@ -817,6 +855,416 @@ internal static class Program
     }
 
     // ------------------------------------------------------------------
+    // mode / dns / leases / reserve / unreserve (red propia)
+    // ------------------------------------------------------------------
+
+    private static NetworkMode? ParseNetworkMode(string text) =>
+        text.ToLowerInvariant() switch
+        {
+            "ics" => NetworkMode.Ics,
+            "own" or "ownnetwork" or "red-propia" or "propia" =>
+                NetworkMode.OwnNetwork,
+            _ => null,
+        };
+
+    private static string NetworkModeText(NetworkMode mode) => mode switch
+    {
+        NetworkMode.OwnNetwork => "red propia (experimental)",
+        _ => "ICS de Windows (estable)",
+    };
+
+    /// <summary>
+    /// ohctl mode [ics|own]: sin argumento muestra el modo configurado y
+    /// el resumen de red propia; con argumento lo cambia en los ajustes
+    /// (con el hotspot detenido; si está en marcha, error accionable).
+    /// </summary>
+    private static async Task<int> ModeAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 1)
+            return UsageError("mode acepta como mucho un valor: ics u own.");
+        if (rest.Length == 1 && rest[0] is "--help" or "-h")
+            return Help();
+
+        NetworkMode? requested = null;
+        if (rest.Length == 1)
+        {
+            requested = ParseNetworkMode(rest[0]);
+            if (requested is null)
+            {
+                return UsageError(
+                    $"Modo de red no reconocido: {rest[0]}. Usa «ics» o «own».");
+            }
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        HotspotSettings settings;
+        if (mode.UseService)
+        {
+            settings = await mode.Client!.GetSettingsAsync();
+            if (requested is { } wanted && wanted != settings.NetworkMode)
+            {
+                settings.NetworkMode = wanted;
+                settings = await mode.Client.SaveSettingsAsync(settings);
+                Console.WriteLine(
+                    $"Modo de red cambiado a {NetworkModeText(wanted)}. " +
+                    "Se aplicará en el próximo arranque del hotspot.");
+            }
+        }
+        else
+        {
+            settings = SettingsStore.Load();
+            if (requested is { } wanted && wanted != settings.NetworkMode)
+            {
+                if (LiveRuntimeState() is not null)
+                {
+                    Console.Error.WriteLine(
+                        "Error: hay un hotspot en marcha en modo directo; " +
+                        "deténlo antes de cambiar el modo de red.");
+                    return 1;
+                }
+                settings.NetworkMode = wanted;
+                HotspotValidation.NormalizeOwnNetwork(settings);
+                if (wanted == NetworkMode.OwnNetwork
+                    && HotspotValidation.ValidateOwnNetwork(settings) is { } error)
+                {
+                    Console.Error.WriteLine($"Error: {error}");
+                    return 1;
+                }
+                SettingsStore.Save(settings);
+                Console.WriteLine(
+                    $"Modo de red cambiado a {NetworkModeText(wanted)}. " +
+                    "Se aplicará en el próximo arranque del hotspot.");
+            }
+        }
+
+        PrintNetworkModeSummary(settings);
+        return 0;
+    }
+
+    private static void PrintNetworkModeSummary(HotspotSettings settings)
+    {
+        Console.WriteLine($"Modo de red configurado: {NetworkModeText(settings.NetworkMode)}.");
+        if (settings.NetworkMode != NetworkMode.OwnNetwork)
+        {
+            Console.WriteLine(
+                "Activa la red propia experimental con «ohctl mode own» " +
+                "(requiere Hyper-V/WinNAT; guía en docs\\FASE-RED-PROPIA.md).");
+            return;
+        }
+        Console.WriteLine($"  Gateway/subred:     {settings.OwnNetworkGatewayAddress} " +
+                          $"({settings.OwnNetworkGatewayAddress[..settings.OwnNetworkGatewayAddress.LastIndexOf('.')]}.0/24)");
+        Console.WriteLine($"  Pool DHCP:          {settings.DhcpPoolStart ?? "(auto .100)"} – " +
+                          $"{settings.DhcpPoolEnd ?? "(auto .200)"}");
+        Console.WriteLine($"  Reservas:           {settings.DhcpReservations.Count}");
+        Console.WriteLine($"  DNS upstream:       {(settings.DnsUpstreamAuto ? "automático (el del upstream; reserva 1.1.1.1/8.8.8.8)" : string.Join(", ", settings.DnsUpstreamServers))}");
+        Console.WriteLine($"  Bloqueo DNS:        {(settings.DnsBlockingEnabled ? "activado" : "desactivado")}" +
+                          $" ({settings.DnsBlockResponse})" +
+                          (settings.DnsBlocklistPath is not null
+                              ? $", lista «{settings.DnsBlocklistPath}»"
+                              : ", sin archivo de lista"));
+        Console.WriteLine($"  Dominio local:      {settings.LocalDomain ?? "(ninguno)"}");
+    }
+
+    /// <summary>ohctl dns [stats|reload]: estadísticas del DNS propio.</summary>
+    private static async Task<int> DnsAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        string action = rest.Length == 0 ? "stats" : rest[0].ToLowerInvariant();
+        if (rest.Length > 1 || action is not ("stats" or "reload"))
+        {
+            return rest.Length == 1 && rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError("dns acepta «stats» o «reload».");
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        if (!mode.UseService)
+        {
+            Console.WriteLine(
+                "En modo directo las estadísticas DNS viven en el proceso dueño " +
+                "del hotspot y ohctl no puede leerlas desde fuera. Con el " +
+                "servicio en marcha, «ohctl dns stats» las muestra en vivo. " +
+                "El resumen de configuración sí está disponible:");
+            PrintNetworkModeSummary(SettingsStore.Load());
+            return action == "stats" ? 0 : 1;
+        }
+
+        OwnNetworkDnsStatus status = action == "reload"
+            ? await mode.Client!.ReloadDnsBlocklistAsync()
+            : await mode.Client!.GetDnsStatsAsync();
+        if (action == "reload")
+        {
+            Console.WriteLine(status.Running
+                ? $"Lista de bloqueo recargada: {status.BlockedDomainCount} dominio(s)."
+                : "El DNS propio no está en marcha; la lista se cargará al " +
+                  "arrancar en modo red propia.");
+        }
+        PrintDnsStatus(status);
+        return 0;
+    }
+
+    private static void PrintDnsStatus(OwnNetworkDnsStatus status)
+    {
+        Console.WriteLine(
+            $"DNS propio: {(status.Running ? "en marcha" : "detenido")}" +
+            (status.Upstreams.Count > 0
+                ? $", upstream {string.Join(", ", status.Upstreams)}"
+                : "") +
+            $", bloqueo {(status.BlockingEnabled ? "activado" : "desactivado")} " +
+            $"({status.BlockResponse}, {status.BlockedDomainCount} dominio(s) en la lista)" +
+            (status.BlocklistPath is not null
+                ? $", archivo «{status.BlocklistPath}»"
+                : "") + ".");
+        if (status.Statistics is not { } stats)
+        {
+            Console.WriteLine(
+                "Sin estadísticas todavía: arranca el hotspot en modo red " +
+                "propia («ohctl mode own» y «ohctl start»).");
+            return;
+        }
+        Console.WriteLine($"  Consultas:          {stats.Queries} " +
+                          $"({stats.TcpQueries} por TCP)");
+        Console.WriteLine($"  Bloqueadas:         {stats.Blocked}");
+        Console.WriteLine($"  De caché:           {stats.CacheHits} " +
+                          $"({stats.NegativeCacheHits} negativas)");
+        Console.WriteLine($"  Reenviadas:         {stats.Forwarded} " +
+                          $"({stats.UpstreamAttempts} intentos upstream, " +
+                          $"{stats.Errors} errores)");
+        Console.WriteLine($"  Hosts estáticos:    {stats.StaticHostAnswers}");
+        Console.WriteLine($"  SERVFAIL:           {stats.ServFail}");
+        Console.WriteLine($"  Malformadas:        {stats.Malformed}");
+        Console.WriteLine($"  Descartadas (flood):{stats.Dropped}");
+    }
+
+    /// <summary>ohctl leases: concesiones DHCP vigentes y reservas.</summary>
+    private static async Task<int> LeasesAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        IReadOnlyList<DhcpLeaseSnapshot> leases;
+        IReadOnlyList<DhcpReservationSetting> reservations;
+        if (mode.UseService)
+        {
+            IpcLeasesResult result = await mode.Client!.GetLeasesAsync();
+            leases = result.Leases;
+            reservations = result.Reservations;
+            Console.WriteLine(
+                $"Hotspot {(result.HotspotActive ? "activo" : "detenido")}, " +
+                $"modo {NetworkModeText(result.NetworkMode)}.");
+        }
+        else
+        {
+            leases = DhcpLeaseFile.ReadActiveLeases(new HotspotLogger());
+            reservations = SettingsStore.Load().DhcpReservations;
+            Console.WriteLine(
+                "Concesiones leídas de dhcp-leases.json (foto persistida; " +
+                "con el servicio serían en vivo).");
+        }
+
+        if (leases.Count == 0)
+        {
+            Console.WriteLine(
+                "Sin concesiones DHCP vigentes. En modo ICS las IPs las " +
+                "reparte Windows y no se pueden listar; en red propia " +
+                "aparecerán aquí al conectarse los clientes.");
+        }
+        else
+        {
+            Console.WriteLine($"Concesiones vigentes ({leases.Count}):");
+            foreach (DhcpLeaseSnapshot lease in leases)
+            {
+                Console.WriteLine(
+                    $"  - {lease.IpAddress}  {lease.MacAddress}" +
+                    (lease.Hostname is not null ? $"  «{lease.Hostname}»" : "") +
+                    (lease.IsReservation ? "  (reserva)" : "") +
+                    $"  hasta {lease.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm}");
+            }
+        }
+
+        if (reservations.Count == 0)
+        {
+            Console.WriteLine(
+                "Sin reservas. Crea una con «ohctl reserve MAC [IP]».");
+        }
+        else
+        {
+            Console.WriteLine($"Reservas configuradas ({reservations.Count}):");
+            foreach (DhcpReservationSetting reservation in reservations)
+            {
+                Console.WriteLine(
+                    $"  - {reservation.MacAddress} -> {reservation.IpAddress}" +
+                    (reservation.Name is not null ? $"  «{reservation.Name}»" : ""));
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// ohctl reserve MAC [IP] [--name NOMBRE...]: sin IP reserva la que
+    /// el cliente tiene ahora. Se aplica en el próximo arranque en red
+    /// propia.
+    /// </summary>
+    private static async Task<int> ReserveAsync(string[] args)
+    {
+        var preference = ModePreference.Auto;
+        var positional = new List<string>();
+        string? name = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--direct" or "--service":
+                    ModePreference requested = args[i] == "--direct"
+                        ? ModePreference.Directo
+                        : ModePreference.Servicio;
+                    if (preference != ModePreference.Auto && preference != requested)
+                        return UsageError("No puedes usar --direct y --service a la vez.");
+                    preference = requested;
+                    break;
+                case "--name":
+                    if (i + 1 >= args.Length)
+                        return UsageError("--name necesita un valor.");
+                    name = string.Join(" ", args[(i + 1)..]);
+                    i = args.Length;
+                    break;
+                case "--help" or "-h":
+                    PrintUsage();
+                    return 0;
+                default:
+                    positional.Add(args[i]);
+                    break;
+            }
+        }
+        if (positional.Count is 0 or > 2)
+        {
+            return UsageError(
+                "reserve necesita MAC y opcionalmente IP: " +
+                "ohctl reserve AA:BB:CC:DD:EE:FF [192.168.138.50] [--name Nombre]");
+        }
+        string mac = positional[0];
+        string? ip = positional.Count == 2 ? positional[1] : null;
+        if (MacAddressInfo.Normalize(mac) is null)
+        {
+            Console.Error.WriteLine(
+                $"Error: «{mac}» no es una dirección MAC válida (AA:BB:CC:DD:EE:FF).");
+            return 1;
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        IpcReservationsResult result;
+        if (mode.UseService)
+        {
+            result = await mode.Client!.ReserveClientAsync(mac, ip, name);
+        }
+        else
+        {
+            HotspotSettings settings = SettingsStore.Load();
+            string effectiveIp = ip ?? FindKnownClientIp(mac)
+                ?? throw new HotspotException(
+                    "InvalidReservation",
+                    $"No se conoce la IP actual de {mac}; indica la IP a " +
+                    "reservar: ohctl reserve " + mac + " 192.168.138.50");
+            DhcpReservationSetting reservation =
+                DhcpReservations.AddOrUpdate(settings, mac, effectiveIp, name);
+            SettingsStore.Save(settings);
+            result = new IpcReservationsResult(
+                settings.Clone().DhcpReservations,
+                AppliesOnNextStart: LiveRuntimeState() is not null,
+                Message: $"Reserva guardada: {reservation.MacAddress} tendrá " +
+                         $"la IP {reservation.IpAddress} en el próximo arranque " +
+                         "en modo red propia.");
+        }
+        Console.WriteLine(result.Message);
+        PrintReservations(result.Reservations);
+        return 0;
+    }
+
+    private static async Task<int> UnreserveAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length != 1)
+        {
+            return rest.Length == 1 && rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError("unreserve necesita la MAC: ohctl unreserve AA:BB:CC:DD:EE:FF");
+        }
+        string mac = rest[0];
+        if (MacAddressInfo.Normalize(mac) is null)
+        {
+            Console.Error.WriteLine(
+                $"Error: «{mac}» no es una dirección MAC válida (AA:BB:CC:DD:EE:FF).");
+            return 1;
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        IpcReservationsResult result;
+        if (mode.UseService)
+        {
+            result = await mode.Client!.UnreserveClientAsync(mac);
+        }
+        else
+        {
+            HotspotSettings settings = SettingsStore.Load();
+            bool removed = DhcpReservations.Remove(settings, mac);
+            if (removed)
+                SettingsStore.Save(settings);
+            result = new IpcReservationsResult(
+                settings.Clone().DhcpReservations,
+                AppliesOnNextStart: LiveRuntimeState() is not null,
+                Message: removed
+                    ? "Reserva retirada; se aplicará en el próximo arranque " +
+                      "en modo red propia."
+                    : "Ese dispositivo no tenía reserva; no se ha cambiado nada.");
+        }
+        Console.WriteLine(result.Message);
+        PrintReservations(result.Reservations);
+        return 0;
+    }
+
+    private static string? FindKnownClientIp(string mac)
+    {
+        string normalized = MacAddressInfo.Normalize(mac) ?? mac;
+        string? fromLeases = DhcpLeaseFile.ReadActiveLeases(new HotspotLogger())
+            .FirstOrDefault(l => string.Equals(
+                l.MacAddress, normalized, StringComparison.OrdinalIgnoreCase))
+            ?.IpAddress;
+        if (fromLeases is not null)
+            return fromLeases;
+        using var engine = new HotspotEngine(new HotspotLogger());
+        return engine.GetClientHistory()
+            .FirstOrDefault(c => string.Equals(
+                c.MacAddress, normalized, StringComparison.OrdinalIgnoreCase))
+            ?.IpAddress;
+    }
+
+    private static void PrintReservations(
+        IReadOnlyList<DhcpReservationSetting> reservations)
+    {
+        if (reservations.Count == 0)
+        {
+            Console.WriteLine("Reservas: ninguna.");
+            return;
+        }
+        Console.WriteLine($"Reservas ({reservations.Count}):");
+        foreach (DhcpReservationSetting reservation in reservations)
+        {
+            Console.WriteLine(
+                $"  - {reservation.MacAddress} -> {reservation.IpAddress}" +
+                (reservation.Name is not null ? $"  «{reservation.Name}»" : ""));
+        }
+    }
+
+    // ------------------------------------------------------------------
     // qr
     // ------------------------------------------------------------------
 
@@ -904,6 +1352,12 @@ internal static class Program
     {
         Console.WriteLine($"Estado: {StateText(snapshot.State)}.");
         Console.WriteLine($"  Red (SSID):            {snapshot.Ssid ?? "—"}");
+        Console.WriteLine($"  Modo de red:           {NetworkModeText(snapshot.NetworkMode)}" +
+                          (snapshot.GatewayAddress is not null
+                              ? $" (gateway {snapshot.GatewayAddress}, DHCP " +
+                                $"{(snapshot.DhcpServerRunning ? "propio en marcha" : "propio detenido")}, " +
+                                $"DNS {(snapshot.DnsServerRunning ? "propio en marcha" : "propio detenido")})"
+                              : ""));
         Console.WriteLine($"  Conexión a compartir:  {snapshot.UpstreamConnectionName ?? "—"}");
         if (snapshot.DownstreamConnectionName is not null)
             Console.WriteLine($"  Adaptador del hotspot: {snapshot.DownstreamConnectionName}");
@@ -1079,12 +1533,17 @@ internal static class Program
             ohctl — control por consola de Open Hotspot
 
             Uso:
-              ohctl start [--ssid NOMBRE] [--pass CLAVE] [--upstream "Conexión"] [--force]
+              ohctl start [--ssid NOMBRE] [--pass CLAVE] [--upstream "Conexión"] [--mode ics|own] [--force]
               ohctl stop
               ohctl status
               ohctl clients [--history]
               ohctl diagnostics [--upstream "Conexión"]
               ohctl rename [--direct|--service] MAC [NOMBRE... | --clear]
+              ohctl mode [ics|own]
+              ohctl dns [stats|reload]
+              ohctl leases
+              ohctl reserve MAC [IP] [--name Nombre]
+              ohctl unreserve MAC
               ohctl qr
               ohctl help
 
@@ -1121,6 +1580,18 @@ internal static class Program
               rename      Pone nombre personalizado a un cliente por su MAC
                           (persistente; funciona aunque no esté conectado).
                           El nombre puede ir sin comillas. --clear lo quita.
+              mode        Muestra el modo de red configurado (ICS estable o
+                          red propia experimental) y su resumen; con ics|own
+                          lo cambia (hotspot detenido).
+              dns         Estadísticas del DNS propio (consultas, bloqueos,
+                          caché). «dns reload» recarga la lista de bloqueo
+                          en caliente. En vivo solo con el servicio.
+              leases      Concesiones DHCP vigentes (red propia) y reservas
+                          configuradas.
+              reserve     Reserva una IP fija para una MAC (sin IP, la que
+                          tiene ahora). Se aplica en el próximo arranque en
+                          modo red propia.
+              unreserve   Quita la reserva de una MAC.
               qr          Muestra en la terminal el código QR para unirse a
                           la red guardada (la clave va dentro del QR, no se
                           imprime en texto).

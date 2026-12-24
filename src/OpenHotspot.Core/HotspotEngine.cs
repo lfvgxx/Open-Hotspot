@@ -1,6 +1,15 @@
-// Motor del hotspot: orquesta AP Wi-Fi Direct + ICS en el orden probado en
-// la fase 0 (primero el AP, después localizar el adaptador virtual,
-// después activar ICS) y revierte en orden inverso si algo falla.
+// Motor del hotspot: orquesta el AP Wi-Fi Direct con dos modos de red.
+//  - ICS (defecto, estable): AP + ICS en el orden probado en la fase 0
+//    (primero el AP, después localizar el adaptador virtual, después
+//    activar ICS), revirtiendo en orden inverso si algo falla.
+//  - Red propia (experimental, docs/FASE-RED-PROPIA.md): AP + WinNAT +
+//    DNS/DHCP propios. Preflight completo antes de tocar nada (proveedor
+//    NetNat, NAT ajeno, ruta por defecto, conflicto de subred, puertos
+//    67/53); si el DHCP standalone de ICS aparece con el AP, se para
+//    SharedAccess durante la sesión y se restaura siempre al salir.
+//    Orden: AP -> downstream -> IP gateway/forwarding -> WinNAT -> DNS
+//    -> DHCP anunciando la gateway como DNS. Parada/fallo: rollback
+//    inverso completo vía WinNatManager + estado persistente.
 //
 // Notas para quien consume (App/CLI):
 //  - StartAsync/StopAsync están serializados internamente; llamarlos a la
@@ -23,6 +32,7 @@ public sealed class HotspotEngine : IDisposable
 {
     private readonly HotspotLogger _log;
     private readonly ClientTracker _clientTracker;
+    private readonly WinNatManager _winNatManager;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private volatile HotspotState _state = HotspotState.Detenido;
@@ -37,6 +47,16 @@ public sealed class HotspotEngine : IDisposable
     private WifiDirectAp? _wifiAp;
     private IcsActivation? _icsActivation;
     private DhcpNameListener? _dhcpNameListener;
+    // Red propia (solo se tocan con _gate adquirido, salvo lecturas de
+    // estado/estadísticas, que son seguras desde otros hilos).
+    private OwnNetworkState? _ownNetworkState;
+    private DhcpServer? _dhcpServer;
+    private DnsServer? _dnsServer;
+    private OwnNetworkDnsStatus? _lastDnsStatus;
+    private string? _dnsBlocklistPath;
+    private NetworkMode? _activeNetworkMode;
+    private volatile IPAddress? _gatewayAddress;
+    private bool _stoppedSharedAccess;
     private bool _ownsRuntimeState;
     private CancellationTokenSource? _stopWatcherCts;
     private CancellationTokenSource? _clientPollerCts;
@@ -47,6 +67,7 @@ public sealed class HotspotEngine : IDisposable
         _log = logger ?? new HotspotLogger();
         _clientTracker = new ClientTracker(
             clientHistory ?? new ClientHistoryStore(_log));
+        _winNatManager = new WinNatManager(_log);
     }
 
     public HotspotState State => _state;
@@ -67,6 +88,97 @@ public sealed class HotspotEngine : IDisposable
 
     /// <summary>Historial persistente de clientes que usa este motor.</summary>
     public ClientHistoryStore ClientHistory => _clientTracker.History;
+
+    /// <summary>
+    /// Modo de red de la sesión en marcha (o de la última). Con el hotspot
+    /// detenido y sin sesión previa devuelve Ics; quien necesite el modo
+    /// configurado debe mirar los ajustes.
+    /// </summary>
+    public NetworkMode CurrentNetworkMode => _activeNetworkMode ?? NetworkMode.Ics;
+
+    /// <summary>IP gateway de la sesión en marcha; null si está detenido.</summary>
+    public string? GatewayAddress => _gatewayAddress?.ToString();
+
+    /// <summary>True si el DHCP propio está en marcha (red propia activa).</summary>
+    public bool DhcpServerRunning => _dhcpServer?.IsRunning ?? false;
+
+    /// <summary>True si el DNS propio está en marcha (red propia activa).</summary>
+    public bool DnsServerRunning => _dnsServer?.IsRunning ?? false;
+
+    /// <summary>
+    /// Concesiones vigentes del DHCP propio; vacío si la red propia no
+    /// está en marcha.
+    /// </summary>
+    public IReadOnlyList<DhcpLeaseSnapshot> GetDhcpLeases()
+    {
+        DhcpServer? dhcp = _dhcpServer;
+        if (dhcp is null || !dhcp.IsRunning)
+            return Array.Empty<DhcpLeaseSnapshot>();
+        return dhcp.GetActiveLeases()
+            .Select(lease => new DhcpLeaseSnapshot(
+                lease.MacAddress,
+                lease.IpAddress.ToString(),
+                lease.Hostname,
+                lease.GrantedAt,
+                lease.ExpiresAt,
+                lease.IsReservation))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Estado/estadísticas del DNS propio. Detenido, conserva la foto de
+    /// la última sesión de este proceso si la hubo.
+    /// </summary>
+    public OwnNetworkDnsStatus GetDnsStatus()
+    {
+        DnsServer? dns = _dnsServer;
+        if (dns is not null && dns.IsRunning)
+            return SnapshotDnsStatus(dns, running: true);
+        return _lastDnsStatus
+               ?? new OwnNetworkDnsStatus(
+                   Running: false,
+                   Statistics: null,
+                   BlockedDomainCount: 0,
+                   BlockingEnabled: false,
+                   BlockResponse: DnsBlockResponseMode.NxDomain,
+                   Upstreams: Array.Empty<string>(),
+                   BlocklistPath: null);
+    }
+
+    /// <summary>
+    /// Recarga la lista de bloqueo DNS sin reiniciar el hotspot.
+    /// False si el DNS propio no está en marcha o la recarga falló
+    /// (se conserva la lista anterior; detalle en el log).
+    /// </summary>
+    public bool ReloadDnsBlocklist() =>
+        _dnsServer is { IsRunning: true } dns && dns.ReloadBlocklist();
+
+    /// <summary>
+    /// Reconcilia una sesión de red propia huérfana (estado persistente
+    /// sin hotspot en marcha: el servicio murió o el PC se reinició con
+    /// el modo activo) deshaciéndola. El servicio lo llama al iniciar;
+    /// StartAsync también lo hace antes de arrancar en cualquier modo.
+    /// No hace nada si el hotspot está activo. Devuelve avisos.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ReconcileOwnNetworkStateAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_state == HotspotState.Activo || _ownNetworkState is not null)
+                return Array.Empty<string>();
+            IReadOnlyList<string> warnings =
+                await _winNatManager.ReconcileOrphanAsync().ConfigureAwait(false);
+            foreach (string warning in warnings)
+                RaiseWarning(new DiagnosticWarning(
+                    "OwnNetworkReconcileWarning", warning, IsBlocking: false));
+            return warnings;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     public event EventHandler<HotspotState>? StateChanged;
 
@@ -187,8 +299,10 @@ public sealed class HotspotEngine : IDisposable
     /// mensaje accionable. Nunca lanza. Ver <see cref="HotspotDiagnostics"/>.
     /// </summary>
     public IReadOnlyList<DiagnosticCheck> RunDiagnostics(
-        string? upstreamConnectionName, bool runningInsideService = false) =>
-        HotspotDiagnostics.RunAll(upstreamConnectionName, _log, runningInsideService);
+        string? upstreamConnectionName, bool runningInsideService = false,
+        HotspotSettings? settings = null) =>
+        HotspotDiagnostics.RunAll(
+            upstreamConnectionName, _log, runningInsideService, settings);
 
     /// <summary>
     /// Arranca el hotspot: valida, comprueba administrador y diagnósticos,
@@ -217,6 +331,29 @@ public sealed class HotspotEngine : IDisposable
         {
             if (_state == HotspotState.Activo)
                 return;
+
+            // Sesión de red propia huérfana de un proceso anterior: se
+            // deshace antes de arrancar en cualquier modo, para no dejar
+            // un NAT/firewall/SharedAccess parado conviviendo con ICS.
+            if (_ownNetworkState is null)
+            {
+                IReadOnlyList<string> reconcileWarnings =
+                    await _winNatManager.ReconcileOrphanAsync()
+                        .ConfigureAwait(false);
+                foreach (string warning in reconcileWarnings)
+                {
+                    RaiseWarning(new DiagnosticWarning(
+                        "OwnNetworkReconcileWarning", warning,
+                        IsBlocking: false));
+                }
+            }
+
+            if (settings.NetworkMode == NetworkMode.OwnNetwork)
+            {
+                await StartOwnNetworkLockedAsync(settings, options, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
 
             if (HotspotValidation.ValidateSsid(settings.Ssid) is { } ssidError)
                 throw new HotspotException("InvalidSsid", ssidError);
@@ -331,6 +468,8 @@ public sealed class HotspotEngine : IDisposable
             _ownsRuntimeState = true;
             _currentSsid = settings.Ssid;
             _startedAt = DateTimeOffset.Now;
+            _activeNetworkMode = NetworkMode.Ics;
+            _gatewayAddress = preflight.Scope;
 
             SetState(HotspotState.Activo);
             StartStopWatcher();
@@ -386,7 +525,10 @@ public sealed class HotspotEngine : IDisposable
         {
             if (_state == HotspotState.Detenido
                 && _wifiAp is null
-                && _icsActivation is null)
+                && _icsActivation is null
+                && _ownNetworkState is null
+                && _dhcpServer is null
+                && _dnsServer is null)
             {
                 return;
             }
@@ -395,6 +537,29 @@ public sealed class HotspotEngine : IDisposable
             _log.Info("Deteniendo el hotspot...");
             StopWatcher();
             StopDhcpNameListener();
+
+            // Red propia: DHCP/DNS primero, después deshacer WinNAT en
+            // orden inverso (firewall, NAT, forwarding, IP gateway,
+            // SharedAccess) y por último el AP, que fue lo primero en
+            // arrancar.
+            await StopOwnNetworkServersAsync().ConfigureAwait(false);
+            if (_ownNetworkState is not null)
+            {
+                OwnNetworkState ownState = _ownNetworkState;
+                _ownNetworkState = null;
+                IReadOnlyList<string> warnings =
+                    await _winNatManager.TeardownAsync(ownState)
+                        .ConfigureAwait(false);
+                foreach (string warning in warnings)
+                {
+                    RaiseWarning(new DiagnosticWarning(
+                        "OwnNetworkTeardownWarning", warning,
+                        IsBlocking: false));
+                }
+                if (warnings.Count == 0)
+                    _stoppedSharedAccess = false;
+            }
+            await RestoreSharedAccessIfNeededAsync().ConfigureAwait(false);
 
             if (_icsActivation is not null)
             {
@@ -432,6 +597,7 @@ public sealed class HotspotEngine : IDisposable
             _downstreamConnectionName = null;
             _currentSsid = null;
             _startedAt = null;
+            _gatewayAddress = null;
             _clientTracker.FlushHistory();
             SetState(HotspotState.Detenido);
             _log.Info("Hotspot detenido.");
@@ -515,9 +681,9 @@ public sealed class HotspotEngine : IDisposable
         {
             try
             {
-                stopped = StopAsync().Wait(TimeSpan.FromSeconds(15));
+                stopped = StopAsync().Wait(TimeSpan.FromSeconds(45));
                 if (!stopped)
-                    _log.Warn("Dispose: la parada del hotspot no terminó en 15 s.");
+                    _log.Warn("Dispose: la parada del hotspot no terminó en 45 s.");
             }
             catch (Exception ex)
             {
@@ -529,6 +695,705 @@ public sealed class HotspotEngine : IDisposable
         // usando; lo recogerá el GC cuando termine.
         if (stopped)
             _gate.Dispose();
+    }
+
+    // ------------------------------------------------------------------
+    // Red propia (experimental): WinNAT + DHCP/DNS propios
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Arranque en modo red propia. Asume _gate adquirido (lo llama
+    /// StartAsync). Preflight completo antes de tocar nada; después
+    /// AP → downstream → (SharedAccess si su DHCP standalone ocupa los
+    /// puertos) → IP gateway/forwarding/NAT/firewall → DNS → DHCP.
+    /// Ante cualquier fallo deshace en orden inverso y relanza; el estado
+    /// queda en Error si el AP ya había arrancado, Detenido si el fallo
+    /// fue de preflight.
+    /// </summary>
+    private async Task StartOwnNetworkLockedAsync(
+        HotspotSettings settings, StartOptions options,
+        CancellationToken cancellationToken)
+    {
+        bool apStarted = false;
+        try
+        {
+            if (HotspotValidation.ValidateSsid(settings.Ssid) is { } ssidError)
+                throw new HotspotException("InvalidSsid", ssidError);
+            if (HotspotValidation.ValidatePassword(settings.Password) is { } passwordError)
+                throw new HotspotException("InvalidPassword", passwordError);
+            HotspotValidation.NormalizeOwnNetwork(settings);
+            if (HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
+                throw new HotspotException("InvalidOwnNetworkSettings", ownError);
+
+            if (!IsAdministrator())
+            {
+                throw new HotspotException(
+                    "NotAdministrator",
+                    "El modo red propia necesita ejecutarse como administrador " +
+                    "(o a través del servicio Open Hotspot) para crear el punto " +
+                    "de acceso, el NAT WinNAT y las reglas de firewall. Sin el " +
+                    "servicio, cierra el programa, haz clic derecho sobre él y " +
+                    "elige «Ejecutar como administrador».");
+            }
+
+            SetState(HotspotState.Arrancando);
+            _clientTracker.ClearSession();
+            _log.Info(
+                $"Arranque solicitado en modo RED PROPIA (experimental): SSID " +
+                $"«{settings.Ssid}», upstream " +
+                (string.IsNullOrWhiteSpace(settings.UpstreamConnectionName)
+                    ? "(automático)"
+                    : $"«{settings.UpstreamConnectionName}»") +
+                $", gateway {settings.OwnNetworkGatewayAddress}/24.");
+
+            IPAddress gateway = IPAddress.Parse(settings.OwnNetworkGatewayAddress);
+
+            // Preflight 1 (COM): upstream, ICS ajeno, conflicto de subred, LWF.
+            PreflightResult preflight = await Task.Run(
+                () => PreflightOwnNetwork(settings, gateway), cancellationToken)
+                .ConfigureAwait(false);
+            _scopeAddress = gateway;
+            _upstreamConnectionName = preflight.Upstream.Name;
+            _log.Info(
+                $"Red propia: upstream elegido «{preflight.Upstream.Name}» " +
+                $"({preflight.Upstream.DeviceName}), IP " +
+                $"{string.Join(", ", preflight.Upstream.IPv4Addresses)}, puerta " +
+                $"{string.Join(", ", preflight.Upstream.IPv4Gateways)}. " +
+                $"Clientes en {HotspotValidation.SubnetPrefix(gateway)} con " +
+                $"gateway/DNS {gateway}.");
+
+            foreach (DiagnosticWarning warning in preflight.Warnings)
+            {
+                _log.Warn($"[{warning.Code}] {warning.Message}");
+                RaiseWarning(warning);
+            }
+
+            if (preflight.SubnetConflict is not null && !options.ForceSubnetConflict)
+                throw new HotspotException(
+                    "SubnetConflict", preflight.SubnetConflict.Message);
+
+            // Preflight 2 (WinNAT): proveedor presente, sin NAT ajeno,
+            // ruta por defecto por el upstream elegido.
+            (int? upstreamIndex, List<IPAddress> upstreamDns) =
+                ResolveNicInfo(preflight.Upstream.Guid);
+            OwnNetworkPlan plan = OwnNetworkPlan.Resolve(settings, upstreamDns);
+            _log.Info(
+                $"Red propia: pool DHCP {plan.PoolStart}–{plan.PoolEnd}, " +
+                $"{plan.Reservations.Count} reserva(s), DNS upstream " +
+                $"{string.Join(", ", plan.DnsUpstreams)} ({plan.DnsUpstreamSource}), " +
+                $"bloqueo DNS {(settings.DnsBlockingEnabled ? "activado" : "desactivado")}" +
+                (settings.DnsBlocklistPath is not null
+                    ? $" con lista «{settings.DnsBlocklistPath}»"
+                    : " sin archivo de lista") + ".");
+
+            if (settings.DnsBlockingEnabled
+                && settings.DnsBlocklistPath is { } blocklistPath
+                && !File.Exists(blocklistPath))
+            {
+                var warning = new DiagnosticWarning(
+                    "DnsBlocklistMissing",
+                    $"El archivo de lista de bloqueo DNS «{blocklistPath}» no " +
+                    "existe; el hotspot arrancará sin bloquear dominios. " +
+                    "Revisa la ruta en los ajustes de red propia.",
+                    IsBlocking: false);
+                _log.Warn($"[{warning.Code}] {warning.Message}");
+                RaiseWarning(warning);
+            }
+
+            WinNatQueryResult query = await _winNatManager.QueryAsync(
+                preflight.Upstream.Name, gateway: gateway).ConfigureAwait(false);
+            bool adoptNat = _winNatManager.ValidateNatPreflight(
+                query, plan.SubnetPrefix);
+            _log.Info(adoptNat
+                ? $"Red propia: ya existe nuestro NAT «{WinNatManager.NatName}» " +
+                  $"({plan.SubnetPrefix}); se adoptará."
+                : "Red propia: proveedor WinNAT presente y sin NAT ajeno. " +
+                  "Puertas 1 y 2 del spike D superadas.");
+
+            if (query.DefaultRoutes.Count > 0)
+            {
+                DefaultRouteInfo best = query.DefaultRoutes[0];
+                bool viaUpstream =
+                    string.Equals(best.InterfaceAlias, preflight.Upstream.Name,
+                                  StringComparison.OrdinalIgnoreCase)
+                    || (upstreamIndex is not null
+                        && best.InterfaceIndex == upstreamIndex.Value);
+                if (!viaUpstream)
+                {
+                    throw new HotspotException(
+                        "DefaultRouteElsewhere",
+                        $"La ruta por defecto de este PC sale por " +
+                        $"«{best.InterfaceAlias}» (puerta {best.NextHop}), no por " +
+                        $"la conexión elegida «{preflight.Upstream.Name}». WinNAT " +
+                        "no permite fijar el upstream como ICS: los clientes " +
+                        "saldrían por la ruta por defecto del PC, no por la " +
+                        "conexión que elegiste. Elige «{best.InterfaceAlias}» " +
+                        "como conexión a compartir, o ajusta las métricas de " +
+                        "interfaz en Windows para que la ruta por defecto pase " +
+                        $"por «{preflight.Upstream.Name}», y reintenta.");
+                }
+                _log.Info(
+                    $"Red propia: la ruta por defecto sale por " +
+                    $"«{best.InterfaceAlias}» (puerta {best.NextHop}), como debe.");
+            }
+            else
+            {
+                _log.Warn(
+                    "Red propia: no se detectó ruta por defecto IPv4; se sigue, " +
+                    "pero los clientes podrían no tener internet si el upstream " +
+                    "no tiene salida real.");
+            }
+
+            IReadOnlyList<string> portConflictsBeforeAp =
+                OwnNetworkPortProbe.FindConflicts(gateway);
+            if (portConflictsBeforeAp.Count > 0)
+            {
+                _log.Info(
+                    "Red propia: antes de arrancar el AP ya hay escucha en " +
+                    string.Join("; ", portConflictsBeforeAp) +
+                    ". Si sigue tras arrancar el AP, se intentará parar " +
+                    "SharedAccess (DHCP standalone de ICS) durante la sesión.");
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // 1) AP Wi-Fi Direct legacy (mismo orden probado que ICS).
+            var ap = new WifiDirectAp(_log);
+            ap.ConnectionRequested += OnWifiConnectionRequested;
+            _wifiAp = ap;
+            await ap.StartAsync(settings.Ssid, settings.Password, cancellationToken)
+                .ConfigureAwait(false);
+            apStarted = true;
+            _log.Info("Red propia: AP Wi-Fi Direct en marcha.");
+
+            // 2) Adaptador virtual downstream.
+            ConnectionInfo downstream = await Task.Run(
+                () => FindDownstream(preflight.Upstream.Guid, cancellationToken),
+                CancellationToken.None).ConfigureAwait(false);
+            _downstreamConnectionName = downstream.Name;
+            _log.Info(
+                $"Red propia: downstream localizado «{downstream.Name}» " +
+                $"({downstream.DeviceName}).");
+
+            if (!preflight.LwfCheckedAdapterNames.Contains(downstream.Name))
+            {
+                List<DiagnosticWarning> lwfWarnings = await Task.Run(
+                    () => Diagnostics.FindForeignLwfWarnings(
+                        new[] { downstream }, _log),
+                    CancellationToken.None).ConfigureAwait(false);
+                foreach (DiagnosticWarning warning in lwfWarnings)
+                {
+                    _log.Warn($"[{warning.Code}] {warning.Message}");
+                    RaiseWarning(warning);
+                }
+            }
+
+            int? downstreamIndex = ResolveInterfaceIndex(downstream.Guid);
+            if (downstreamIndex is null)
+            {
+                throw new HotspotException(
+                    "NoDownstream",
+                    $"No se pudo resolver el índice IPv4 del adaptador virtual " +
+                    $"«{downstream.Name}». Sin él, el DHCP propio no puede " +
+                    "limitarse a responder solo en el hotspot (podría contestar " +
+                    "en la red upstream), así que no se arranca. Apaga y " +
+                    "enciende el Wi-Fi y reintenta.");
+            }
+
+            // 3) Puertos 67/53: si el DHCP standalone de ICS apareció con
+            // el AP (puerta 3 del spike D), parar SharedAccess durante la
+            // sesión y comprobar que el AP sobrevive.
+            bool sharedAccessWasRunning = await Task.Run(
+                () => SharedAccessService.IsRunning(_log)).ConfigureAwait(false);
+            await EnsureOwnNetworkPortsFreeAsync(gateway, downstream)
+                .ConfigureAwait(false);
+
+            // 4) IP gateway + forwarding + WinNAT + firewall.
+            OwnNetworkState ownState = await _winNatManager.SetupAsync(
+                new OwnNetworkSetupRequest(
+                    Gateway: gateway,
+                    NatPrefix: plan.SubnetPrefix,
+                    DownstreamAlias: downstream.Name,
+                    DownstreamInterfaceIndex: downstreamIndex.Value,
+                    UpstreamAlias: preflight.Upstream.Name,
+                    UpstreamInterfaceIndex: upstreamIndex ?? 0,
+                    SharedAccessWasRunning: sharedAccessWasRunning,
+                    StoppedSharedAccess: _stoppedSharedAccess))
+                .ConfigureAwait(false);
+            _ownNetworkState = ownState;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // 5) DNS propio en la gateway.
+            _log.Info(
+                $"Red propia: arrancando el DNS propio en {gateway}:53 " +
+                $"(upstream {string.Join(", ", plan.DnsUpstreams)})...");
+            var dnsOptions = new DnsServerOptions
+            {
+                ListenAddress = gateway,
+                ListenPort = 53,
+                EnableTcp = true,
+                Upstreams = plan.DnsUpstreams
+                    .Select(ip => new IPEndPoint(ip, 53))
+                    .ToList(),
+                BlockingEnabled = settings.DnsBlockingEnabled,
+                BlockResponse = settings.DnsBlockResponse,
+                BlocklistPath = settings.DnsBlocklistPath,
+                StaticHosts = BuildStaticHosts(settings, gateway),
+            };
+            _dnsBlocklistPath = settings.DnsBlocklistPath;
+            var dnsServer = new DnsServer(dnsOptions, _log);
+            _dnsServer = dnsServer;
+            try
+            {
+                await dnsServer.StartAsync(CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException
+                                           or System.Net.Sockets.SocketException)
+            {
+                throw new HotspotException(
+                    "DnsPortUnavailable",
+                    $"No se pudo arrancar el DNS propio en {gateway}:53: " +
+                    ex.Message + " Suele ser el proxy DNS de ICS/SharedAccess " +
+                    "o un servidor DNS local ocupando el puerto 53. Revisa " +
+                    "quién escucha con «netstat -ano | findstr :53» como " +
+                    "administrador.",
+                    ex);
+            }
+            _log.Info(
+                $"Red propia: DNS propio en marcha ({dnsServer.BlockedDomainCount} " +
+                "dominio(s) bloqueado(s) cargado(s)).");
+
+            // 6) DHCP propio anunciando gateway como gateway y DNS.
+            _log.Info(
+                $"Red propia: arrancando el DHCP propio (pool " +
+                $"{plan.PoolStart}–{plan.PoolEnd}, gateway/DNS {gateway})...");
+            var dhcpOptions = new DhcpServerOptions
+            {
+                ServerAddress = gateway,
+                InterfaceIndex = downstreamIndex.Value,
+                SubnetMask = IPAddress.Parse("255.255.255.0"),
+                GatewayAddress = gateway,
+                PoolStart = plan.PoolStart,
+                PoolEnd = plan.PoolEnd,
+                DnsServers = new[] { gateway },
+                DomainName = settings.LocalDomain,
+                Reservations = plan.Reservations,
+            };
+            var dhcpServer = new DhcpServer(dhcpOptions, _log);
+            dhcpServer.HostnameDiscovered += OnDhcpHostnameDiscovered;
+            dhcpServer.LeaseGranted += OnDhcpLeaseGranted;
+            dhcpServer.LeaseRenewed += OnDhcpLeaseRenewed;
+            dhcpServer.LeaseReleased += OnDhcpLeaseEnded;
+            dhcpServer.LeaseExpired += OnDhcpLeaseEnded;
+            _dhcpServer = dhcpServer;
+            await dhcpServer.StartAsync(CancellationToken.None)
+                .ConfigureAwait(false);
+            _log.Info("Red propia: DHCP propio en marcha.");
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            RuntimeStateStore.DeleteStopRequest();
+            RuntimeStateStore.WriteState(new HotspotRuntimeState(
+                ProcessId: Environment.ProcessId,
+                Ssid: settings.Ssid,
+                UpstreamConnectionName: _upstreamConnectionName,
+                DownstreamConnectionName: _downstreamConnectionName,
+                StartedAt: DateTimeOffset.Now,
+                State: "Activo",
+                NetworkMode: nameof(NetworkMode.OwnNetwork),
+                GatewayAddress: gateway.ToString()));
+            _ownsRuntimeState = true;
+            _currentSsid = settings.Ssid;
+            _startedAt = DateTimeOffset.Now;
+            _activeNetworkMode = NetworkMode.OwnNetwork;
+            _gatewayAddress = gateway;
+
+            SetState(HotspotState.Activo);
+            StartStopWatcher();
+            StartClientPoller();
+            _log.Info(
+                $"Hotspot activo en RED PROPIA: SSID «{settings.Ssid}», " +
+                $"upstream «{_upstreamConnectionName}» -> downstream " +
+                $"«{_downstreamConnectionName}», clientes en " +
+                $"{plan.SubnetPrefix} (pool {plan.PoolStart}–{plan.PoolEnd}), " +
+                $"NAT WinNAT «{WinNatManager.NatName}», DHCP/DNS propios en " +
+                $"{gateway}.");
+        }
+        catch (OperationCanceledException)
+        {
+            _log.Warn("Arranque en red propia cancelado; revirtiendo todo.");
+            await CleanupAfterFailedStartAsync().ConfigureAwait(false);
+            SetState(HotspotState.Detenido);
+            throw;
+        }
+        catch (HotspotException ex)
+        {
+            _log.Error("El arranque en red propia falló.", ex);
+            await CleanupAfterFailedStartAsync().ConfigureAwait(false);
+            SetState(apStarted ? HotspotState.Error : HotspotState.Detenido);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var wrapped = new HotspotException(
+                "StartFailed",
+                "No se pudo arrancar el hotspot en modo red propia: " +
+                ex.Message + " Revisa el log de Open Hotspot para el detalle; " +
+                "el modo ICS sigue disponible como alternativa estable.",
+                ex);
+            _log.Error("El arranque en red propia falló.", wrapped);
+            await CleanupAfterFailedStartAsync().ConfigureAwait(false);
+            SetState(apStarted ? HotspotState.Error : HotspotState.Detenido);
+            throw wrapped;
+        }
+    }
+
+    /// <summary>
+    /// Preflight COM de la red propia: mismo upstream que ICS, pero el
+    /// conflicto se mide contra la subred propia y cualquier ICS activo
+    /// (también en el upstream o el virtual) bloquea: su DHCP/DNS
+    /// competirían con los nuestros y no se toca configuración ajena.
+    /// </summary>
+    private PreflightResult PreflightOwnNetwork(
+        HotspotSettings settings, IPAddress gateway)
+    {
+        using var manager = new IcsManager();
+        if (!manager.SharingInstalled)
+            throw IcsManager.IcsUnavailableException();
+
+        List<IcsConnection> connections = manager.Enumerate();
+        List<ConnectionInfo> infos = connections.Select(c => c.Info).ToList();
+
+        List<IcsConnection> sharing = connections
+            .Where(c => c.Info.SharingEnabled)
+            .ToList();
+        if (sharing.Count > 0)
+        {
+            string list = string.Join(", ", sharing.Select(c => $"«{c.Info.Name}»"));
+            throw new HotspotException(
+                "IcsInUseElsewhere",
+                $"El uso compartido de internet (ICS) está activo en {list} y " +
+                "el modo red propia no puede convivir con él: el DHCP/DNS de " +
+                "ICS competiría con los de Open Hotspot por los puertos 67/53. " +
+                "Detén el hotspot en modo ICS (o el hotspot móvil de Windows) " +
+                "antes de arrancar en red propia.");
+        }
+
+        (ConnectionInfo? upstream, DiagnosticWarning? problem) =
+            Diagnostics.ResolveUpstream(
+                infos, settings.UpstreamConnectionName, gateway);
+        if (upstream is null)
+        {
+            throw new HotspotException(
+                problem?.Code ?? "NoUpstream",
+                problem?.Message ?? "No se encontró una conexión upstream.");
+        }
+
+        if (!upstream.IsUpstreamCandidate)
+        {
+            _log.Warn(
+                $"La upstream elegida «{upstream.Name}» no parece tener internet " +
+                $"(estado {upstream.StatusText}, puerta " +
+                $"{(upstream.IPv4Gateways.Count > 0 ? string.Join(", ", upstream.IPv4Gateways) : "ninguna")}); " +
+                "se intenta igualmente porque fue elección explícita o la única opción.");
+        }
+
+        var warnings = new List<DiagnosticWarning>();
+        DiagnosticWarning? subnetConflict = null;
+        if (Diagnostics.HasSubnetConflict(upstream, gateway))
+        {
+            subnetConflict = new DiagnosticWarning(
+                "SubnetConflict",
+                $"Conflicto de subred: la conexión upstream «{upstream.Name}» ya " +
+                $"está en la red {HotspotValidation.SubnetPrefix(gateway)}, la " +
+                "misma que la red propia quiere usar para los clientes " +
+                $"(gateway {gateway}). Con dos interfaces en la misma subred " +
+                "el NAT no puede distinguir dentro de fuera. Cambia la IP " +
+                "gateway de la red propia en los ajustes a otra subred libre " +
+                "(por ejemplo 192.168.150.1) o elige otra conexión upstream.",
+                IsBlocking: true);
+            warnings.Add(subnetConflict);
+        }
+
+        var lwfAdapters = new List<ConnectionInfo> { upstream };
+        lwfAdapters.AddRange(infos.Where(c => c.IsWiFiDirectVirtual));
+        warnings.AddRange(Diagnostics.FindForeignLwfWarnings(lwfAdapters, _log));
+
+        return new PreflightResult(
+            upstream,
+            gateway,
+            subnetConflict,
+            warnings,
+            new HashSet<string>(
+                lwfAdapters.Select(a => a.Name), StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Garantiza UDP 67 y UDP/TCP 53 libres para DHCP/DNS propios tras
+    /// arrancar el AP. Si hay escucha y SharedAccess está en marcha, lo
+    /// para durante la sesión (sin cambiar su tipo de inicio), verifica
+    /// que el AP sobrevive y que los puertos quedan libres. Todo lo que
+    /// se pare aquí se restaura en la parada/rollback
+    /// (<see cref="_stoppedSharedAccess"/> + estado persistente).
+    /// </summary>
+    private async Task EnsureOwnNetworkPortsFreeAsync(
+        IPAddress gateway, ConnectionInfo downstream)
+    {
+        IReadOnlyList<string> conflicts =
+            OwnNetworkPortProbe.FindConflicts(gateway);
+        if (conflicts.Count == 0)
+        {
+            _log.Info(
+                "Red propia: puertos UDP 67 y UDP/TCP 53 libres; no hay DHCP " +
+                "standalone de ICS compitiendo.");
+            return;
+        }
+
+        _log.Warn(
+            "Red propia: puertos ocupados tras arrancar el AP: " +
+            string.Join("; ", conflicts) +
+            ". Probable DHCP/DNS standalone de ICS (SharedAccess).");
+
+        bool sharedAccessRunning = await Task.Run(
+            () => SharedAccessService.IsRunning(_log)).ConfigureAwait(false);
+        if (!sharedAccessRunning)
+        {
+            throw PortsInUseException(conflicts);
+        }
+
+        _log.Info(
+            "Red propia: parando SharedAccess durante la sesión para liberar " +
+            "los puertos 67/53 (se restaurará al detener el hotspot; " +
+            "mientras tanto no habrá hotspot móvil de Windows ni red WSL2 nueva).");
+        bool stopped = await Task.Run(() => SharedAccessService.Stop(_log))
+            .ConfigureAwait(false);
+        if (!stopped)
+        {
+            throw new HotspotException(
+                "SharedAccessStopFailed",
+                "No se pudo parar el servicio SharedAccess (ICS), cuyo DHCP " +
+                "standalone ocupa los puertos que necesita la red propia (" +
+                string.Join("; ", conflicts) +
+                "). Revisa el servicio «Conexión compartida a Internet (ICS)» " +
+                "en services.msc o usa el modo ICS.");
+        }
+        _stoppedSharedAccess = true;
+
+        // ¿Sobrevive el AP sin SharedAccess? (puerta 3 del spike D: no se
+        // puede saber sin probar en este hardware; si muere, rollback.)
+        await Task.Delay(1000).ConfigureAwait(false);
+        bool apAlive = await Task.Run(() =>
+        {
+            using var manager = new IcsManager();
+            return manager.Enumerate()
+                .Select(c => c.Info)
+                .Any(c => IcsManager.NormalizeGuid(c.Guid)
+                          == IcsManager.NormalizeGuid(downstream.Guid)
+                          && c.IsConnected);
+        }).ConfigureAwait(false);
+        if (!apAlive)
+        {
+            throw new HotspotException(
+                "SharedAccessKillsAp",
+                "Al parar SharedAccess para liberar el DHCP, el adaptador " +
+                $"virtual del AP «{downstream.Name}» dejó de estar conectado: " +
+                "en este equipo el AP depende de ICS (puerta 3 del spike D). " +
+                "El modo red propia no es viable aquí tal cual; se ha " +
+                "revertido todo y SharedAccess se restaurará. Usa el modo ICS.");
+        }
+        _log.Info(
+            "Red propia: el AP sigue en pie sin SharedAccess. Puerta 3 del " +
+            "spike D superada en este equipo.");
+
+        // Esperar a que los sockets se liberen de verdad.
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (true)
+        {
+            conflicts = OwnNetworkPortProbe.FindConflicts(gateway);
+            if (conflicts.Count == 0)
+            {
+                _log.Info("Red propia: puertos 67/53 libres tras parar SharedAccess.");
+                return;
+            }
+            if (DateTime.UtcNow >= deadline)
+                throw PortsInUseException(conflicts);
+            await Task.Delay(500).ConfigureAwait(false);
+        }
+    }
+
+    private static HotspotException PortsInUseException(
+        IReadOnlyList<string> conflicts) => new(
+        "OwnNetworkPortsInUse",
+        "Los puertos que necesita la red propia están ocupados: " +
+        string.Join("; ", conflicts) +
+        ". El DHCP propio necesita UDP 67 y el DNS UDP/TCP 53 en exclusiva. " +
+        "Identifica al dueño con «netstat -ano | findstr /R \\\":67 :53\\\"» " +
+        "en PowerShell como administrador (suele ser ICS/SharedAccess, un " +
+        "servidor DHCP/DNS local o un hotspot de otro programa), ciérralo " +
+        "y reintenta; o usa el modo ICS.");
+
+    /// <summary>Para DHCP/DNS propios si están en marcha (idempotente).</summary>
+    private async Task StopOwnNetworkServersAsync()
+    {
+        if (_dhcpServer is not null)
+        {
+            DhcpServer dhcp = _dhcpServer;
+            _dhcpServer = null;
+            dhcp.HostnameDiscovered -= OnDhcpHostnameDiscovered;
+            dhcp.LeaseGranted -= OnDhcpLeaseGranted;
+            dhcp.LeaseRenewed -= OnDhcpLeaseRenewed;
+            dhcp.LeaseReleased -= OnDhcpLeaseEnded;
+            dhcp.LeaseExpired -= OnDhcpLeaseEnded;
+            try
+            {
+                await dhcp.StopAsync().ConfigureAwait(false);
+                _log.Info("Red propia: DHCP propio detenido.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("No se pudo detener el DHCP propio limpiamente.", ex);
+            }
+            dhcp.Dispose();
+        }
+
+        if (_dnsServer is not null)
+        {
+            DnsServer dns = _dnsServer;
+            _dnsServer = null;
+            try
+            {
+                await dns.StopAsync().ConfigureAwait(false);
+                _log.Info("Red propia: DNS propio detenido.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("No se pudo detener el DNS propio limpiamente.", ex);
+            }
+            _lastDnsStatus = SnapshotDnsStatus(dns, running: false);
+            dns.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Restaura SharedAccess si lo paramos y el deshacer de WinNAT no lo
+    /// hizo ya (p. ej. el montaje falló antes de crear el estado).
+    /// </summary>
+    private async Task RestoreSharedAccessIfNeededAsync()
+    {
+        if (!_stoppedSharedAccess)
+            return;
+        _stoppedSharedAccess = false;
+        bool started = await Task.Run(() => SharedAccessService.Start(_log))
+            .ConfigureAwait(false);
+        if (started)
+        {
+            _log.Info("Red propia: SharedAccess restaurado.");
+        }
+        else
+        {
+            RaiseWarning(new DiagnosticWarning(
+                "SharedAccessRestoreFailed",
+                "No se pudo volver a arrancar el servicio SharedAccess (ICS) " +
+                "tras la sesión de red propia. Sin él no funcionarán el modo " +
+                "ICS ni el hotspot móvil de Windows: arráncalo a mano en " +
+                "services.msc («Conexión compartida a Internet (ICS)») o con " +
+                "«sc.exe start SharedAccess» como administrador.",
+                IsBlocking: false));
+        }
+    }
+
+    private OwnNetworkDnsStatus SnapshotDnsStatus(DnsServer dns, bool running) =>
+        new(
+            Running: running,
+            Statistics: dns.GetStatistics(),
+            BlockedDomainCount: dns.BlockedDomainCount,
+            BlockingEnabled: dns.BlockingEnabled,
+            BlockResponse: dns.BlockResponseMode,
+            Upstreams: dns.Upstreams.Select(u => u.Address.ToString()).ToList(),
+            BlocklistPath: _dnsBlocklistPath);
+
+    private static IReadOnlyDictionary<string, IReadOnlyList<IPAddress>>
+        BuildStaticHosts(HotspotSettings settings, IPAddress gateway)
+    {
+        var hosts = new Dictionary<string, IReadOnlyList<IPAddress>>(
+            StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(settings.LocalDomain))
+        {
+            hosts[$"gateway.{settings.LocalDomain}"] = new[] { gateway };
+            hosts[$"hotspot.{settings.LocalDomain}"] = new[] { gateway };
+        }
+        return hosts;
+    }
+
+    private void OnDhcpHostnameDiscovered(
+        object? sender, DhcpHostnameDiscoveredEventArgs e)
+    {
+        // La fuente más fiable del nombre: la opción 12 del propio
+        // cliente. Pisa el nombre detectado por mDNS/NetBIOS, nunca el
+        // personalizado (ver ClientTracker.NoteName).
+        _clientTracker.NoteName(e.MacAddress, e.Hostname, overwriteExisting: true);
+        _log.Info(
+            $"Red propia: hostname DHCP de {e.MacAddress}: «{e.Hostname}»" +
+            (e.IpAddress is not null ? $" ({e.IpAddress})" : "") + ".");
+    }
+
+    private void OnDhcpLeaseGranted(object? sender, DhcpLeaseEventArgs e)
+    {
+        _log.Info(
+            $"Red propia: concesión DHCP {e.Lease.IpAddress} a {e.Lease.MacAddress}" +
+            (e.Lease.Hostname is not null ? $" «{e.Lease.Hostname}»" : "") +
+            (e.Lease.IsReservation ? " (reserva)" : "") +
+            $" hasta {e.Lease.ExpiresAt.ToLocalTime():HH:mm}.");
+        if (e.Lease.Hostname is not null)
+        {
+            _clientTracker.NoteName(
+                e.Lease.MacAddress, e.Lease.Hostname, overwriteExisting: true);
+        }
+    }
+
+    private void OnDhcpLeaseRenewed(object? sender, DhcpLeaseEventArgs e) =>
+        _log.Info(
+            $"Red propia: concesión DHCP renovada {e.Lease.IpAddress} a " +
+            $"{e.Lease.MacAddress} hasta {e.Lease.ExpiresAt.ToLocalTime():HH:mm}.");
+
+    private void OnDhcpLeaseEnded(object? sender, DhcpLeaseEventArgs e) =>
+        _log.Info(
+            $"Red propia: concesión DHCP terminada {e.Lease.IpAddress} de " +
+            $"{e.Lease.MacAddress} ({e.EndReason}).");
+
+    /// <summary>
+    /// Índice IPv4 y DNS IPv4 de la interfaz de una conexión ICS, por GUID.
+    /// (null, vacío) si no se puede resolver.
+    /// </summary>
+    private (int? Index, List<IPAddress> DnsServers) ResolveNicInfo(
+        string connectionGuid)
+    {
+        try
+        {
+            string wanted = IcsManager.NormalizeGuid(connectionGuid);
+            foreach (NetworkInterface nic in
+                     NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (IcsManager.NormalizeGuid(nic.Id) != wanted)
+                    continue;
+                IPInterfaceProperties props = nic.GetIPProperties();
+                int? index = props.GetIPv4Properties()?.Index;
+                List<IPAddress> dns = props.DnsAddresses
+                    .Where(ip => ip.AddressFamily
+                                 == System.Net.Sockets.AddressFamily.InterNetwork)
+                    .ToList();
+                return (index, dns);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(
+                "No se pudo resolver índice/DNS de la conexión upstream " +
+                $"({ex.Message}); se usará el alias y DNS de reserva si hace falta.");
+        }
+        return (null, new List<IPAddress>());
     }
 
     // ---- Internos ----
@@ -681,6 +1546,23 @@ public sealed class HotspotEngine : IDisposable
         StopWatcher();
         StopDhcpNameListener();
 
+        await StopOwnNetworkServersAsync().ConfigureAwait(false);
+        if (_ownNetworkState is not null)
+        {
+            OwnNetworkState ownState = _ownNetworkState;
+            _ownNetworkState = null;
+            IReadOnlyList<string> warnings =
+                await _winNatManager.TeardownAsync(ownState).ConfigureAwait(false);
+            foreach (string warning in warnings)
+            {
+                RaiseWarning(new DiagnosticWarning(
+                    "OwnNetworkTeardownWarning", warning, IsBlocking: false));
+            }
+            if (warnings.Count == 0)
+                _stoppedSharedAccess = false;
+        }
+        await RestoreSharedAccessIfNeededAsync().ConfigureAwait(false);
+
         if (_icsActivation is not null)
         {
             IcsActivation activation = _icsActivation;
@@ -715,6 +1597,7 @@ public sealed class HotspotEngine : IDisposable
         _downstreamConnectionName = null;
         _currentSsid = null;
         _startedAt = null;
+        _gatewayAddress = null;
         _clientTracker.FlushHistory();
     }
 

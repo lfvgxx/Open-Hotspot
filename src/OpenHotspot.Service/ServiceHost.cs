@@ -82,6 +82,24 @@ internal sealed class ServiceHost : IHotspotIpcHandler
 
         _ipcServer.Start();
 
+        // Red propia huérfana de un apagado brusco: deshacerla antes de
+        // cualquier autoarranque (NAT/firewall/SharedAccess parado no
+        // deben sobrevivir a un reinicio del servicio sin hotspot).
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _engine.ReconcileOwnNetworkStateAsync()
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log.Error(
+                    "Falló la reconciliación de la red propia al iniciar el servicio.",
+                    ex);
+            }
+        });
+
         if (_settings.AutoStartOnServiceStart)
         {
             Mirror("Autoarranque activado: iniciando el hotspot...");
@@ -126,13 +144,13 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         try
         {
             await _engine.StopAsync()
-                .WaitAsync(TimeSpan.FromSeconds(25))
+                .WaitAsync(TimeSpan.FromSeconds(60))
                 .ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
             _log.Warn(
-                "La parada del hotspot no terminó en 25 s; el servicio sale " +
+                "La parada del hotspot no terminó en 60 s; el servicio sale " +
                 "igualmente. Revisa si quedó ICS activo en alguna conexión.");
         }
         catch (Exception ex)
@@ -210,11 +228,15 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 IpcDiagnosticsParams diagParams = parameters is null
                     ? new IpcDiagnosticsParams()
                     : DeserializeParams<IpcDiagnosticsParams>(parameters, method);
+                HotspotSettings diagSettings = CurrentSettings();
+                if (diagParams.NetworkMode is { } diagMode)
+                    diagSettings.NetworkMode = diagMode;
                 string? upstream = diagParams.UpstreamConnectionName
-                                   ?? CurrentSettings().UpstreamConnectionName;
+                                   ?? diagSettings.UpstreamConnectionName;
                 IReadOnlyList<DiagnosticCheck> checks = await Task.Run(
                     () => _engine.RunDiagnostics(
-                        upstream, runningInsideService: _isWindowsService),
+                        upstream, runningInsideService: _isWindowsService,
+                        settings: diagSettings),
                     cancellationToken).ConfigureAwait(false);
                 return new IpcDiagnosticsResult(
                     checks, HotspotDiagnostics.ToWarnings(checks));
@@ -236,6 +258,39 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 return new IpcClientResult(client);
             }
 
+            case "dnsStats":
+                return _engine.GetDnsStatus();
+
+            case "leases":
+            {
+                HotspotSettings settings = CurrentSettings();
+                return new IpcLeasesResult(
+                    _engine.State == HotspotState.Activo,
+                    _engine.State == HotspotState.Activo
+                        ? _engine.CurrentNetworkMode
+                        : settings.NetworkMode,
+                    _engine.GetDhcpLeases(),
+                    settings.DhcpReservations);
+            }
+
+            case "reserveClient":
+            {
+                IpcReserveClientParams reserveParams =
+                    DeserializeParams<IpcReserveClientParams>(parameters, method);
+                return ReserveClient(reserveParams);
+            }
+
+            case "unreserveClient":
+            {
+                IpcUnreserveClientParams unreserveParams =
+                    DeserializeParams<IpcUnreserveClientParams>(parameters, method);
+                return UnreserveClient(unreserveParams.MacAddress);
+            }
+
+            case "reloadDnsBlocklist":
+                _engine.ReloadDnsBlocklist();
+                return _engine.GetDnsStatus();
+
             default:
                 // HotspotIpcServer ya filtra métodos desconocidos; esto es
                 // defensa por si el handler se usa sin el servidor.
@@ -250,7 +305,8 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         HotspotSettings settings = ReloadSettings();
         bool hasOverrides = startParams.Ssid is not null
                             || startParams.Password is not null
-                            || startParams.UpstreamConnectionName is not null;
+                            || startParams.UpstreamConnectionName is not null
+                            || startParams.NetworkMode is not null;
 
         if (hasOverrides)
         {
@@ -265,6 +321,8 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                         ? null
                         : startParams.UpstreamConnectionName;
             }
+            if (startParams.NetworkMode is { } mode)
+                settings.NetworkMode = mode;
             // Los overrides se persisten (SaveSettings valida y protege la
             // clave con DPAPI, y rechaza cambios con el hotspot activo).
             settings = SaveSettings(settings);
@@ -286,6 +344,12 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             throw new HotspotException("InvalidSsid", ssidError);
         if (HotspotValidation.ValidatePassword(incoming.Password) is { } passwordError)
             throw new HotspotException("InvalidPassword", passwordError);
+        HotspotValidation.NormalizeOwnNetwork(incoming);
+        if (incoming.NetworkMode == NetworkMode.OwnNetwork
+            && HotspotValidation.ValidateOwnNetwork(incoming) is { } ownError)
+        {
+            throw new HotspotException("InvalidOwnNetworkSettings", ownError);
+        }
 
         lock (_settingsGate)
         {
@@ -297,7 +361,8 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 || !string.Equals(
                     incoming.UpstreamConnectionName ?? "",
                     _settings.UpstreamConnectionName ?? "",
-                    StringComparison.OrdinalIgnoreCase);
+                    StringComparison.OrdinalIgnoreCase)
+                || !OwnNetworkSettingsEqual(incoming, _settings);
 
             if (hotspotBusy && changesLiveConfig)
             {
@@ -305,9 +370,11 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                     "HotspotActive",
                     "El hotspot está en marcha con la configuración actual. " +
                     "Detenlo antes de cambiar el nombre de la red (SSID), la " +
-                    "clave o la conexión a compartir, para que lo que muestra " +
-                    "la app (y el QR) coincida con la red real. Los ajustes de " +
-                    "autoarranque sí se pueden cambiar en caliente.");
+                    "clave, la conexión a compartir o los ajustes de red " +
+                    "propia, para que lo que muestra la app (y el QR) coincida " +
+                    "con la red real. Los autoarranques y las reservas DHCP " +
+                    "(reserveClient) sí se pueden cambiar en caliente; las " +
+                    "reservas se aplican en el próximo arranque.");
             }
 
             SettingsStore.Save(incoming);
@@ -317,7 +384,8 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 (string.IsNullOrWhiteSpace(_settings.UpstreamConnectionName)
                     ? "(automático)"
                     : $"«{_settings.UpstreamConnectionName}»") +
-                $", autoarranque servicio: {_settings.AutoStartOnServiceStart}.");
+                $", modo de red: {_settings.NetworkMode}, autoarranque " +
+                $"servicio: {_settings.AutoStartOnServiceStart}.");
             return Clone(_settings);
         }
     }
@@ -350,7 +418,11 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             ClientCount: active ? _engine.GetClients().Count : 0,
             ServiceVersion: ServiceVersion,
             ProcessId: Environment.ProcessId,
-            IsService: _isWindowsService);
+            IsService: _isWindowsService,
+            NetworkMode: active ? _engine.CurrentNetworkMode : settings.NetworkMode,
+            GatewayAddress: _engine.GatewayAddress,
+            DhcpServerRunning: _engine.DhcpServerRunning,
+            DnsServerRunning: _engine.DnsServerRunning);
     }
 
     private static T DeserializeParams<T>(JsonElement? parameters, string method)
@@ -380,14 +452,135 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         }
     }
 
-    private static HotspotSettings Clone(HotspotSettings settings) => new()
+    private IpcReservationsResult ReserveClient(IpcReserveClientParams parameters)
     {
-        Ssid = settings.Ssid,
-        Password = settings.Password,
-        UpstreamConnectionName = settings.UpstreamConnectionName,
-        AutoStartHotspot = settings.AutoStartHotspot,
-        AutoStartOnServiceStart = settings.AutoStartOnServiceStart,
-    };
+        if (string.IsNullOrWhiteSpace(parameters.MacAddress))
+        {
+            throw new HotspotException(
+                "InvalidParams",
+                "Falta la dirección MAC del cliente a reservar (params.macAddress).");
+        }
+
+        string? ipAddress = string.IsNullOrWhiteSpace(parameters.IpAddress)
+            ? null
+            : parameters.IpAddress.Trim();
+        if (ipAddress is null)
+        {
+            // Reservar la IP que el cliente tiene ahora: primero la
+            // concesión DHCP propia, si no la tabla de clientes/historial.
+            string mac = MacAddressInfo.Normalize(parameters.MacAddress)
+                ?? throw new HotspotException(
+                    "InvalidReservation",
+                    $"«{parameters.MacAddress}» no es una dirección MAC válida.");
+            ipAddress = _engine.GetDhcpLeases()
+                .FirstOrDefault(l => string.Equals(
+                    l.MacAddress, mac, StringComparison.OrdinalIgnoreCase))
+                ?.IpAddress
+                ?? _engine.GetClientHistory()
+                    .FirstOrDefault(c => string.Equals(
+                        c.MacAddress, mac, StringComparison.OrdinalIgnoreCase))
+                    ?.IpAddress;
+            if (string.IsNullOrWhiteSpace(ipAddress))
+            {
+                throw new HotspotException(
+                    "InvalidReservation",
+                    $"No se conoce la IP actual de {mac}, así que no se puede " +
+                    "reservar automáticamente. Indica la IP a reservar o " +
+                    "espera a que el dispositivo se conecte al hotspot.");
+            }
+        }
+
+        lock (_settingsGate)
+        {
+            HotspotSettings settings = ReloadSettingsLocked();
+            DhcpReservationSetting reservation = DhcpReservations.AddOrUpdate(
+                settings, parameters.MacAddress, ipAddress, parameters.Name);
+            SettingsStore.Save(settings);
+            _settings = Clone(settings);
+            bool active = _engine.State == HotspotState.Activo;
+            _log.Info(
+                $"Reserva DHCP guardada vía IPC: {reservation.MacAddress} -> " +
+                $"{reservation.IpAddress}" +
+                (active ? " (se aplicará en el próximo arranque)." : "."));
+            return new IpcReservationsResult(
+                Clone(settings).DhcpReservations,
+                AppliesOnNextStart: active,
+                Message: active
+                    ? $"Reserva guardada: {reservation.MacAddress} tendrá la IP " +
+                      $"{reservation.IpAddress} en el próximo arranque en modo " +
+                      "red propia."
+                    : $"Reserva guardada: {reservation.MacAddress} tendrá la IP " +
+                      $"{reservation.IpAddress} al arrancar en modo red propia.");
+        }
+    }
+
+    private IpcReservationsResult UnreserveClient(string macAddress)
+    {
+        if (string.IsNullOrWhiteSpace(macAddress))
+        {
+            throw new HotspotException(
+                "InvalidParams",
+                "Falta la dirección MAC de la reserva a quitar (params.macAddress).");
+        }
+        lock (_settingsGate)
+        {
+            HotspotSettings settings = ReloadSettingsLocked();
+            bool removed = DhcpReservations.Remove(settings, macAddress);
+            if (removed)
+            {
+                SettingsStore.Save(settings);
+                _settings = Clone(settings);
+            }
+            bool active = _engine.State == HotspotState.Activo;
+            _log.Info(removed
+                ? $"Reserva DHCP retirada vía IPC para {macAddress}."
+                : $"Se pidió retirar una reserva inexistente para {macAddress}.");
+            return new IpcReservationsResult(
+                Clone(settings).DhcpReservations,
+                AppliesOnNextStart: active,
+                Message: removed
+                    ? "Reserva retirada; se aplicará en el próximo arranque en " +
+                      "modo red propia."
+                    : "Ese dispositivo no tenía reserva; no se ha cambiado nada.");
+        }
+    }
+
+    /// <summary>Recarga ajustes asumiendo _settingsGate adquirido.</summary>
+    private HotspotSettings ReloadSettingsLocked()
+    {
+        HotspotSettings loaded = SettingsStore.Load();
+        _settings = Clone(loaded);
+        return loaded;
+    }
+
+    /// <summary>
+    /// Igualdad de los ajustes que solo pueden cambiar con el hotspot
+    /// detenido (modo de red y todo lo de la red propia).
+    /// </summary>
+    private static bool OwnNetworkSettingsEqual(
+        HotspotSettings a, HotspotSettings b) =>
+        a.NetworkMode == b.NetworkMode
+        && string.Equals(a.OwnNetworkGatewayAddress, b.OwnNetworkGatewayAddress,
+                         StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.DhcpPoolStart ?? "", b.DhcpPoolStart ?? "",
+                         StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.DhcpPoolEnd ?? "", b.DhcpPoolEnd ?? "",
+                         StringComparison.OrdinalIgnoreCase)
+        && a.DnsUpstreamAuto == b.DnsUpstreamAuto
+        && a.DnsUpstreamServers.SequenceEqual(
+            b.DnsUpstreamServers, StringComparer.OrdinalIgnoreCase)
+        && a.DnsBlockingEnabled == b.DnsBlockingEnabled
+        && a.DnsBlockResponse == b.DnsBlockResponse
+        && string.Equals(a.DnsBlocklistPath ?? "", b.DnsBlocklistPath ?? "",
+                         StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.LocalDomain ?? "", b.LocalDomain ?? "",
+                         StringComparison.OrdinalIgnoreCase);
+        // Las reservas quedan fuera a propósito: se aplican en el próximo
+        // arranque, así que cambiarlas en caliente (reserveClient o un
+        // saveSettings) es seguro y no debe chocar con HotspotActive.
+
+    private static HotspotSettings Clone(HotspotSettings settings) =>
+        settings.Clone();
 
     private void Mirror(string message)
     {

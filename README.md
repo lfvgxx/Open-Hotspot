@@ -21,8 +21,14 @@ directo elevado queda como fallback si no hay servicio) y `ohctl`
 opera por IPC con fallback directo. Guía de instalación y prueba paso
 a paso en [docs/FASE2.md](docs/FASE2.md); detalle técnico del
 servicio/IPC en [docs/FASE2-BLOQUE1.md](docs/FASE2-BLOQUE1.md).
-Pendiente de la fase: DHCP/DNS propios (chocan con ICS; diseño en
-[docs/FASE2.md](docs/FASE2.md#dhcpdns-propios-diseño-pendiente-fases-3)).
+
+**Modo «red propia» experimental**: DHCP/DNS propios (nombre de
+dispositivo, reservas, bloqueo DNS) con WinNAT como NAT interino,
+detrás de un selector de modo; ICS sigue siendo el modo estable por
+defecto. Requiere Hyper-V (proveedor NetNat) y pasar las puertas de
+prueba del spike D en el PC real. Guía en
+[docs/FASE-RED-PROPIA.md](docs/FASE-RED-PROPIA.md); investigación en
+[docs/SPIKE-D.md](docs/SPIKE-D.md).
 
 - [x] Plan completo por fases: [docs/PLAN.md](docs/PLAN.md)
 - [x] Fase 0: spikes A (AP), B (ICS) y C (inventario) — ver
@@ -40,8 +46,10 @@ Pendiente de la fase: DHCP/DNS propios (chocan con ICS; diseño en
 - [x] Fase 2 bloque 3: guía completa [docs/FASE2.md](docs/FASE2.md) y
       scripts idempotentes de instalar/desinstalar el servicio
       (`scripts/instalar-servicio.ps1`, `scripts/desinstalar-servicio.ps1`)
-- [ ] DHCP/DNS propios con bloqueo (diseño pendiente: conviven mal con
-      ICS; modo red propia experimental o fase 3, ver docs/FASE2.md)
+- [x] DHCP/DNS propios con bloqueo, integrados como modo «red propia»
+      experimental sobre WinNAT (spike D: ICS solo-NAT no soportado).
+      Pendiente: prueba con puertas en el PC de Leo
+      (docs/FASE-RED-PROPIA.md)
 - [ ] Fase 3: driver NDIS propio (NAT/firewall/límites por cliente)
 
 ## Estructura
@@ -68,6 +76,8 @@ Open Hotspot/
    ├─ FASE1.md                guía de prueba del MVP
    ├─ FASE2.md                guía fase 2: instalar servicio y probar
    ├─ FASE2-BLOQUE1.md        detalle técnico servicio/IPC/DPAPI/QR
+   ├─ SPIKE-D.md              investigación: ICS solo-NAT vs WinNAT
+   ├─ FASE-RED-PROPIA.md      modo red propia experimental (WinNAT+DHCP/DNS)
    └─ decisiones.md           resultados y decisiones de los spikes
 ```
 

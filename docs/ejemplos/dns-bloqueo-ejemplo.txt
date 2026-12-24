@@ -1,0 +1,17 @@
+# Lista de bloqueo DNS de EJEMPLO para Open Hotspot.
+#
+# Solo contiene dominios de prueba (.test no existe en Internet): sirve
+# para comprobar que el bloqueo funciona sin bloquear nada real. Para
+# bloquear de verdad, sustituye el contenido por los dominios que quieras
+# bloquear, uno por línea.
+#
+# Formatos aceptados (ver DnsBlocklist):
+#   0.0.0.0 dominio        estilo hosts de bloqueo
+#   127.0.0.1 dominio      variante clásica
+#   dominio                dominio a secas
+# Bloquear un dominio bloquea también sus subdominios.
+# Comentarios con # o ;.
+
+0.0.0.0 ads.ejemplo.test
+127.0.0.1 tracker.ejemplo.test
+telemetria.ejemplo.test

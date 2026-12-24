@@ -161,9 +161,96 @@
                             Click="RefreshButton_Click" />
                 </Grid>
 
+
+                <!-- Modo de red: ICS estable o red propia experimental -->
+                <Label Content="Modo de red" Margin="0,14,0,0"
+                       Target="{Binding ElementName=NetworkModeCombo}" />
+                <ComboBox x:Name="NetworkModeCombo"
+                          SelectionChanged="NetworkModeCombo_SelectionChanged">
+                    <ComboBoxItem Content="ICS de Windows (estable, recomendado)" Tag="Ics" />
+                    <ComboBoxItem Content="Red propia — DHCP/DNS propios (experimental)" Tag="OwnNetwork" />
+                </ComboBox>
+
+                <Border x:Name="OwnNetworkPanel" Visibility="Collapsed"
+                        Background="{DynamicResource BannerBrush}"
+                        BorderBrush="{DynamicResource BannerBorderBrush}"
+                        BorderThickness="1" CornerRadius="6" Padding="14,12"
+                        Margin="0,10,0,0">
+                    <StackPanel>
+                        <TextBlock Text="Red propia (experimental)"
+                                   FontSize="15" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource BannerTextBrush}" />
+                        <TextBlock Margin="0,6,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource BannerTextBrush}"
+                                   Text="Open Hotspot reparte las IPs (DHCP con nombre de dispositivo y reservas) y resuelve el DNS (con bloqueo por lista), usando WinNAT de Windows como NAT. Requiere Hyper-V activado (proveedor NetNat), no puede coexistir con otro NAT (WSL2/Docker) y el tráfico sale por la ruta por defecto del PC. Al detener se deshace todo. Si algo falla, vuelve al modo ICS. Guía: docs\FASE-RED-PROPIA.md." />
+
+                        <Label Content="IP gateway (subred /24 de los clientes)" Margin="0,12,0,0" />
+                        <TextBox x:Name="GatewayBox" />
+                        <Grid Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <Label Content="Pool DHCP: inicio (vacío = .100)" />
+                                <TextBox x:Name="PoolStartBox" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <Label Content="Pool DHCP: fin (vacío = .200)" />
+                                <TextBox x:Name="PoolEndBox" />
+                            </StackPanel>
+                        </Grid>
+                        <Label Content="Dominio local (vacío = ninguno)" Margin="0,10,0,0" />
+                        <TextBox x:Name="LocalDomainBox" />
+
+                        <CheckBox x:Name="DnsUpstreamAutoCheck" Margin="0,14,0,0"
+                                  Content="DNS upstream automático (el de la conexión a compartir)"
+                                  Checked="DnsUpstreamAutoCheck_Changed"
+                                  Unchecked="DnsUpstreamAutoCheck_Changed" />
+                        <Label Content="DNS upstream manuales (separados por comas)" Margin="0,8,0,0" />
+                        <TextBox x:Name="DnsUpstreamBox" />
+                        <TextBlock Style="{StaticResource MutedText}" Margin="0,4,0,0"
+                                   Text="En automático, si la conexión no anuncia DNS se usan 1.1.1.1 y 8.8.8.8." />
+
+                        <CheckBox x:Name="DnsBlockingCheck" Margin="0,14,0,0"
+                                  Content="Bloquear dominios de la lista (estilo Pi-hole)" />
+                        <Label Content="Respuesta a un dominio bloqueado" Margin="0,10,0,0" />
+                        <ComboBox x:Name="BlockResponseCombo">
+                            <ComboBoxItem Content="NXDOMAIN (no existe; recomendado)" Tag="NxDomain" />
+                            <ComboBoxItem Content="0.0.0.0 (estilo hosts)" Tag="ZeroAddress" />
+                        </ComboBox>
+                        <Label Content="Archivo de lista de bloqueo" Margin="0,10,0,0" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="BlocklistPathBox" Grid.Column="0" />
+                            <Button x:Name="BlocklistBrowseButton" Grid.Column="1"
+                                    Content="Examinar…"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Margin="8,0,0,0"
+                                    Click="BlocklistBrowseButton_Click" />
+                            <Button x:Name="BlocklistReloadButton" Grid.Column="2"
+                                    Content="Recargar lista"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Margin="8,0,0,0"
+                                    Click="BlocklistReloadButton_Click" />
+                        </Grid>
+                        <TextBlock x:Name="DnsStatsText" Style="{StaticResource MutedText}"
+                                   Margin="0,10,0,0" TextWrapping="Wrap"
+                                   Text="DNS propio detenido. Las estadísticas aparecerán aquí al arrancar en red propia." />
+                        <TextBlock Style="{StaticResource MutedText}" Margin="0,6,0,0"
+                                   TextWrapping="Wrap"
+                                   Text="Reserva de IP fija: usa el botón «Reservar IP» en la fila de cada cliente. Se aplica en el próximo arranque en red propia." />
+                    </StackPanel>
+                </Border>
+
                 <TextBlock x:Name="ActiveConfigHint" Visibility="Collapsed"
                            Style="{StaticResource MutedText}" Margin="0,8,0,0"
-                           Text="El hotspot está en marcha con esta configuración. Deténlo para cambiar el nombre de la red, la clave o la conexión a compartir; los autoarranques sí se pueden cambiar ahora." />
+                           Text="El hotspot está en marcha con esta configuración. Deténlo para cambiar el nombre de la red, la clave, la conexión a compartir o los ajustes de red propia; los autoarranques y las reservas de IP sí se pueden cambiar ahora." />
 
                 <CheckBox x:Name="AutoStartServiceCheck"
                           Content="Iniciar el hotspot automáticamente al iniciar el servicio (con Windows, si el servicio está en automático)"
@@ -284,11 +371,18 @@
                                                 </TextBlock.Style>
                                             </TextBlock>
                                         </Grid>
-                                        <Button Grid.Column="1" Content="Guardar nombre"
-                                                Style="{StaticResource SecondaryButton}"
-                                                Margin="8,0,0,0" Padding="10,3"
-                                                Visibility="{Binding IsDirty, Converter={StaticResource BoolToVisibility}}"
-                                                Click="ClientRenameButton_Click" />
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                            <Button Content="Guardar nombre"
+                                                    Style="{StaticResource SecondaryButton}"
+                                                    Margin="8,0,0,0" Padding="10,3"
+                                                    Visibility="{Binding IsDirty, Converter={StaticResource BoolToVisibility}}"
+                                                    Click="ClientRenameButton_Click" />
+                                            <Button Content="{Binding ReserveButtonText}"
+                                                    Style="{StaticResource SecondaryButton}"
+                                                    Margin="8,0,0,0" Padding="10,3"
+                                                    ToolTip="Reserva la IP actual de este dispositivo para que siempre reciba la misma en modo red propia (se aplica en el próximo arranque). Si ya tiene reserva, la quita."
+                                                    Click="ClientReserveButton_Click" />
+                                        </StackPanel>
                                     </Grid>
                                     <TextBlock Text="{Binding VendorLine}"
                                                Style="{StaticResource MutedText}"

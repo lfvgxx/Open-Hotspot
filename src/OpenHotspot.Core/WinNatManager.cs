@@ -1,0 +1,1209 @@
+// Gestión de la «red propia» experimental: NAT WinNAT + IP gateway +
+// forwarding + reglas de firewall, con estado persistente para deshacer
+// todo también tras un reinicio del servicio. Diseño y puertas de
+// decisión en docs/SPIKE-D.md; guía de uso/prueba en
+// docs/FASE-RED-PROPIA.md.
+//
+// Por qué PowerShell y no CIM/WMI directo ni P/Invoke:
+//  - No hay API Win32 documentada para NetNat; la superficie soportada es
+//    el cmdlet (New-NetNat/Get-NetNat/Remove-NetNat) sobre la clase CIM
+//    MSFT_NetNat de root/StandardCimv2 (spike D §2.4).
+//  - System.Management no está en la BCL sin NuGet. El truco COM
+//    WbemScripting.SWbemLocator que ya usa Diagnostics.cs sirve para
+//    leer, pero crear instancias MSFT_NetNat/MSFT_NetIPAddress/
+//    MSFT_NetFirewallRule con Put_ es indocumentado y frágil (decenas de
+//    propiedades con valores por defecto que el cmdlet rellena).
+//  - Los cmdlets son la vía que Microsoft documenta para WinNAT, IP
+//    estática, forwarding y firewall; si algo cambia en Windows, fallan
+//    con un error legible que registramos tal cual.
+// Seguridad de la invocación: los scripts son constantes en este archivo
+// y ningún dato del usuario se interpola en el texto del script. Los
+// parámetros viajan en variables de entorno del proceso hijo (OH_*), que
+// PowerShell lee como valores, nunca como código: no hay inyección
+// posible aunque un adaptador se llame «"; Remove-NetNat; "». Además los
+// valores se validan antes (IPs parseadas, prefijo construido por
+// nosotros, nombre NAT fijo «OpenHotspot»).
+// Coste: cada operación arranca powershell.exe (~0,5-2 s). El arranque de
+// la red propia hace ~5 invocaciones y la parada ~5; aceptable frente a
+// los segundos que ya tarda el AP, y cada paso queda registrado.
+//
+// Reglas que este archivo garantiza:
+//  - Jamás se borra un NAT ajeno: si existe un NAT que no sea el nuestro
+//    («OpenHotspot» con nuestro prefijo), el arranque se niega antes de
+//    tocar nada. Windows solo admite un prefijo NAT por host.
+//  - Todo lo que se toca se anota antes en own-network-state.json
+//    (valores previos de forwarding, si la IP gateway ya existía, si
+//    paramos SharedAccess...) y se deshace en orden inverso.
+//  - No se toca el registro: ni SharedAccess\Parameters ni IPEnableRouter
+//    (spike D §5).
+
+using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace OpenHotspot.Core;
+
+/// <summary>Un objeto NAT existente en el host, según Get-NetNat.</summary>
+internal sealed record NetNatInfo(string Name, string Prefix, bool Active);
+
+/// <summary>Una ruta por defecto IPv4 del host, según Get-NetRoute.</summary>
+internal sealed record DefaultRouteInfo(
+    string InterfaceAlias, int InterfaceIndex, string NextHop, int TotalMetric);
+
+/// <summary>
+/// Foto del host relevante para la red propia: proveedor NetNat, NATs
+/// existentes, rutas por defecto, forwarding de los alias pedidos y quién
+/// tiene ya la IP gateway. Se obtiene con una sola invocación PowerShell.
+/// </summary>
+internal sealed record WinNatQueryResult(
+    bool ProviderAvailable,
+    string? ProviderError,
+    IReadOnlyList<NetNatInfo> Nats,
+    IReadOnlyList<DefaultRouteInfo> DefaultRoutes,
+    IReadOnlyDictionary<string, bool?> ForwardingByAlias,
+    IReadOnlyList<string> GatewayIpOwners);
+
+/// <summary>
+/// Estado persistente de una sesión de red propia
+/// (%ProgramData%\OpenHotspot\own-network-state.json). Se escribe antes de
+/// tocar nada y se actualiza tras cada paso; si el servicio muere a mitad,
+/// el siguiente arranque lo usa para deshacer lo que quede (reconciliación).
+/// </summary>
+internal sealed class OwnNetworkState
+{
+    public int Version { get; set; } = 1;
+    public DateTimeOffset StartedAt { get; set; }
+    public int ProcessId { get; set; }
+    public string NatName { get; set; } = WinNatManager.NatName;
+    public string NatPrefix { get; set; } = "";
+    public bool NatCreatedByUs { get; set; }
+    public string GatewayAddress { get; set; } = "";
+    public bool GatewayIpAddedByUs { get; set; }
+    public string DownstreamAlias { get; set; } = "";
+    public int DownstreamInterfaceIndex { get; set; }
+    public string UpstreamAlias { get; set; } = "";
+    public int UpstreamInterfaceIndex { get; set; }
+    public bool? DownstreamForwardingBefore { get; set; }
+    public bool? UpstreamForwardingBefore { get; set; }
+    public List<string> FirewallRules { get; set; } = new();
+    public bool SharedAccessWasRunning { get; set; }
+    public bool StoppedSharedAccess { get; set; }
+}
+
+/// <summary>Datos para montar la red propia (ya validados por el motor).</summary>
+internal sealed record OwnNetworkSetupRequest(
+    IPAddress Gateway,
+    string NatPrefix,
+    string DownstreamAlias,
+    int DownstreamInterfaceIndex,
+    string UpstreamAlias,
+    int UpstreamInterfaceIndex,
+    bool SharedAccessWasRunning,
+    bool StoppedSharedAccess);
+
+internal sealed class WinNatManager
+{
+    /// <summary>Nombre fijo de nuestro objeto NAT. Nunca se borra otro.</summary>
+    public const string NatName = "OpenHotspot";
+
+    /// <summary>Reglas de firewall propias (se crean al arrancar, se borran al parar).</summary>
+    public static readonly IReadOnlyList<string> FirewallRuleNames =
+        new[] { "OpenHotspot-DHCP", "OpenHotspot-DNS-UDP", "OpenHotspot-DNS-TCP" };
+
+    private static readonly JsonSerializerOptions StateJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+
+    private readonly HotspotLogger _log;
+
+    public WinNatManager(HotspotLogger log) => _log = log;
+
+    // ------------------------------------------------------------------
+    // Consulta y preflight
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Una invocación PowerShell con todo lo que el preflight necesita.
+    /// No toca nada. Lanza HotspotException "WinNatQueryFailed" si ni
+    /// siquiera se puede ejecutar PowerShell.
+    /// </summary>
+    public async Task<WinNatQueryResult> QueryAsync(
+        string? alias1 = null, string? alias2 = null, IPAddress? gateway = null,
+        TimeSpan? timeout = null)
+    {
+        var env = new Dictionary<string, string>
+        {
+            ["OH_ALIAS_1"] = alias1 ?? "",
+            ["OH_ALIAS_2"] = alias2 ?? "",
+            ["OH_GATEWAY_IP"] = gateway?.ToString() ?? "",
+        };
+        string output = await RunPowerShellAsync(
+            QueryScript, env, timeout ?? TimeSpan.FromSeconds(45),
+            "consultar el estado de WinNAT (Get-NetNat)", "WinNatQueryFailed")
+            .ConfigureAwait(false);
+
+        JsonObject root = ParseJsonObject(output, "WinNatQueryFailed");
+        var nats = AsArray(root["nats"]).OfType<JsonObject>()
+            .Select(n => new NetNatInfo(
+                GetText(n, "name") ?? "",
+                GetText(n, "prefix") ?? "",
+                GetBool(n, "active")))
+            .ToList();
+        var routes = AsArray(root["defaultRoutes"]).OfType<JsonObject>()
+            .Select(r => new DefaultRouteInfo(
+                GetText(r, "alias") ?? "",
+                GetInt(r, "ifIndex"),
+                GetText(r, "nextHop") ?? "",
+                GetInt(r, "routeMetric") + GetInt(r, "interfaceMetric")))
+            .OrderBy(r => r.TotalMetric)
+            .ToList();
+        var forwarding = new Dictionary<string, bool?>(
+            StringComparer.OrdinalIgnoreCase);
+        if (root["forwarding"] is JsonObject forwardingObject)
+        {
+            foreach ((string alias, JsonNode? value) in forwardingObject)
+            {
+                string? text = value is null ? null : SafeText(value);
+                forwarding[alias] = text switch
+                {
+                    "Enabled" => true,
+                    "Disabled" => false,
+                    _ => null,
+                };
+            }
+        }
+        var owners = AsArray(root["gatewayIpOwners"])
+            .Select(SafeText)
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Cast<string>()
+            .ToList();
+
+        return new WinNatQueryResult(
+            ProviderAvailable: GetBool(root, "providerAvailable"),
+            ProviderError: GetText(root, "providerError"),
+            Nats: nats,
+            DefaultRoutes: routes,
+            ForwardingByAlias: forwarding,
+            GatewayIpOwners: owners);
+    }
+
+    /// <summary>
+    /// Puertas 1 y 2 del spike D sobre la foto de <see cref="QueryAsync"/>:
+    /// proveedor NetNat presente y ningún NAT ajeno. Devuelve true si ya
+    /// existe nuestro NAT con el prefijo pedido (se adopta: típico resto
+    /// de una sesión anterior que murió sin limpiar). Lanza
+    /// HotspotException accionable si no se puede arrancar; no toca nada.
+    /// </summary>
+    public bool ValidateNatPreflight(WinNatQueryResult query, string natPrefix)
+    {
+        if (!query.ProviderAvailable)
+        {
+            throw new HotspotException(
+                "WinNatUnavailable",
+                "El modo red propia necesita WinNAT (New-NetNat) y este Windows " +
+                "no lo ofrece: Get-NetNat falló" +
+                (string.IsNullOrWhiteSpace(query.ProviderError)
+                    ? "."
+                    : $" con «{Truncate(query.ProviderError, 200)}».") +
+                " Casi siempre significa que Hyper-V no está activado. Actívalo " +
+                "en «Activar o desactivar las características de Windows» " +
+                "(Hyper-V; edición Pro, virtualización en BIOS y reinicio) o " +
+                "comprueba en PowerShell como administrador que «Get-NetNat» " +
+                "responde. Mientras tanto, el modo ICS sigue funcionando sin " +
+                "tocar nada. Detalle en docs\\FASE-RED-PROPIA.md.");
+        }
+
+        NetNatInfo? ours = query.Nats.FirstOrDefault(n =>
+            string.Equals(n.Name, NatName, StringComparison.OrdinalIgnoreCase));
+        List<NetNatInfo> foreign = query.Nats
+            .Where(n => !string.Equals(n.Name, NatName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (foreign.Count > 0)
+        {
+            string list = string.Join(", ", foreign.Select(
+                n => $"«{n.Name}» ({n.Prefix})"));
+            throw new HotspotException(
+                "ForeignNatPresent",
+                $"Ya existe un NAT de WinNAT en este PC: {list}. Windows solo " +
+                "admite un prefijo NAT por equipo (suele ser de WSL2, Docker o " +
+                "el Default Switch de Hyper-V) y Open Hotspot jamás borra un " +
+                "NAT ajeno. Cierra el programa dueño de ese NAT (o acepta no " +
+                "usarlo mientras dure el hotspot) y vuelve a intentarlo; o usa " +
+                "el modo ICS, que no tiene este conflicto.");
+        }
+
+        if (ours is not null
+            && !string.Equals(ours.Prefix, natPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HotspotException(
+                "ForeignNatPresent",
+                $"Existe un NAT llamado «{NatName}» pero con otro prefijo " +
+                $"({ours.Prefix}) distinto del configurado ({natPrefix}). Si es " +
+                "resto de una sesión anterior con otra subred, retíralo a mano " +
+                "en PowerShell como administrador con «Remove-NetNat -Name " +
+                $"{NatName}» y reintenta; Open Hotspot no lo borra sin saber " +
+                "si lo creaste tú para otra cosa.");
+        }
+
+        return ours is not null;
+    }
+
+    // ------------------------------------------------------------------
+    // Montaje y desmontaje
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Monta la red propia: IP gateway en el downstream, forwarding en
+    /// downstream y upstream (guardando el valor previo), NAT WinNAT y
+    /// reglas de firewall acotadas. Escribe own-network-state.json antes
+    /// de tocar nada y tras cada paso. Si un paso falla, deshace lo hecho
+    /// en orden inverso y relanza; el archivo de estado solo queda si el
+    /// deshacer también falló (para reconciliar en el próximo arranque).
+    /// </summary>
+    public async Task<OwnNetworkState> SetupAsync(OwnNetworkSetupRequest request)
+    {
+        // Valores previos, antes de tocar nada. Si no se puede leer el
+        // forwarding de alguna interfaz, mejor no empezar: no sabríamos
+        // restaurarlo.
+        WinNatQueryResult before = await QueryAsync(
+            request.DownstreamAlias, request.UpstreamAlias, request.Gateway)
+            .ConfigureAwait(false);
+        bool? downstreamForwarding =
+            before.ForwardingByAlias.GetValueOrDefault(request.DownstreamAlias);
+        bool? upstreamForwarding =
+            before.ForwardingByAlias.GetValueOrDefault(request.UpstreamAlias);
+        if (downstreamForwarding is null || upstreamForwarding is null)
+        {
+            string which = downstreamForwarding is null
+                ? $"«{request.DownstreamAlias}»"
+                : $"«{request.UpstreamAlias}»";
+            throw new HotspotException(
+                "WinNatSetupFailed",
+                $"No se pudo leer el estado de reenvío (Forwarding) de la " +
+                $"interfaz {which} con Get-NetIPInterface, así que no se toca " +
+                "nada: sin conocer el valor previo no se podría restaurar. " +
+                "Comprueba que el adaptador sigue presente y reintenta.");
+        }
+
+        bool gatewayIpExistedBefore = before.GatewayIpOwners.Any(owner =>
+            string.Equals(owner, request.DownstreamAlias,
+                          StringComparison.OrdinalIgnoreCase));
+        var state = new OwnNetworkState
+        {
+            // Si el montaje muere a mitad de crear reglas, el deshacer
+            // debe intentar retirarlas igualmente (es idempotente).
+            FirewallRules = FirewallRuleNames.ToList(),
+            StartedAt = DateTimeOffset.Now,
+            ProcessId = Environment.ProcessId,
+            NatPrefix = request.NatPrefix,
+            GatewayAddress = request.Gateway.ToString(),
+            DownstreamAlias = request.DownstreamAlias,
+            DownstreamInterfaceIndex = request.DownstreamInterfaceIndex,
+            UpstreamAlias = request.UpstreamAlias,
+            UpstreamInterfaceIndex = request.UpstreamInterfaceIndex,
+            DownstreamForwardingBefore = downstreamForwarding,
+            UpstreamForwardingBefore = upstreamForwarding,
+            SharedAccessWasRunning = request.SharedAccessWasRunning,
+            StoppedSharedAccess = request.StoppedSharedAccess,
+        };
+        SaveState(state);
+        _log.Info(
+            $"Red propia: estado previo guardado en {AppPaths.OwnNetworkStatePath} " +
+            $"(forwarding downstream {(downstreamForwarding.Value ? "activado" : "desactivado")}, " +
+            $"upstream {(upstreamForwarding.Value ? "activado" : "desactivado")}).");
+
+        try
+        {
+            // 1) IP gateway estática en el downstream.
+            _log.Info(
+                $"Red propia: asignando la IP gateway {request.Gateway}/24 al " +
+                $"adaptador «{request.DownstreamAlias}»...");
+            string ipOutput = await RunPowerShellAsync(
+                AddGatewayIpScript,
+                InterfaceEnv(request.DownstreamAlias,
+                             request.DownstreamInterfaceIndex,
+                             ("OH_GATEWAY_IP", request.Gateway.ToString())),
+                TimeSpan.FromSeconds(45),
+                "asignar la IP gateway (New-NetIPAddress)", "WinNatSetupFailed")
+                .ConfigureAwait(false);
+            bool ipExisted = GetBool(
+                ParseJsonObject(ipOutput, "WinNatSetupFailed"), "existed");
+            // La foto previa manda si el script y ella discrepan: solo se
+            // retira al parar lo que seguro pusimos nosotros.
+            state.GatewayIpAddedByUs = !ipExisted && !gatewayIpExistedBefore;
+            SaveState(state);
+            _log.Info(ipExisted
+                ? $"Red propia: la IP {request.Gateway} ya estaba en " +
+                  $"«{request.DownstreamAlias}»; se reutiliza y no se retirará al parar."
+                : $"Red propia: IP gateway {request.Gateway}/24 asignada.");
+
+            // 2) Forwarding IPv4 en downstream y upstream.
+            await SetForwardingAsync(
+                request.DownstreamAlias, request.DownstreamInterfaceIndex,
+                enabled: true, "downstream").ConfigureAwait(false);
+            await SetForwardingAsync(
+                request.UpstreamAlias, request.UpstreamInterfaceIndex,
+                enabled: true, "upstream").ConfigureAwait(false);
+
+            // 3) NAT WinNAT por prefijo (adoptar el nuestro si ya existe).
+            _log.Info(
+                $"Red propia: creando el NAT WinNAT «{NatName}» para " +
+                $"{request.NatPrefix}...");
+            string natOutput = await RunPowerShellAsync(
+                CreateNatScript,
+                new Dictionary<string, string>
+                {
+                    ["OH_NAT_NAME"] = NatName,
+                    ["OH_NAT_PREFIX"] = request.NatPrefix,
+                },
+                TimeSpan.FromSeconds(60),
+                "crear el NAT WinNAT (New-NetNat)", "WinNatSetupFailed")
+                .ConfigureAwait(false);
+            bool natCreated = GetBool(
+                ParseJsonObject(natOutput, "WinNatSetupFailed"), "created");
+            state.NatCreatedByUs = natCreated;
+            SaveState(state);
+            _log.Info(natCreated
+                ? $"Red propia: NAT «{NatName}» ({request.NatPrefix}) creado."
+                : $"Red propia: NAT «{NatName}» ({request.NatPrefix}) ya existía; se adopta.");
+
+            // 4) Firewall: solo DHCP/DNS, solo desde el downstream/subred.
+            _log.Info(
+                "Red propia: creando reglas de firewall OpenHotspot-* " +
+                "(DHCP UDP 67 y DNS UDP/TCP 53, acotadas al adaptador del hotspot)...");
+            await RunPowerShellAsync(
+                EnsureFirewallScript,
+                new Dictionary<string, string>
+                {
+                    ["OH_ALIAS"] = request.DownstreamAlias,
+                    ["OH_SUBNET"] = request.NatPrefix,
+                },
+                TimeSpan.FromSeconds(45),
+                "crear las reglas de firewall (New-NetFirewallRule)",
+                "WinNatSetupFailed").ConfigureAwait(false);
+            state.FirewallRules = FirewallRuleNames.ToList();
+            SaveState(state);
+            _log.Info("Red propia: reglas de firewall creadas.");
+
+            return state;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(
+                "Red propia: el montaje falló; deshaciendo lo hecho en orden inverso.",
+                ex);
+            List<string> warnings = await TeardownCoreAsync(
+                state, restoreSharedAccess: false).ConfigureAwait(false);
+            if (warnings.Count == 0)
+            {
+                DeleteStateFile();
+            }
+            else
+            {
+                _log.Warn(
+                    "Red propia: el deshacer tras el fallo dejó avisos (" +
+                    string.Join(" ", warnings) +
+                    "); el archivo de estado queda para reconciliar en el " +
+                    "próximo arranque.");
+                SaveState(state);
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Deshace una sesión de red propia en orden inverso: firewall, NAT,
+    /// forwarding a su valor previo, IP gateway si la pusimos nosotros y
+    /// SharedAccess si lo paramos. Best-effort paso a paso: un fallo no
+    /// impide intentar el resto; los problemas vuelven como avisos en
+    /// español para mostrarlos (nunca se deja la red rota en silencio).
+    /// Borra el archivo de estado solo si todo salió bien.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> TeardownAsync(OwnNetworkState state)
+    {
+        List<string> warnings = await TeardownCoreAsync(
+            state, restoreSharedAccess: true).ConfigureAwait(false);
+        if (warnings.Count == 0)
+            DeleteStateFile();
+        else
+            SaveState(state);
+        return warnings;
+    }
+
+    private async Task<List<string>> TeardownCoreAsync(
+        OwnNetworkState state, bool restoreSharedAccess)
+    {
+        var warnings = new List<string>();
+
+        async Task StepAsync(string what, Func<Task> action)
+        {
+            try
+            {
+                await action().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                string message = $"No se pudo {what}: {ex.Message}";
+                warnings.Add(message);
+                _log.Warn($"Red propia (deshacer): {message}");
+            }
+        }
+
+        // 1) Firewall.
+        if (state.FirewallRules.Count > 0)
+        {
+            _log.Info("Red propia: retirando las reglas de firewall OpenHotspot-*...");
+            await StepAsync("retirar las reglas de firewall OpenHotspot-*",
+                async () =>
+                {
+                    await RunPowerShellAsync(
+                        RemoveFirewallScript, new Dictionary<string, string>(),
+                        TimeSpan.FromSeconds(45),
+                        "retirar las reglas de firewall (Remove-NetFirewallRule)",
+                        "WinNatTeardownFailed").ConfigureAwait(false);
+                    state.FirewallRules = new List<string>();
+                }).ConfigureAwait(false);
+        }
+
+        // 2) NAT (solo el nuestro, jamás otro nombre).
+        if (string.Equals(state.NatName, NatName, StringComparison.OrdinalIgnoreCase)
+            && state.NatPrefix.Length > 0)
+        {
+            _log.Info($"Red propia: retirando el NAT WinNAT «{NatName}»...");
+            await StepAsync($"retirar el NAT WinNAT «{NatName}»", async () =>
+            {
+                string output = await RunPowerShellAsync(
+                    RemoveNatScript,
+                    new Dictionary<string, string> { ["OH_NAT_NAME"] = NatName },
+                    TimeSpan.FromSeconds(60),
+                    "retirar el NAT WinNAT (Remove-NetNat)",
+                    "WinNatTeardownFailed").ConfigureAwait(false);
+                JsonObject result = ParseJsonObject(output, "WinNatTeardownFailed");
+                if (GetText(result, "error") is { } error)
+                    throw new HotspotException("WinNatTeardownFailed", error);
+                _log.Info(GetBool(result, "removed")
+                    ? $"Red propia: NAT «{NatName}» retirado."
+                    : $"Red propia: el NAT «{NatName}» ya no existía.");
+                state.NatPrefix = "";
+            }).ConfigureAwait(false);
+        }
+
+        // 3) Forwarding a su valor previo. Si el adaptador ya no existe
+        // (el virtual desaparece con el AP), el script lo da por bueno:
+        // el forwarding muere con la interfaz.
+        if (state.DownstreamForwardingBefore is { } downstreamBefore)
+        {
+            await StepAsync(
+                $"restaurar el forwarding de «{state.DownstreamAlias}»",
+                async () =>
+                {
+                    await SetForwardingAsync(
+                        state.DownstreamAlias, state.DownstreamInterfaceIndex,
+                        downstreamBefore, "downstream", tolerateMissing: true)
+                        .ConfigureAwait(false);
+                    state.DownstreamForwardingBefore = null;
+                }).ConfigureAwait(false);
+        }
+        if (state.UpstreamForwardingBefore is { } upstreamBefore)
+        {
+            await StepAsync(
+                $"restaurar el forwarding de «{state.UpstreamAlias}»",
+                async () =>
+                {
+                    await SetForwardingAsync(
+                        state.UpstreamAlias, state.UpstreamInterfaceIndex,
+                        upstreamBefore, "upstream", tolerateMissing: true)
+                        .ConfigureAwait(false);
+                    state.UpstreamForwardingBefore = null;
+                }).ConfigureAwait(false);
+        }
+
+        // 4) IP gateway, solo si la pusimos nosotros.
+        if (state.GatewayIpAddedByUs && state.GatewayAddress.Length > 0)
+        {
+            _log.Info(
+                $"Red propia: retirando la IP gateway {state.GatewayAddress} de " +
+                $"«{state.DownstreamAlias}»...");
+            await StepAsync(
+                $"retirar la IP gateway {state.GatewayAddress}",
+                async () =>
+                {
+                    await RunPowerShellAsync(
+                        RemoveGatewayIpScript,
+                        InterfaceEnv(state.DownstreamAlias,
+                                     state.DownstreamInterfaceIndex,
+                                     ("OH_GATEWAY_IP", state.GatewayAddress)),
+                        TimeSpan.FromSeconds(45),
+                        "retirar la IP gateway (Remove-NetIPAddress)",
+                        "WinNatTeardownFailed").ConfigureAwait(false);
+                    state.GatewayIpAddedByUs = false;
+                }).ConfigureAwait(false);
+        }
+
+        // 5) SharedAccess, si lo paramos para la sesión.
+        if (restoreSharedAccess && state.StoppedSharedAccess)
+        {
+            _log.Info(
+                "Red propia: restaurando el servicio SharedAccess (ICS), " +
+                "que se paró durante la sesión...");
+            bool started = await Task.Run(() => SharedAccessService.Start(_log))
+                .ConfigureAwait(false);
+            if (started)
+            {
+                state.StoppedSharedAccess = false;
+                _log.Info("Red propia: SharedAccess en marcha de nuevo.");
+            }
+            else
+            {
+                warnings.Add(
+                    "No se pudo volver a arrancar el servicio SharedAccess " +
+                    "(ICS). Sin él no funcionarán el modo ICS ni el hotspot " +
+                    "móvil de Windows: arráncalo a mano en services.msc " +
+                    "(«Conexión compartida a Internet (ICS)») o con " +
+                    "«sc.exe start SharedAccess» como administrador.");
+            }
+        }
+
+        return warnings;
+    }
+
+    private async Task SetForwardingAsync(
+        string alias, int interfaceIndex, bool enabled, string role,
+        bool tolerateMissing = false)
+    {
+        _log.Info(
+            $"Red propia: forwarding IPv4 {(enabled ? "activado" : "desactivado")} " +
+            $"en {role} «{alias}»...");
+        string output = await RunPowerShellAsync(
+            SetForwardingScript,
+            InterfaceEnv(alias, interfaceIndex,
+                         ("OH_FORWARDING", enabled ? "Enabled" : "Disabled")),
+            TimeSpan.FromSeconds(45),
+            $"ajustar el forwarding de «{alias}» (Set-NetIPInterface)",
+            "WinNatSetupFailed").ConfigureAwait(false);
+        JsonObject result = ParseJsonObject(output, "WinNatSetupFailed");
+        if (!GetBool(result, "applied"))
+        {
+            string reason = GetText(result, "reason") ?? "motivo desconocido";
+            if (tolerateMissing && reason == "notfound")
+            {
+                _log.Info(
+                    $"Red propia: la interfaz «{alias}» ya no existe; su " +
+                    "forwarding desapareció con ella.");
+                return;
+            }
+            throw new HotspotException(
+                "WinNatSetupFailed",
+                $"No se pudo ajustar el forwarding de la interfaz «{alias}» " +
+                $"({reason}).");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Estado persistente y reconciliación
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Lee own-network-state.json. Null si no existe o está corrupto (con
+    /// aviso en el log si existe pero no se puede leer: podría quedar un
+    /// NAT huérfano que revisar a mano con Get-NetNat).
+    /// </summary>
+    public OwnNetworkState? TryLoadState()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.OwnNetworkStatePath))
+                return null;
+            string json = File.ReadAllText(AppPaths.OwnNetworkStatePath);
+            return JsonSerializer.Deserialize<OwnNetworkState>(json, StateJsonOptions);
+        }
+        catch (Exception ex) when (ex is IOException
+                                       or UnauthorizedAccessException
+                                       or JsonException)
+        {
+            _log.Warn(
+                $"No se pudo leer {AppPaths.OwnNetworkStatePath} ({ex.Message}). " +
+                "Si quedó un NAT huérfano de una sesión anterior, revísalo con " +
+                "«Get-NetNat» en PowerShell como administrador.");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Si queda estado de una sesión de red propia anterior (el servicio
+    /// murió o el PC se reinició con el modo activo), deshace lo que
+    /// conste: NAT nuestro, firewall, forwarding, IP gateway y
+    /// SharedAccess. Llamar solo con el hotspot detenido. Devuelve los
+    /// avisos del deshacer (vacío si no había nada o todo salió bien).
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ReconcileOrphanAsync()
+    {
+        OwnNetworkState? orphan = TryLoadState();
+        if (orphan is null)
+            return Array.Empty<string>();
+
+        _log.Warn(
+            $"Red propia: queda estado de una sesión anterior (desde " +
+            $"{orphan.StartedAt:yyyy-MM-dd HH:mm}, NAT {orphan.NatPrefix}, " +
+            $"downstream «{orphan.DownstreamAlias}»). Deshaciéndolo antes de " +
+            "seguir para no dejar el PC actuando de router sin hotspot.");
+        IReadOnlyList<string> warnings = await TeardownAsync(orphan)
+            .ConfigureAwait(false);
+        if (warnings.Count == 0)
+            _log.Info("Red propia: sesión anterior deshecha por completo.");
+        return warnings;
+    }
+
+    private void SaveState(OwnNetworkState state)
+    {
+        try
+        {
+            string json = JsonSerializer.Serialize(state, StateJsonOptions);
+            RestrictedFileSecurity.WriteAllTextRestricted(
+                AppPaths.OwnNetworkStatePath, json, _log);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Sin estado persistente, un cuelgue dejaría el NAT puesto sin
+            // forma automática de saberlo: es motivo para no seguir si
+            // aún no se tocó nada, pero SaveState también se llama a
+            // mitad de montaje. Se registra fuerte y se sigue: el
+            // deshacer en memoria sigue funcionando en esta sesión.
+            _log.Error(
+                "No se pudo guardar own-network-state.json; si el proceso " +
+                "muere, habrá que retirar el NAT a mano con " +
+                "«Remove-NetNat -Name OpenHotspot».", ex);
+        }
+    }
+
+    private void DeleteStateFile()
+    {
+        try
+        {
+            if (File.Exists(AppPaths.OwnNetworkStatePath))
+                File.Delete(AppPaths.OwnNetworkStatePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Warn(
+                $"No se pudo borrar {AppPaths.OwnNetworkStatePath} ({ex.Message}); " +
+                "la próxima reconciliación lo intentará deshacer de nuevo " +
+                "(es idempotente).");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Ejecutor PowerShell (scripts constantes, parámetros por entorno)
+    // ------------------------------------------------------------------
+
+    private async Task<string> RunPowerShellAsync(
+        string script,
+        IReadOnlyDictionary<string, string> environment,
+        TimeSpan timeout,
+        string operationDescription,
+        string errorCode)
+    {
+        string powershellPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        if (!File.Exists(powershellPath))
+        {
+            throw new HotspotException(
+                "WinNatUnavailable",
+                $"No se encontró PowerShell en {powershellPath}, y el modo red " +
+                "propia lo necesita para hablar con WinNAT. El modo ICS no lo " +
+                "necesita.");
+        }
+
+        string encoded = Convert.ToBase64String(
+            Encoding.Unicode.GetBytes(script));
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = powershellPath,
+            Arguments =
+                "-NoProfile -NonInteractive -ExecutionPolicy Bypass " +
+                $"-EncodedCommand {encoded}",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach ((string key, string value) in environment)
+            startInfo.Environment[key] = value;
+
+        using var process = new Process { StartInfo = startInfo };
+        try
+        {
+            process.Start();
+        }
+        catch (Exception ex)
+        {
+            throw new HotspotException(
+                errorCode,
+                $"No se pudo ejecutar PowerShell para {operationDescription}: " +
+                ex.Message,
+                ex);
+        }
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch { /* best-effort */ }
+            throw new HotspotException(
+                errorCode,
+                $"PowerShell tardó más de {timeout.TotalSeconds:0} s en " +
+                $"{operationDescription} y se ha detenido. Revisa el estado " +
+                "con «Get-NetNat» en PowerShell como administrador antes de " +
+                "reintentar.");
+        }
+
+        string stdout = await stdoutTask.ConfigureAwait(false);
+        string stderr = await stderrTask.ConfigureAwait(false);
+        if (process.ExitCode != 0)
+        {
+            string detail = FirstMeaningfulLines(
+                string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+            _log.Warn(
+                $"PowerShell ({operationDescription}) salió con código " +
+                $"{process.ExitCode}: {Truncate(detail, 1000)}");
+            throw new HotspotException(
+                errorCode,
+                $"Falló {operationDescription}." +
+                (detail.Length > 0 ? $" PowerShell dice: {Truncate(detail, 400)}" : "") +
+                " Revisa el registro de Open Hotspot para el detalle.");
+        }
+        return stdout;
+    }
+
+    private static Dictionary<string, string> InterfaceEnv(
+        string alias, int interfaceIndex, params (string Key, string Value)[] extra)
+    {
+        var env = new Dictionary<string, string>
+        {
+            ["OH_ALIAS"] = alias,
+            ["OH_IFINDEX"] = interfaceIndex.ToString(),
+        };
+        foreach ((string key, string value) in extra)
+            env[key] = value;
+        return env;
+    }
+
+    private static JsonObject ParseJsonObject(string output, string errorCode)
+    {
+        // La última línea con forma de objeto JSON es nuestro resultado
+        // (PowerShell podría imprimir avisos antes en casos raros).
+        string? jsonLine = output
+            .Split('\n')
+            .Select(line => line.Trim())
+            .LastOrDefault(line => line.StartsWith('{') && line.EndsWith('}'));
+        if (jsonLine is null)
+        {
+            throw new HotspotException(
+                errorCode,
+                "PowerShell no devolvió el resultado esperado en JSON. " +
+                $"Salida recibida: {Truncate(output.Trim(), 300)}");
+        }
+        try
+        {
+            return JsonNode.Parse(jsonLine) as JsonObject
+                ?? throw new JsonException("no es un objeto");
+        }
+        catch (JsonException ex)
+        {
+            throw new HotspotException(
+                errorCode,
+                "No se pudo interpretar la respuesta de PowerShell: " + ex.Message,
+                ex);
+        }
+    }
+
+    private static IEnumerable<JsonNode?> AsArray(JsonNode? node)
+    {
+        // ConvertTo-Json de PowerShell 5.1 a veces desenvuelve arrays de
+        // un elemento o representa el vacío como null: aceptar las tres
+        // formas.
+        return node switch
+        {
+            null => Array.Empty<JsonNode?>(),
+            JsonArray array => array,
+            _ => new[] { node },
+        };
+    }
+
+    private static string? SafeText(JsonNode? node)
+    {
+        try
+        {
+            return node?.GetValue<string>();
+        }
+        catch
+        {
+            return node?.ToString();
+        }
+    }
+
+    private static string? GetText(JsonObject obj, string name) =>
+        SafeText(obj[name]);
+
+    private static bool GetBool(JsonObject obj, string name)
+    {
+        try
+        {
+            return obj[name]?.GetValue<bool>() ?? false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static int GetInt(JsonObject obj, string name)
+    {
+        try
+        {
+            return obj[name]?.GetValue<int>() ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static string FirstMeaningfulLines(string text)
+    {
+        string[] lines = text
+            .Split('\n')
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0
+                           && !line.StartsWith("At line:", StringComparison.OrdinalIgnoreCase)
+                           && !line.StartsWith("+", StringComparison.Ordinal)
+                           && !line.StartsWith("CategoryInfo", StringComparison.OrdinalIgnoreCase)
+                           && !line.StartsWith("FullyQualifiedErrorId", StringComparison.OrdinalIgnoreCase))
+            .Take(3)
+            .ToArray();
+        return string.Join(" ", lines);
+    }
+
+    private static string Truncate(string text, int maxLength) =>
+        text.Length <= maxLength ? text : text[..maxLength] + "…";
+
+    // ------------------------------------------------------------------
+    // Scripts constantes. Parámetros SOLO por variables de entorno OH_*.
+    // Sin acentos en los textos que devuelve PowerShell, para que la
+    // codificación de consola no los estropee.
+    // ------------------------------------------------------------------
+
+    private const string Preamble =
+        "$ErrorActionPreference = 'Stop'; " +
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
+
+    private const string QueryScript = Preamble + """
+        $result = [ordered]@{
+          providerAvailable = $true; providerError = $null;
+          nats = @(); defaultRoutes = @(); forwarding = [ordered]@{};
+          gatewayIpOwners = @()
+        }
+        try {
+          $nats = @(Get-NetNat)
+          $result.nats = @($nats | ForEach-Object {
+            [ordered]@{ name = [string]$_.Name;
+                        prefix = [string]$_.InternalIPInterfaceAddressPrefix;
+                        active = [bool]$_.Active } })
+        } catch {
+          $result.providerAvailable = $false
+          $result.providerError = $_.Exception.Message
+        }
+        try {
+          $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' |
+                      Sort-Object RouteMetric, InterfaceMetric)
+          $result.defaultRoutes = @($routes | ForEach-Object {
+            [ordered]@{ alias = [string]$_.InterfaceAlias;
+                        ifIndex = [int]$_.InterfaceIndex;
+                        nextHop = [string]$_.NextHop;
+                        routeMetric = [int]$_.RouteMetric;
+                        interfaceMetric = [int]$_.InterfaceMetric } })
+        } catch { }
+        foreach ($alias in @($env:OH_ALIAS_1, $env:OH_ALIAS_2)) {
+          if ([string]::IsNullOrWhiteSpace($alias)) { continue }
+          try {
+            $escaped = [System.Management.Automation.WildcardPattern]::Escape($alias)
+            $iface = Get-NetIPInterface -InterfaceAlias $escaped -AddressFamily IPv4
+            $result.forwarding[$alias] = [string]$iface.Forwarding
+          } catch { $result.forwarding[$alias] = $null }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:OH_GATEWAY_IP)) {
+          try {
+            $owners = @(Get-NetIPAddress -IPAddress $env:OH_GATEWAY_IP -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            $result.gatewayIpOwners = @($owners | ForEach-Object { [string]$_.InterfaceAlias })
+          } catch { }
+        }
+        $result | ConvertTo-Json -Compress -Depth 5
+        """;
+
+    private const string CreateNatScript = Preamble + """
+        $existing = @(Get-NetNat -Name $env:OH_NAT_NAME -ErrorAction SilentlyContinue)
+        if ($existing.Count -gt 0) {
+          [ordered]@{ created = $false;
+                      prefix = [string]$existing[0].InternalIPInterfaceAddressPrefix } |
+            ConvertTo-Json -Compress
+          exit 0
+        }
+        New-NetNat -Name $env:OH_NAT_NAME -InternalIPInterfaceAddressPrefix $env:OH_NAT_PREFIX | Out-Null
+        [ordered]@{ created = $true; prefix = $env:OH_NAT_PREFIX } | ConvertTo-Json -Compress
+        """;
+
+    private const string RemoveNatScript = Preamble + """
+        try {
+          $existing = @(Get-NetNat -Name $env:OH_NAT_NAME -ErrorAction SilentlyContinue)
+          if ($existing.Count -eq 0) {
+            [ordered]@{ removed = $false; error = $null } | ConvertTo-Json -Compress
+            exit 0
+          }
+          Remove-NetNat -Name $env:OH_NAT_NAME -Confirm:$false
+          [ordered]@{ removed = $true; error = $null } | ConvertTo-Json -Compress
+        } catch {
+          [ordered]@{ removed = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+        }
+        """;
+
+    private const string AddGatewayIpScript = Preamble + """
+        $owners = @(Get-NetIPAddress -IPAddress $env:OH_GATEWAY_IP -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        foreach ($owner in $owners) {
+          if ($owner.InterfaceAlias -ne $env:OH_ALIAS) {
+            throw "La IP $($env:OH_GATEWAY_IP) ya esta asignada al adaptador '$($owner.InterfaceAlias)'."
+          }
+        }
+        $alias = [System.Management.Automation.WildcardPattern]::Escape($env:OH_ALIAS)
+        if ($owners.Count -gt 0) {
+          if ([int]$owners[0].PrefixLength -ne 24) {
+            Set-NetIPAddress -InterfaceAlias $alias -IPAddress $env:OH_GATEWAY_IP -PrefixLength 24 | Out-Null
+          }
+          [ordered]@{ existed = $true } | ConvertTo-Json -Compress
+          exit 0
+        }
+        $ifIndex = 0
+        [void][int]::TryParse($env:OH_IFINDEX, [ref]$ifIndex)
+        if ($ifIndex -gt 0) {
+          New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress $env:OH_GATEWAY_IP -PrefixLength 24 | Out-Null
+        } else {
+          New-NetIPAddress -InterfaceAlias $alias -IPAddress $env:OH_GATEWAY_IP -PrefixLength 24 | Out-Null
+        }
+        [ordered]@{ existed = $false } | ConvertTo-Json -Compress
+        """;
+
+    private const string RemoveGatewayIpScript = Preamble + """
+        $owners = @(Get-NetIPAddress -IPAddress $env:OH_GATEWAY_IP -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.InterfaceAlias -eq $env:OH_ALIAS })
+        $alias = [System.Management.Automation.WildcardPattern]::Escape($env:OH_ALIAS)
+        foreach ($owner in $owners) {
+          Remove-NetIPAddress -InterfaceAlias $alias -IPAddress $env:OH_GATEWAY_IP -Confirm:$false
+        }
+        [ordered]@{ removed = ($owners.Count -gt 0) } | ConvertTo-Json -Compress
+        """;
+
+    private const string SetForwardingScript = Preamble + """
+        try {
+          $ifIndex = 0
+          [void][int]::TryParse($env:OH_IFINDEX, [ref]$ifIndex)
+          if ($ifIndex -gt 0) {
+            Set-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -Forwarding $env:OH_FORWARDING | Out-Null
+          } else {
+            $alias = [System.Management.Automation.WildcardPattern]::Escape($env:OH_ALIAS)
+            Set-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -Forwarding $env:OH_FORWARDING | Out-Null
+          }
+          [ordered]@{ applied = $true; reason = $null } | ConvertTo-Json -Compress
+        } catch {
+          $msg = $_.Exception.Message
+          if ($msg -match 'No MSFT_NetIPInterface objects found|not found|no se encontr') {
+            [ordered]@{ applied = $false; reason = 'notfound' } | ConvertTo-Json -Compress
+          } else { throw }
+        }
+        """;
+
+    private const string EnsureFirewallScript = Preamble + """
+        $rules = @(
+          @{ Name = 'OpenHotspot-DHCP';    Display = 'Open Hotspot DHCP (red propia)';
+             Protocol = 'UDP'; Port = 67; Remote = 'Any' },
+          @{ Name = 'OpenHotspot-DNS-UDP'; Display = 'Open Hotspot DNS UDP (red propia)';
+             Protocol = 'UDP'; Port = 53; Remote = $env:OH_SUBNET },
+          @{ Name = 'OpenHotspot-DNS-TCP'; Display = 'Open Hotspot DNS TCP (red propia)';
+             Protocol = 'TCP'; Port = 53; Remote = $env:OH_SUBNET }
+        )
+        foreach ($rule in $rules) {
+          $existing = @(Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue)
+          if ($existing.Count -gt 0) { Remove-NetFirewallRule -Name $rule.Name }
+          New-NetFirewallRule -Name $rule.Name -DisplayName $rule.Display `
+            -Description 'Regla temporal de Open Hotspot en modo red propia; se borra al detener el hotspot.' `
+            -Direction Inbound -Action Allow -Protocol $rule.Protocol `
+            -LocalPort $rule.Port -RemoteAddress $rule.Remote `
+            -InterfaceAlias ([System.Management.Automation.WildcardPattern]::Escape($env:OH_ALIAS)) -Profile Any -Enabled True | Out-Null
+        }
+        [ordered]@{ created = @($rules | ForEach-Object { $_.Name }) } | ConvertTo-Json -Compress
+        """;
+
+    private const string RemoveFirewallScript = Preamble + """
+        foreach ($name in @('OpenHotspot-DHCP', 'OpenHotspot-DNS-UDP', 'OpenHotspot-DNS-TCP')) {
+          $existing = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
+          if ($existing.Count -gt 0) { Remove-NetFirewallRule -Name $name }
+        }
+        [ordered]@{ removed = $true } | ConvertTo-Json -Compress
+        """;
+}
+
+/// <summary>
+/// Plan resuelto de la red propia a partir de los ajustes validados:
+/// gateway/prefijo, pool DHCP efectivo, reservas y DNS upstream efectivos
+/// (con el porqué, para registrarlo). Lo usan el motor y el diagnóstico.
+/// </summary>
+internal sealed record OwnNetworkPlan(
+    IPAddress Gateway,
+    string SubnetPrefix,
+    IPAddress PoolStart,
+    IPAddress PoolEnd,
+    IReadOnlyDictionary<string, IPAddress> Reservations,
+    IReadOnlyList<IPAddress> DnsUpstreams,
+    string DnsUpstreamSource)
+{
+    /// <summary>DNS de reserva si el upstream no anuncia ninguno.</summary>
+    public static readonly IReadOnlyList<IPAddress> FallbackDnsUpstreams =
+        new[] { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8") };
+
+    /// <summary>
+    /// Resuelve el plan. <paramref name="upstreamDnsServers"/> son los DNS
+    /// IPv4 de la conexión upstream detectada (para el modo automático).
+    /// Asume ajustes normalizados y validados; aun así, ante un valor
+    /// imposible lanza HotspotException "InvalidOwnNetworkSettings".
+    /// </summary>
+    public static OwnNetworkPlan Resolve(
+        HotspotSettings settings,
+        IReadOnlyList<IPAddress>? upstreamDnsServers = null)
+    {
+        HotspotValidation.NormalizeOwnNetwork(settings);
+        if (HotspotValidation.ValidateOwnNetwork(settings) is { } error)
+            throw new HotspotException("InvalidOwnNetworkSettings", error);
+
+        IPAddress gateway = IPAddress.Parse(settings.OwnNetworkGatewayAddress);
+        byte[] g = gateway.GetAddressBytes();
+
+        IPAddress poolStart;
+        IPAddress poolEnd;
+        if (settings.DhcpPoolStart is not null && settings.DhcpPoolEnd is not null)
+        {
+            poolStart = IPAddress.Parse(settings.DhcpPoolStart);
+            poolEnd = IPAddress.Parse(settings.DhcpPoolEnd);
+        }
+        else
+        {
+            // Automático .100–.200, recortado si la gateway cae dentro.
+            int start = 100;
+            int end = 200;
+            if (g[3] >= start && g[3] <= end)
+            {
+                if (g[3] < end)
+                    start = g[3] + 1;
+                else
+                    end = g[3] - 1;
+            }
+            poolStart = new IPAddress(new[] { g[0], g[1], g[2], (byte)start });
+            poolEnd = new IPAddress(new[] { g[0], g[1], g[2], (byte)end });
+        }
+
+        var reservations = settings.DhcpReservations.ToDictionary(
+            r => r.MacAddress,
+            r => IPAddress.Parse(r.IpAddress),
+            StringComparer.OrdinalIgnoreCase);
+
+        List<IPAddress> dnsUpstreams;
+        string dnsSource;
+        if (!settings.DnsUpstreamAuto)
+        {
+            dnsUpstreams = settings.DnsUpstreamServers
+                .Select(IPAddress.Parse)
+                .ToList();
+            dnsSource = "manual (ajustes)";
+        }
+        else
+        {
+            dnsUpstreams = (upstreamDnsServers ?? Array.Empty<IPAddress>())
+                .Where(ip => ip.AddressFamily
+                             == System.Net.Sockets.AddressFamily.InterNetwork
+                             && !ip.Equals(IPAddress.Any)
+                             && !ip.Equals(IPAddress.Loopback)
+                             && !ip.Equals(gateway))
+                .Distinct()
+                .Take(4)
+                .ToList();
+            if (dnsUpstreams.Count > 0)
+            {
+                dnsSource = "automático (DNS de la conexión upstream)";
+            }
+            else
+            {
+                dnsUpstreams = FallbackDnsUpstreams.ToList();
+                dnsSource = "automático de reserva (el upstream no anuncia DNS; " +
+                            "1.1.1.1 y 8.8.8.8)";
+            }
+        }
+
+        return new OwnNetworkPlan(
+            gateway,
+            HotspotValidation.SubnetPrefix(gateway),
+            poolStart,
+            poolEnd,
+            reservations,
+            dnsUpstreams,
+            dnsSource);
+    }
+}
+
+/// <summary>
+/// Sonda de puertos para la red propia: ¿quién escucha ya en UDP 67
+/// (DHCP) y UDP/TCP 53 (DNS)? El DHCP propio ata 0.0.0.0:67 en exclusiva,
+/// así que cualquier escucha en 67 choca; el DNS ata la IP gateway, así
+/// que solo choca una escucha en 0.0.0.0 o en la propia gateway.
+/// </summary>
+internal static class OwnNetworkPortProbe
+{
+    /// <summary>Conflictos encontrados, en español; vacío = puertos libres.</summary>
+    public static IReadOnlyList<string> FindConflicts(IPAddress gateway)
+    {
+        var conflicts = new List<string>();
+        try
+        {
+            IPGlobalProperties properties = IPGlobalProperties.GetIPGlobalProperties();
+            foreach (IPEndPoint endpoint in properties.GetActiveUdpListeners())
+            {
+                if (endpoint.Port == 67)
+                    conflicts.Add($"UDP 67 (DHCP) ya está en escucha en {endpoint.Address}");
+                else if (endpoint.Port == 53 && ConflictsWithGateway(endpoint.Address, gateway))
+                    conflicts.Add($"UDP 53 (DNS) ya está en escucha en {endpoint.Address}");
+            }
+            foreach (IPEndPoint endpoint in properties.GetActiveTcpListeners())
+            {
+                if (endpoint.Port == 53 && ConflictsWithGateway(endpoint.Address, gateway))
+                    conflicts.Add($"TCP 53 (DNS) ya está en escucha en {endpoint.Address}");
+            }
+        }
+        catch
+        {
+            // Si la sonda falla, el bind real de DHCP/DNS dirá la verdad
+            // con su propio error; no bloquear por la sonda.
+        }
+        return conflicts.Distinct().ToList();
+    }
+
+    private static bool ConflictsWithGateway(IPAddress listen, IPAddress gateway) =>
+        listen.Equals(IPAddress.Any) || listen.Equals(gateway);
+}

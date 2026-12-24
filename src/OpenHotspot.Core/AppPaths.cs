@@ -24,6 +24,19 @@ public static class AppPaths
 
     public static string RuntimeStatePath => Path.Combine(BaseDirectory, "runtime-state.json");
 
+    /// <summary>
+    /// own-network-state.json: qué tocó el modo red propia (NAT WinNAT,
+    /// IP gateway, forwarding previo, reglas de firewall, SharedAccess
+    /// parado) para poder deshacerlo todo, también tras un reinicio del
+    /// servicio. Ver WinNatManager.
+    /// </summary>
+    public static string OwnNetworkStatePath =>
+        Path.Combine(BaseDirectory, "own-network-state.json");
+
+    /// <summary>dhcp-leases.json (concesiones del DHCP propio).</summary>
+    public static string DhcpLeasesPath =>
+        Path.Combine(BaseDirectory, "dhcp-leases.json");
+
     public static string StopRequestPath => Path.Combine(BaseDirectory, "stop-request");
 
     /// <summary>Crea la carpeta base si no existe. Puede lanzar si no hay permiso.</summary>

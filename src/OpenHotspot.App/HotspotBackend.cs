@@ -54,8 +54,16 @@ internal interface IHotspotBackend : IDisposable
     Task<HotspotStatusSnapshot> StopAsync();
     Task<IpcClientsResult> GetClientsAsync(bool includeHistory);
     Task<IReadOnlyList<DiagnosticCheck>> GetDiagnosticsAsync(
-        string? upstreamConnectionName);
+        string? upstreamConnectionName, HotspotSettings? settings = null);
     Task<HotspotClient> RenameClientAsync(string macAddress, string? name);
+
+    // Red propia (experimental): estadísticas DNS, concesiones y reservas.
+    Task<OwnNetworkDnsStatus> GetDnsStatsAsync();
+    Task<IpcLeasesResult> GetLeasesAsync();
+    Task<IpcReservationsResult> ReserveClientAsync(
+        string macAddress, string? ipAddress, string? name);
+    Task<IpcReservationsResult> UnreserveClientAsync(string macAddress);
+    Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync();
 }
 
 /// <summary>Resultado de sondear el servicio al abrir la app.</summary>
@@ -138,15 +146,30 @@ internal sealed class ServiceBackend : IHotspotBackend
         _client.GetClientsAsync(includeHistory);
 
     public async Task<IReadOnlyList<DiagnosticCheck>> GetDiagnosticsAsync(
-        string? upstreamConnectionName)
+        string? upstreamConnectionName, HotspotSettings? settings = null)
     {
-        IpcDiagnosticsResult result =
-            await _client.GetDiagnosticsAsync(upstreamConnectionName);
+        IpcDiagnosticsResult result = await _client.GetDiagnosticsAsync(
+            upstreamConnectionName, networkMode: settings?.NetworkMode);
         return result.Checks;
     }
 
     public Task<HotspotClient> RenameClientAsync(string macAddress, string? name) =>
         _client.RenameClientAsync(macAddress, name);
+
+    public Task<OwnNetworkDnsStatus> GetDnsStatsAsync() =>
+        _client.GetDnsStatsAsync();
+
+    public Task<IpcLeasesResult> GetLeasesAsync() => _client.GetLeasesAsync();
+
+    public Task<IpcReservationsResult> ReserveClientAsync(
+        string macAddress, string? ipAddress, string? name) =>
+        _client.ReserveClientAsync(macAddress, ipAddress, name);
+
+    public Task<IpcReservationsResult> UnreserveClientAsync(string macAddress) =>
+        _client.UnreserveClientAsync(macAddress);
+
+    public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync() =>
+        _client.ReloadDnsBlocklistAsync();
 
     public void Dispose()
     {
@@ -187,6 +210,12 @@ internal sealed class DirectBackend : IHotspotBackend
     public Task<HotspotSettings> SaveSettingsAsync(HotspotSettings settings) =>
         Task.Run(() =>
         {
+            HotspotValidation.NormalizeOwnNetwork(settings);
+            if (settings.NetworkMode == NetworkMode.OwnNetwork
+                && HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
+            {
+                throw new HotspotException("InvalidOwnNetworkSettings", ownError);
+            }
             SettingsStore.Save(settings);
             _lastSettings = settings;
             return settings;
@@ -219,11 +248,86 @@ internal sealed class DirectBackend : IHotspotBackend
             includeHistory ? _engine.GetClientHistory() : _engine.GetClients()));
 
     public Task<IReadOnlyList<DiagnosticCheck>> GetDiagnosticsAsync(
-        string? upstreamConnectionName) =>
-        Task.Run(() => _engine.RunDiagnostics(upstreamConnectionName));
+        string? upstreamConnectionName, HotspotSettings? settings = null) =>
+        Task.Run(() => _engine.RunDiagnostics(
+            upstreamConnectionName, settings: settings ?? _lastSettings));
 
     public Task<HotspotClient> RenameClientAsync(string macAddress, string? name) =>
         Task.Run(() => _engine.RenameClient(macAddress, name));
+
+    // En modo directo elevado la red propia funciona igual que en el
+    // servicio (el motor es el mismo y ya corre como administrador);
+    // cerrar la app detiene el hotspot y deshace WinNAT/firewall.
+    public Task<OwnNetworkDnsStatus> GetDnsStatsAsync() =>
+        Task.FromResult(_engine.GetDnsStatus());
+
+    public Task<IpcLeasesResult> GetLeasesAsync() => Task.Run(() =>
+    {
+        HotspotSettings settings = _lastSettings ?? SettingsStore.Load();
+        bool active = _engine.State == HotspotState.Activo;
+        return new IpcLeasesResult(
+            active,
+            active ? _engine.CurrentNetworkMode : settings.NetworkMode,
+            _engine.GetDhcpLeases(),
+            settings.DhcpReservations);
+    });
+
+    public Task<IpcReservationsResult> ReserveClientAsync(
+        string macAddress, string? ipAddress, string? name) => Task.Run(() =>
+    {
+        HotspotSettings settings = SettingsStore.Load();
+        string ip = ipAddress
+            ?? _engine.GetDhcpLeases()
+                .FirstOrDefault(l => string.Equals(
+                    l.MacAddress, macAddress, StringComparison.OrdinalIgnoreCase))
+                ?.IpAddress
+            ?? _engine.GetClientHistory()
+                .FirstOrDefault(c => string.Equals(
+                    c.MacAddress, macAddress, StringComparison.OrdinalIgnoreCase))
+                ?.IpAddress
+            ?? throw new HotspotException(
+                "InvalidReservation",
+                "No se conoce la IP actual de ese dispositivo; indica la IP " +
+                "a reservar o espera a que se conecte al hotspot.");
+        DhcpReservationSetting reservation =
+            DhcpReservations.AddOrUpdate(settings, macAddress, ip, name);
+        SettingsStore.Save(settings);
+        _lastSettings = settings;
+        bool active = _engine.State == HotspotState.Activo;
+        return new IpcReservationsResult(
+            settings.Clone().DhcpReservations,
+            AppliesOnNextStart: active,
+            Message: $"Reserva guardada: {reservation.MacAddress} tendrá la " +
+                     $"IP {reservation.IpAddress} " +
+                     (active
+                         ? "en el próximo arranque en modo red propia."
+                         : "al arrancar en modo red propia."));
+    });
+
+    public Task<IpcReservationsResult> UnreserveClientAsync(string macAddress) =>
+        Task.Run(() =>
+        {
+            HotspotSettings settings = SettingsStore.Load();
+            bool removed = DhcpReservations.Remove(settings, macAddress);
+            if (removed)
+            {
+                SettingsStore.Save(settings);
+                _lastSettings = settings;
+            }
+            return new IpcReservationsResult(
+                settings.Clone().DhcpReservations,
+                AppliesOnNextStart: _engine.State == HotspotState.Activo,
+                Message: removed
+                    ? "Reserva retirada; se aplicará en el próximo arranque " +
+                      "en modo red propia."
+                    : "Ese dispositivo no tenía reserva; no se ha cambiado nada.");
+        });
+
+    public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync() => Task.Run(() =>
+    {
+        _engine.ReloadDnsBlocklist();
+        return _engine.GetDnsStatus();
+    });
 
     private HotspotStatusSnapshot Snapshot()
     {
@@ -240,7 +344,11 @@ internal sealed class DirectBackend : IHotspotBackend
             ServiceVersion: typeof(HotspotEngine).Assembly.GetName().Version
                                 ?.ToString() ?? "",
             ProcessId: Environment.ProcessId,
-            IsService: false);
+            IsService: false,
+            NetworkMode: active ? _engine.CurrentNetworkMode : settings.NetworkMode,
+            GatewayAddress: _engine.GatewayAddress,
+            DhcpServerRunning: _engine.DhcpServerRunning,
+            DnsServerRunning: _engine.DnsServerRunning);
     }
 
     public void Dispose() => _engine.Dispose();

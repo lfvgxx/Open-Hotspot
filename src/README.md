@@ -16,9 +16,12 @@ Código de la aplicación (fase 1 en adelante), según la arquitectura de
   diagnóstico, tema claro/oscuro/sistema) y cae al modo directo elevado
   de la fase 1 si no hay servicio.
 - `OpenHotspot.Cli/` — `ohctl`: `start`, `stop`, `status`, `clients`,
-  `diagnostics`, `rename`, `qr` por IPC con fallback directo.
+  `diagnostics`, `rename`, `qr`, `mode`, `dns`, `leases`, `reserve`,
+  `unreserve` por IPC con fallback directo.
 
-Guía de instalación del servicio y prueba de la fase 2:
+Modo «red propia» experimental (WinNAT + DHCP/DNS propios):
+[../docs/FASE-RED-PROPIA.md](../docs/FASE-RED-PROPIA.md). Guía de
+instalación del servicio y prueba de la fase 2:
 [../docs/FASE2.md](../docs/FASE2.md) (detalle técnico del servicio/IPC
 en [../docs/FASE2-BLOQUE1.md](../docs/FASE2-BLOQUE1.md)). Guía de
 prueba del MVP: [../docs/FASE1.md](../docs/FASE1.md).

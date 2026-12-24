@@ -45,6 +45,21 @@
 //                           warnings: [DiagnosticWarning]}
 //   renameClient     params {macAddress, name} (name null/vacío quita el
 //                       nombre) -> {client: HotspotClient}
+//   dnsStats         -> OwnNetworkDnsStatus (estadísticas del DNS propio;
+//                       con el hotspot detenido, foto de la última sesión)
+//   leases           -> {hotspotActive, networkMode, leases:
+//                       [DhcpLeaseSnapshot], reservations: [...]}
+//   reserveClient    params {macAddress, ipAddress?, name?}: crea/actualiza
+//                       una reserva DHCP (sin ipAddress usa la IP actual del
+//                       cliente). Se aplica en el próximo arranque en red
+//                       propia. -> {reservations, appliesOnNextStart, message}
+//   unreserveClient  params {macAddress} -> idem
+//   reloadDnsBlocklist -> OwnNetworkDnsStatus (recarga la lista en caliente)
+//
+// Los ajustes de red propia viajan dentro de HotspotSettings
+// (getSettings/saveSettings/start), con campos aditivos: un cliente de la
+// versión anterior simplemente no los manda y quedan los valores por
+// defecto (modo ICS).
 //
 // Serialización: camelCase, enums como texto ("Activo", "Error", ...),
 // fechas ISO 8601 con offset. Códigos de error: los de HotspotException
@@ -82,6 +97,8 @@ public static class IpcProtocol
     {
         "ping", "status", "getSettings", "saveSettings", "listConnections",
         "start", "stop", "clients", "diagnostics", "renameClient",
+        "dnsStats", "leases", "reserveClient", "unreserveClient",
+        "reloadDnsBlocklist",
     };
 
     /// <summary>Opciones JSON compartidas por servidor y cliente.</summary>
@@ -136,6 +153,9 @@ public sealed class IpcStartParams
     public string? Password { get; set; }
     public string? UpstreamConnectionName { get; set; }
     public bool ForceSubnetConflict { get; set; }
+
+    /// <summary>Modo de red a usar (se persiste como ajuste). Null = el guardado.</summary>
+    public NetworkMode? NetworkMode { get; set; }
 }
 
 /// <summary>Parámetros del método "clients".</summary>
@@ -149,6 +169,12 @@ public sealed class IpcClientsParams
 public sealed class IpcDiagnosticsParams
 {
     public string? UpstreamConnectionName { get; set; }
+
+    /// <summary>
+    /// Modo de red a diagnosticar. Null = el de los ajustes guardados.
+    /// Permite diagnosticar la red propia desde la UI antes de guardar.
+    /// </summary>
+    public NetworkMode? NetworkMode { get; set; }
 }
 
 /// <summary>Parámetros del método "renameClient".</summary>
@@ -158,4 +184,39 @@ public sealed class IpcRenameClientParams
 
     /// <summary>Nombre nuevo; null o vacío quita el nombre personalizado.</summary>
     public string? Name { get; set; }
+}
+
+
+/// <summary>Respuesta del método "leases".</summary>
+public sealed record IpcLeasesResult(
+    bool HotspotActive,
+    NetworkMode NetworkMode,
+    IReadOnlyList<DhcpLeaseSnapshot> Leases,
+    IReadOnlyList<DhcpReservationSetting> Reservations);
+
+/// <summary>Respuesta de "reserveClient"/"unreserveClient".</summary>
+public sealed record IpcReservationsResult(
+    IReadOnlyList<DhcpReservationSetting> Reservations,
+    bool AppliesOnNextStart,
+    string Message);
+
+/// <summary>Parámetros del método "reserveClient".</summary>
+public sealed class IpcReserveClientParams
+{
+    public string MacAddress { get; set; } = "";
+
+    /// <summary>
+    /// IP a reservar. Null = la IP que el cliente tiene ahora (concesión
+    /// DHCP o tabla de clientes); si no se conoce, error accionable.
+    /// </summary>
+    public string? IpAddress { get; set; }
+
+    /// <summary>Nombre opcional de la reserva.</summary>
+    public string? Name { get; set; }
+}
+
+/// <summary>Parámetros del método "unreserveClient".</summary>
+public sealed class IpcUnreserveClientParams
+{
+    public string MacAddress { get; set; } = "";
 }

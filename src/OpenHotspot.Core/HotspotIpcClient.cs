@@ -46,11 +46,11 @@ public sealed class HotspotIpcClientOptions
     /// <summary>Timeout de métodos rápidos (ping/status/settings/clients...).</summary>
     public TimeSpan DefaultTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
-    /// <summary>Timeout de start (AP + ICS pueden tardar).</summary>
-    public TimeSpan StartTimeout { get; set; } = TimeSpan.FromSeconds(120);
+    /// <summary>Timeout de start (AP + ICS, o AP + WinNAT/DHCP/DNS, pueden tardar).</summary>
+    public TimeSpan StartTimeout { get; set; } = TimeSpan.FromSeconds(180);
 
     /// <summary>Timeout de stop.</summary>
-    public TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
     /// <summary>Timeout de diagnostics (COM/WMI pueden tardar).</summary>
     public TimeSpan DiagnosticsTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -131,10 +131,15 @@ public sealed class HotspotIpcClient
 
     public Task<IpcDiagnosticsResult> GetDiagnosticsAsync(
         string? upstreamConnectionName = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        NetworkMode? networkMode = null) =>
         CallAsync<IpcDiagnosticsResult>(
             "diagnostics",
-            new IpcDiagnosticsParams { UpstreamConnectionName = upstreamConnectionName },
+            new IpcDiagnosticsParams
+            {
+                UpstreamConnectionName = upstreamConnectionName,
+                NetworkMode = networkMode,
+            },
             _options.DiagnosticsTimeout, cancellationToken);
 
     public async Task<HotspotClient> RenameClientAsync(
@@ -146,6 +151,50 @@ public sealed class HotspotIpcClient
             _options.DefaultTimeout, cancellationToken).ConfigureAwait(false);
         return result.Client;
     }
+
+    /// <summary>Estadísticas del DNS propio (red propia).</summary>
+    public Task<OwnNetworkDnsStatus> GetDnsStatsAsync(
+        CancellationToken cancellationToken = default) =>
+        CallAsync<OwnNetworkDnsStatus>(
+            "dnsStats", null, _options.DefaultTimeout, cancellationToken);
+
+    /// <summary>Concesiones DHCP vigentes y reservas configuradas.</summary>
+    public Task<IpcLeasesResult> GetLeasesAsync(
+        CancellationToken cancellationToken = default) =>
+        CallAsync<IpcLeasesResult>(
+            "leases", null, _options.DefaultTimeout, cancellationToken);
+
+    /// <summary>
+    /// Crea/actualiza una reserva DHCP MAC→IP. Sin
+    /// <paramref name="ipAddress"/> se reserva la IP actual del cliente.
+    /// Se aplica en el próximo arranque en modo red propia.
+    /// </summary>
+    public Task<IpcReservationsResult> ReserveClientAsync(
+        string macAddress, string? ipAddress = null, string? name = null,
+        CancellationToken cancellationToken = default) =>
+        CallAsync<IpcReservationsResult>(
+            "reserveClient",
+            new IpcReserveClientParams
+            {
+                MacAddress = macAddress,
+                IpAddress = ipAddress,
+                Name = name,
+            },
+            _options.DefaultTimeout, cancellationToken);
+
+    /// <summary>Quita la reserva DHCP de una MAC.</summary>
+    public Task<IpcReservationsResult> UnreserveClientAsync(
+        string macAddress, CancellationToken cancellationToken = default) =>
+        CallAsync<IpcReservationsResult>(
+            "unreserveClient",
+            new IpcUnreserveClientParams { MacAddress = macAddress },
+            _options.DefaultTimeout, cancellationToken);
+
+    /// <summary>Recarga la lista de bloqueo DNS en caliente.</summary>
+    public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync(
+        CancellationToken cancellationToken = default) =>
+        CallAsync<OwnNetworkDnsStatus>(
+            "reloadDnsBlocklist", null, _options.DefaultTimeout, cancellationToken);
 
     /// <summary>
     /// True si el servicio responde a ping. False si no está instalado, está

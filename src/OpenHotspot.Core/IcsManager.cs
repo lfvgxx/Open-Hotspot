@@ -770,8 +770,13 @@ internal static class WmiIcsRepair
 }
 
 /// <summary>
-/// Reinicio del servicio SharedAccess (ICS) con sc.exe. Se usa sc.exe y no
+/// Control del servicio SharedAccess (ICS) con sc.exe. Se usa sc.exe y no
 /// ServiceController porque este último es un paquete NuGet en .NET moderno.
+/// Además del reinicio para reparar ICS, el modo red propia puede pararlo
+/// durante la sesión si su DHCP standalone ocupa el UDP 67 (spike D,
+/// puerta 3) y debe restaurarlo siempre al salir: por eso Stop/Start
+/// devuelven si el estado pedido se confirmó.
+/// Nunca se cambia su tipo de inicio.
 /// </summary>
 internal static class SharedAccessService
 {
@@ -790,6 +795,44 @@ internal static class SharedAccessService
         log.Info(running
             ? $"Servicio {ServiceName} en marcha de nuevo."
             : $"El servicio {ServiceName} no confirmó estar en marcha; se reintenta ICS igualmente.");
+    }
+
+    /// <summary>True si SharedAccess consta en marcha (RUNNING).</summary>
+    public static bool IsRunning(HotspotLogger log) =>
+        QueryState(log) == "RUNNING";
+
+    /// <summary>
+    /// Para SharedAccess y espera a que conste parado. True si quedó
+    /// parado (o ya lo estaba).
+    /// </summary>
+    public static bool Stop(HotspotLogger log)
+    {
+        if (QueryState(log) == "STOPPED")
+            return true;
+        log.Info($"Parando el servicio {ServiceName} (ICS) con sc.exe...");
+        RunSc(log, "stop", ServiceName);
+        bool stopped = WaitForState(log, "STOPPED", TimeSpan.FromSeconds(15));
+        log.Info(stopped
+            ? $"Servicio {ServiceName} parado."
+            : $"El servicio {ServiceName} no confirmó estar parado en 15 s.");
+        return stopped;
+    }
+
+    /// <summary>
+    /// Arranca SharedAccess y espera a que conste en marcha. True si quedó
+    /// en marcha (o ya lo estaba).
+    /// </summary>
+    public static bool Start(HotspotLogger log)
+    {
+        if (QueryState(log) == "RUNNING")
+            return true;
+        log.Info($"Arrancando el servicio {ServiceName} (ICS) con sc.exe...");
+        RunSc(log, "start", ServiceName);
+        bool running = WaitForState(log, "RUNNING", TimeSpan.FromSeconds(15));
+        log.Info(running
+            ? $"Servicio {ServiceName} en marcha."
+            : $"El servicio {ServiceName} no confirmó estar en marcha en 15 s.");
+        return running;
     }
 
     private static void RunSc(HotspotLogger log, string verb, string service)

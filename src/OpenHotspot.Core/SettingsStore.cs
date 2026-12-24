@@ -6,7 +6,8 @@
 //     "PasswordProtected": "<base64 DPAPI ámbito máquina>",
 //     "UpstreamConnectionName": "...",
 //     "AutoStartHotspot": false,
-//     "AutoStartOnServiceStart": false
+//     "AutoStartOnServiceStart": false,
+//     "NetworkMode": "Ics", ... (red propia, campos aditivos)
 //   }
 // Ver DpapiProtector para el porqué del ámbito máquina (servicio LocalSystem
 // + app de usuario) y RestrictedFileSecurity para la ACL del archivo
@@ -70,6 +71,7 @@ public static class SettingsStore
                 settings.AutoStartHotspot = GetBool(root, "AutoStartHotspot");
                 settings.AutoStartOnServiceStart =
                     GetBool(root, "AutoStartOnServiceStart");
+                LoadOwnNetwork(root, settings);
 
                 string? protectedBlob = GetString(root, "PasswordProtected");
                 string? plainPassword = GetString(root, "Password");
@@ -160,12 +162,35 @@ public static class SettingsStore
     {
         ArgumentNullException.ThrowIfNull(settings);
 
+        HotspotValidation.NormalizeOwnNetwork(settings);
         var root = new JsonObject
         {
             ["Ssid"] = settings.Ssid,
             ["UpstreamConnectionName"] = settings.UpstreamConnectionName,
             ["AutoStartHotspot"] = settings.AutoStartHotspot,
             ["AutoStartOnServiceStart"] = settings.AutoStartOnServiceStart,
+            // Red propia (aditivo: un lector antiguo ignora estos campos y
+            // un settings.json antiguo carga con los valores por defecto).
+            ["NetworkMode"] = settings.NetworkMode.ToString(),
+            ["OwnNetworkGatewayAddress"] = settings.OwnNetworkGatewayAddress,
+            ["DhcpPoolStart"] = settings.DhcpPoolStart,
+            ["DhcpPoolEnd"] = settings.DhcpPoolEnd,
+            ["DhcpReservations"] = new JsonArray(settings.DhcpReservations
+                .Select(r => (JsonNode)new JsonObject
+                {
+                    ["MacAddress"] = r.MacAddress,
+                    ["IpAddress"] = r.IpAddress,
+                    ["Name"] = r.Name,
+                })
+                .ToArray()),
+            ["DnsUpstreamAuto"] = settings.DnsUpstreamAuto,
+            ["DnsUpstreamServers"] = new JsonArray(settings.DnsUpstreamServers
+                .Select(server => (JsonNode)JsonValue.Create(server))
+                .ToArray()),
+            ["DnsBlockingEnabled"] = settings.DnsBlockingEnabled,
+            ["DnsBlockResponse"] = settings.DnsBlockResponse.ToString(),
+            ["DnsBlocklistPath"] = settings.DnsBlocklistPath,
+            ["LocalDomain"] = settings.LocalDomain,
         };
 
         string password = settings.Password ?? "";
@@ -191,6 +216,77 @@ public static class SettingsStore
         RestrictedFileSecurity.WriteAllTextRestricted(path, json, log);
     }
 
+    /// <summary>
+    /// Campos de la red propia. Todos opcionales en disco: si faltan o
+    /// tienen un tipo inesperado quedan los valores por defecto (modo ICS).
+    /// Un valor semánticamente inválido (p. ej. pool fuera de subred) se
+    /// conserva tal cual; lo rechazará la validación al guardar/arrancar
+    /// con un mensaje accionable, no la carga.
+    /// </summary>
+    private static void LoadOwnNetwork(JsonObject root, HotspotSettings settings)
+    {
+        if (Enum.TryParse(GetString(root, "NetworkMode"), ignoreCase: true,
+                out NetworkMode mode))
+        {
+            settings.NetworkMode = mode;
+        }
+        settings.OwnNetworkGatewayAddress =
+            GetString(root, "OwnNetworkGatewayAddress")
+            ?? settings.OwnNetworkGatewayAddress;
+        settings.DhcpPoolStart = GetString(root, "DhcpPoolStart");
+        settings.DhcpPoolEnd = GetString(root, "DhcpPoolEnd");
+        settings.DnsUpstreamAuto = GetBool(root, "DnsUpstreamAuto", defaultValue: true);
+        settings.DnsBlockingEnabled =
+            GetBool(root, "DnsBlockingEnabled", defaultValue: true);
+        if (Enum.TryParse(GetString(root, "DnsBlockResponse"), ignoreCase: true,
+                out DnsBlockResponseMode blockResponse))
+        {
+            settings.DnsBlockResponse = blockResponse;
+        }
+        settings.DnsBlocklistPath = GetString(root, "DnsBlocklistPath");
+        // LocalDomain: ausente = defecto (home.arpa); presente y null o
+        // vacío = sin dominio local a propósito.
+        if (root.ContainsKey("LocalDomain"))
+            settings.LocalDomain = GetString(root, "LocalDomain");
+
+        if (root["DnsUpstreamServers"] is JsonArray servers)
+        {
+            settings.DnsUpstreamServers = servers
+                .Select(node => SafeString(node))
+                .Where(server => !string.IsNullOrWhiteSpace(server))
+                .Cast<string>()
+                .ToList();
+        }
+
+        if (root["DhcpReservations"] is JsonArray reservations)
+        {
+            settings.DhcpReservations = reservations
+                .OfType<JsonObject>()
+                .Select(item => new DhcpReservationSetting
+                {
+                    MacAddress = GetString(item, "MacAddress") ?? "",
+                    IpAddress = GetString(item, "IpAddress") ?? "",
+                    Name = GetString(item, "Name"),
+                })
+                .Where(r => r.MacAddress.Length > 0 || r.IpAddress.Length > 0)
+                .ToList();
+        }
+
+        HotspotValidation.NormalizeOwnNetwork(settings);
+    }
+
+    private static string? SafeString(JsonNode? node)
+    {
+        try
+        {
+            return node?.GetValue<string>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static string? GetString(JsonObject root, string name)
     {
         try
@@ -203,15 +299,16 @@ public static class SettingsStore
         }
     }
 
-    private static bool GetBool(JsonObject root, string name)
+    private static bool GetBool(
+        JsonObject root, string name, bool defaultValue = false)
     {
         try
         {
-            return root[name]?.GetValue<bool>() ?? false;
+            return root[name]?.GetValue<bool>() ?? defaultValue;
         }
         catch
         {
-            return false;
+            return defaultValue;
         }
     }
 }

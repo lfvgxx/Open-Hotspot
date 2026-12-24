@@ -27,7 +27,7 @@ Cada comando indica qué modo usó en su primera línea (`Modo: ...`):
 
 ## Comandos
 
-- `ohctl start [--ssid NOMBRE] [--pass CLAVE] [--upstream "Conexión"] [--force]`
+- `ohctl start [--ssid NOMBRE] [--pass CLAVE] [--upstream "Conexión"] [--mode ics|own] [--force]`
   Sin opciones usa los ajustes guardados; las opciones tienen prioridad
   y se guardan. `--force` continúa aunque haya conflicto de subred.
 - `ohctl stop` — detiene el hotspot en marcha. Si no hay ninguno, lo
@@ -76,3 +76,14 @@ Cada comando indica qué modo usó en su primera línea (`Modo: ...`):
 - Sin instalador gráfico todavía: el servicio se instala con
   `scripts/instalar-servicio.ps1` o a mano con `sc.exe` (guía en
   `docs/FASE2.md`).
+
+## Red propia (experimental)
+
+- `ohctl mode [ics|own]` — muestra/cambia el modo de red configurado.
+- `ohctl dns [stats|reload]` — estadísticas del DNS propio / recarga de
+  la lista de bloqueo (en vivo solo con el servicio).
+- `ohctl leases` — concesiones DHCP vigentes y reservas.
+- `ohctl reserve MAC [IP] [--name Nombre]` / `ohctl unreserve MAC` —
+  reservas de IP fija (se aplican en el próximo arranque en red propia).
+
+Guía completa: `docs/FASE-RED-PROPIA.md`.

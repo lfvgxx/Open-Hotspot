@@ -4,6 +4,9 @@ Ventana principal de Open Hotspot en español: SSID, clave
 (mostrar/ocultar y botón «Generar»), conexión a compartir, autoarranques,
 botón Iniciar/Detener, estado, código QR de unión, clientes con historial
 y renombrar, diagnóstico por severidades y tema claro/oscuro/sistema.
+Incluye el selector de modo de red (ICS estable / red propia experimental
+con ajustes DHCP/DNS, estadísticas y reserva de IP por cliente; ver
+`docs/FASE-RED-PROPIA.md`).
 
 Code-behind directo contra una interfaz propia `IHotspotBackend`
 (`HotspotBackend.cs`), sin frameworks MVVM ni paquetes NuGet.

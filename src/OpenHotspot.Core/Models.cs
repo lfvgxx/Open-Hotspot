@@ -7,6 +7,20 @@
 
 namespace OpenHotspot.Core;
 
+/// <summary>
+/// Cómo se da internet a los clientes. <see cref="Ics"/> es el modo estable
+/// (NAT+DHCP+DNS de Windows). <see cref="OwnNetwork"/> es el modo
+/// experimental «red propia»: NAT WinNAT + DHCP/DNS de Open Hotspot, con
+/// reservas y bloqueo DNS; exige el proveedor NetNat (Hyper-V) y no puede
+/// coexistir con otro NAT en el host. Ver docs/FASE-RED-PROPIA.md y
+/// docs/SPIKE-D.md.
+/// </summary>
+public enum NetworkMode
+{
+    Ics,
+    OwnNetwork,
+}
+
 /// <summary>Estado del hotspot según el motor.</summary>
 public enum HotspotState
 {
@@ -55,6 +69,102 @@ public sealed class HotspotSettings
     /// el hotspot por sorpresa.
     /// </summary>
     public bool AutoStartOnServiceStart { get; set; }
+
+    // ---- Red propia (experimental; ver docs/FASE-RED-PROPIA.md) ----
+    // Todos los campos son aditivos: un settings.json anterior carga con
+    // los valores por defecto (modo ICS) sin migración.
+
+    /// <summary>Modo de red: ICS (defecto, estable) o red propia experimental.</summary>
+    public NetworkMode NetworkMode { get; set; } = NetworkMode.Ics;
+
+    /// <summary>
+    /// IP gateway de la red propia; la subred es siempre su /24
+    /// (192.168.138.0/24 por defecto, la misma que ya usa ICS en el PC de
+    /// Leo, para que los clientes vean la misma red en ambos modos).
+    /// Debe ser privada y no chocar con la subred upstream.
+    /// </summary>
+    public string OwnNetworkGatewayAddress { get; set; } = "192.168.138.1";
+
+    /// <summary>Primera IP del pool DHCP. Null = automática (.100 de la /24).</summary>
+    public string? DhcpPoolStart { get; set; }
+
+    /// <summary>Última IP del pool DHCP. Null = automática (.200 de la /24).</summary>
+    public string? DhcpPoolEnd { get; set; }
+
+    /// <summary>Reservas MAC→IP del DHCP propio (IP fija por dispositivo).</summary>
+    public List<DhcpReservationSetting> DhcpReservations { get; set; } = new();
+
+    /// <summary>
+    /// True = el DNS propio reenvía a los DNS de la conexión upstream
+    /// detectada (si no se detecta ninguno, 1.1.1.1 y 8.8.8.8).
+    /// False = usar <see cref="DnsUpstreamServers"/>.
+    /// </summary>
+    public bool DnsUpstreamAuto { get; set; } = true;
+
+    /// <summary>DNS upstream manuales (IPv4, en orden) si no es automático.</summary>
+    public List<string> DnsUpstreamServers { get; set; } = new();
+
+    /// <summary>Activar el bloqueo DNS por lista en la red propia.</summary>
+    public bool DnsBlockingEnabled { get; set; } = true;
+
+    /// <summary>Qué responder a un dominio bloqueado: NXDOMAIN o 0.0.0.0.</summary>
+    public DnsBlockResponseMode DnsBlockResponse { get; set; } =
+        DnsBlockResponseMode.NxDomain;
+
+    /// <summary>
+    /// Ruta del archivo de lista de bloqueo (formato hosts, ver
+    /// DnsBlocklist y docs/ejemplos/dns-bloqueo-ejemplo.txt).
+    /// Null = sin archivo (no se bloquea nada aunque el bloqueo esté activo).
+    /// </summary>
+    public string? DnsBlocklistPath { get; set; }
+
+    /// <summary>
+    /// Dominio local a anunciar por DHCP (opción 15) y bajo el que el DNS
+    /// propio resuelve gateway.&lt;dominio&gt;. Null = no anunciar dominio.
+    /// Por defecto home.arpa (RFC 8375, pensado justo para redes caseras).
+    /// </summary>
+    public string? LocalDomain { get; set; } = "home.arpa";
+
+    /// <summary>Copia profunda (listas incluidas).</summary>
+    public HotspotSettings Clone() => new()
+    {
+        Ssid = Ssid,
+        Password = Password,
+        UpstreamConnectionName = UpstreamConnectionName,
+        AutoStartHotspot = AutoStartHotspot,
+        AutoStartOnServiceStart = AutoStartOnServiceStart,
+        NetworkMode = NetworkMode,
+        OwnNetworkGatewayAddress = OwnNetworkGatewayAddress,
+        DhcpPoolStart = DhcpPoolStart,
+        DhcpPoolEnd = DhcpPoolEnd,
+        DhcpReservations = DhcpReservations
+            .Select(r => new DhcpReservationSetting
+            {
+                MacAddress = r.MacAddress,
+                IpAddress = r.IpAddress,
+                Name = r.Name,
+            })
+            .ToList(),
+        DnsUpstreamAuto = DnsUpstreamAuto,
+        DnsUpstreamServers = new List<string>(DnsUpstreamServers),
+        DnsBlockingEnabled = DnsBlockingEnabled,
+        DnsBlockResponse = DnsBlockResponse,
+        DnsBlocklistPath = DnsBlocklistPath,
+        LocalDomain = LocalDomain,
+    };
+}
+
+/// <summary>Reserva DHCP MAC→IP persistente (ajustes de la red propia).</summary>
+public sealed class DhcpReservationSetting
+{
+    /// <summary>MAC del dispositivo, normalizada «AA:BB:CC:DD:EE:FF».</summary>
+    public string MacAddress { get; set; } = "";
+
+    /// <summary>IP fija dentro de la subred de la red propia.</summary>
+    public string IpAddress { get; set; } = "";
+
+    /// <summary>Nombre opcional para reconocer la reserva en la UI/CLI.</summary>
+    public string? Name { get; set; }
 }
 
 /// <summary>
@@ -208,7 +318,9 @@ public sealed record HotspotRuntimeState(
     string? UpstreamConnectionName,
     string? DownstreamConnectionName,
     DateTimeOffset StartedAt,
-    string State);
+    string State,
+    string NetworkMode = "Ics",
+    string? GatewayAddress = null);
 
 /// <summary>
 /// Foto del estado del hotspot tal como la devuelve el servicio por IPC
@@ -234,4 +346,34 @@ public sealed record HotspotStatusSnapshot(
     int ClientCount,
     string ServiceVersion,
     int ProcessId,
-    bool IsService);
+    bool IsService,
+    NetworkMode NetworkMode = NetworkMode.Ics,
+    string? GatewayAddress = null,
+    bool DhcpServerRunning = false,
+    bool DnsServerRunning = false);
+
+/// <summary>
+/// Una concesión del DHCP propio, en formato serializable para IPC/UI/CLI
+/// (DhcpLeaseInfo lleva IPAddress y no se serializa tal cual).
+/// </summary>
+public sealed record DhcpLeaseSnapshot(
+    string MacAddress,
+    string IpAddress,
+    string? Hostname,
+    DateTimeOffset GrantedAt,
+    DateTimeOffset ExpiresAt,
+    bool IsReservation);
+
+/// <summary>
+/// Estado del DNS propio para IPC/UI/CLI. Con el hotspot detenido,
+/// <paramref name="Statistics"/> conserva la foto de la última sesión si
+/// la hubo en este proceso; si no, null.
+/// </summary>
+public sealed record OwnNetworkDnsStatus(
+    bool Running,
+    DnsServerStatistics? Statistics,
+    int BlockedDomainCount,
+    bool BlockingEnabled,
+    DnsBlockResponseMode BlockResponse,
+    IReadOnlyList<string> Upstreams,
+    string? BlocklistPath);
