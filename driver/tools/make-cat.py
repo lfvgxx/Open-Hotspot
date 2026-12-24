@@ -173,7 +173,16 @@ def pe_authenticode_hash(data, alg_name='sha256'):
     checksum_off = opt + 64
     cert_entry_off = dirs_off + 4 * 8
     _cert_addr, cert_size = struct.unpack_from('<II', data, cert_entry_off)
-    headers_end = opt + opt_size + nsections * 40
+    # OJO (correccion 2026-12-24, HashMismatch/0x80096002 en Windows):
+    # la cabecera se hashea hasta SizeOfHeaders (campo del optional
+    # header, 1024 en ohfilter.sys), no hasta el fin de la tabla de
+    # secciones (624); el relleno entre ambos entra en el hash, y el
+    # contador SUM_OF_BYTES_HASHED arranca en SizeOfHeaders. Con el
+    # fin de tabla, el paso de "datos extra" re-hasheaba 400 bytes
+    # duplicados de la ultima seccion y el digest no coincidia con
+    # el que calcula Windows/osslsigncode.
+    size_of_headers = struct.unpack_from('<I', data, opt + 60)[0]
+    headers_end = max(size_of_headers, opt + opt_size + nsections * 40)
     h = hashlib.new(alg_name)
     h.update(data[:checksum_off])
     h.update(data[checksum_off + 4:cert_entry_off])

@@ -93,9 +93,16 @@ Dos comprobaciones distintas en Windows:
    autofirmado si el PC lo confía: Secure Boot desactivado,
    `bcdedit /set testsigning on`, reinicio, e instalar el `.cer`
    público en Local Machine → **Trusted Root** y **Trusted
-   Publishers**. Esto ya se puede generar en la VM
-   (`bin/sign-sys.py`, código propio; preferir `osslsigncode` cuando
-   se apruebe su uso — ver abajo).
+   Publishers**. Esto se genera en la VM con **osslsigncode 2.8**
+   (extraído del paquete .deb oficial de Debian a
+   `tools/osslsigncode-2.8/`, sin instalar en el sistema) como
+   firmador principal del `.sys`, y `bin/sign-sys.py` (código
+   propio) solo como respaldo: su hash Authenticode estuvo mal
+   hasta el 2026-12-24 (cabecera hasta el fin de la tabla de
+   secciones en vez de `SizeOfHeaders`; Windows: HashMismatch /
+   0x80096002) y su verificación compartía el error. Regla desde
+   entonces: **toda firma entregada pasa `osslsigncode verify`
+   antes de salir de la VM**, venga del firmador que venga.
 2. **Instalación del paquete INF**: `CatalogFile=ohfilter.cat` exige
    un catálogo firmado que cubra INF+SYS finales; la firma embebida
    **no** sustituye al catálogo para pnputil/INetCfg. Orden correcto:
@@ -103,8 +110,9 @@ Dos comprobaciones distintas en Windows:
 
 Generar el `.cat` en Linux era el hueco abierto (`Inf2Cat.exe`/
 `makecat.exe` de los kits son binarios Windows; `generate-cat-file`
-de LINBIT y `osslsigncode` no se ejecutaron por no superar la
-comprobación de riesgo de la sesión, y siguen sin usarse). Se
+de LINBIT no se ejecutó por no superar la comprobación de riesgo
+de la sesión y sigue sin usarse; osslsigncode sí se usa desde el
+2026-12-24, ver arriba). Se
 resolvió con un generador propio, `driver/tools/make-cat.py`
 (código original): construye el PKCS#7 `CatalogList` SHA-256 con la
 misma estructura que un catálogo oficial de los kits

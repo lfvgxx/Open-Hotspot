@@ -341,9 +341,42 @@ guía es la primera validación real.
 
   | Archivo | Bytes | SHA-256 |
   |---|---:|---|
-  | `ohfilter.sys` | 27 992 | `4ce6aad049986a6b78c36d53998d4d00e8181fa4e67df38fdf80ed48e8b11ba1` |
+  **Corrección 3 (2026-12-24, HashMismatch / 0x80096002):** con la
+  cadena ya instalada e INF exacto (6 243 B), Windows dio
+  `Get-AuthenticodeSignature` Status=HashMismatch y setupapi
+  «Verifying file against specific (valid) catalog failed»
+  0x80096002 (TRUST_E_BAD_DIGEST). Causa: nuestro cálculo del hash
+  Authenticode del PE (`sign-sys.py` y `make-cat.py`, mismo código)
+  hasheaba la cabecera solo hasta el fin de la tabla de secciones
+  (624 B) en vez de hasta `SizeOfHeaders` (1 024 B, relleno
+  incluido), y el contador SUM_OF_BYTES_HASHED arrancaba en 624, así
+  que el paso de datos extra re-hasheaba 400 bytes duplicados de la
+  última sección. Digest erróneo `8bc86e8d…`; el correcto, confirmado
+  firmando una copia con osslsigncode 2.8 como referencia dorada, es
+  `8f6194e74eb10c2d366471d36e16c443fa18bc7337f82c8a7da6968f5a5603cd`
+  (SHA-1 Authenticode `1f75c81110f2661c24614f234c0b06ede4eb14bc`).
+  La verificación local anterior daba OK porque compartía el mismo
+  cálculo erróneo. Además `sign-sys.py` envolvía el
+  `SpcPeImageData` en un [0] EXPLICIT que no va (osslsigncode lo
+  rechazaba al parsear). Correcciones: hash hasta `SizeOfHeaders` en
+  ambos scripts, sin el [0] extra, y **osslsigncode pasa a ser el
+  firmador principal del `.sys`** (extraído del .deb oficial de
+  Debian en el toolchain, `tools/osslsigncode-2.8/`); `sign-sys.py`
+  queda como respaldo y su salida debe pasar `osslsigncode verify`.
+  El `.sys` entregado está firmado con osslsigncode (hoja+raíz,
+  `-n "Open Hotspot"`) y el `.cat` regenerado con el hash correcto.
+  Evidencia: `osslsigncode verify -CAfile root-cert.pem ohfilter.sys`
+  → digest actual = calculado = `8F6194E7…`, «Signature
+  verification: ok», «Succeeded». También se añadió `.gitattributes`
+  (INF y scripts `eol=lf`, binarios del paquete `binary`) para que
+  un checkout Windows no vuelva a convertir el INF firmado a CRLF
+  (6 392 B) e invalidar el catálogo. Pendiente la carga real.
+
+  | Archivo | Bytes | SHA-256 |
+  |---|---:|---|
+  | `ohfilter.sys` | 28 008 | `1749f4b8e353531f8bad1ee1d7b6f788add6d41c3137023149e21a169abc21a7` |
   | `ohfilter.inf` | 6 243 | `be437a377a7f5edc2c19962389e4b18e70616ed40699e7db382ce3284c011d7b` |
-  | `ohfilter.cat` | 3 899 | `d746c575856b846e2ee0fe0af7d3d34bcf7a86e987a82fab3d101ca7bd8f2949` |
+  | `ohfilter.cat` | 3 899 | `0eeb2bdd626fab4c82e9602461f2304f59f9cc2909b244e57fc92354e9d3b905` |
   | `ohfilter.cer` (raíz) | 832 | `61e57298b52e023794b6c638d045bbfce8c271dfe781219ee99fdc88c123a36c` |
   | `ohfilter-leaf.cer` | 860 | `5c68b9dcc8f71c376ca010f7e4d52b951b9f85ec7663b32468f64e00e655bfb1` |
 
