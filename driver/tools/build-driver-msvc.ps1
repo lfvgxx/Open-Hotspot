@@ -68,7 +68,7 @@ $cflags = "/nologo /c /kernel /GS /guard:cf /O2 /W3 /Zi " +
 $libpath = "$Wdk\Lib\$KV\km\x64"
 
 $targets = @(
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";     Libs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib" },
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";     Libs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib wdmsec.lib" },
     @{ Src = "driver\ohfilter-min\ohfilter-min.c"; Out = "ohfilter-min.sys"; Libs = "ntoskrnl.lib hal.lib BufferOverflowK.lib" }
 )
 foreach ($t in $targets) {

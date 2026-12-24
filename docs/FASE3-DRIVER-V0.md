@@ -628,3 +628,28 @@ Siguiente prueba: instalar este paquete en el PC de Leo con la
 secuencia habitual (limpieza del paquete anterior + reinicio +
 instalador); éxito = `OpenHotspotFilter` RUNNING y
 `ohfilterctl version` respondiendo, después contadores.
+
+### Corrección 9 (2026-12-24, etapa 3: STATUS_INVALID_HANDLE)
+
+El `ohfilter.sys` MSVC real cargó pero falló en la etapa 3
+(seguridad) con `LastInitStatus` 0xC0000008
+(STATUS_INVALID_HANDLE, ERROR 6). Causa: la DACL explícita de la
+corrección 4 llamaba a `ZwSetSecurityObject(DeviceObject, ...)`
+pasando el `PDEVICE_OBJECT`, pero esa API espera un `HANDLE`.
+
+Corrección: vuelta a la vía estándar `IoCreateDeviceSecure` con
+`SDDL_DEVOBJ_SYS_ALL_ADM_ALL`
+(`D:P(A;;GA;;;SY)(A;;GA;;;BA)`: SYSTEM y administradores,
+GENERIC_ALL, nadie más), `FILE_DEVICE_SECURE_OPEN` y GUID de
+clase propio estable `{B5DA59F3-4D71-4331-A47C-1F09BAA4BFC5}`
+para override administrativo. La DACL se aplica atómicamente al
+crear el objeto; las etapas DEVICE/SECURITY registran el mismo
+Status. Requiere `wdmsec.lib` (en el WDK de NuGet), añadido a
+`driver/tools/build-driver-msvc.ps1`. wdmsec nunca fue el
+problema: el ERROR 487 que lo hizo sospechoso era del binario
+cruzado clang/lld, como confirmó el mínimo MSVC RUNNING.
+
+Etapas 4-6 auditadas sin cambios: symlink
+`\DosDevices\OpenHotspotFilter` → `\Device\OpenHotspotFilter`,
+características NDIS 6.30 rev. 2 con handlers completos y
+`NdisFRegisterFilterDriver` con rollback en orden inverso.

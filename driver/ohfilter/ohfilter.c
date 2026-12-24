@@ -7,7 +7,7 @@
  * Clean-room: código original del proyecto, escrito únicamente a
  * partir de la documentación pública de Microsoft (NDIS 6.x filter
  * drivers, máquina de estados attach/restart/pause/detach, IOCTLs
- * METHOD_BUFFERED, IoCreateDevice + descriptor de seguridad). No se
+ * METHOD_BUFFERED, IoCreateDeviceSecure con SDDL). No se
  * ha copiado código,
  * constantes internas ni diseño de ningún producto de terceros; el
  * comportamiento observable que se persigue (adjuntarse a los
@@ -71,6 +71,7 @@
 
 #include <ntifs.h>
 #include <ndis.h>
+#include <wdmsec.h> /* IoCreateDeviceSecure + SDDL_DEVOBJ_* (wdmsec.lib) */
 
 #include "ohfilter_ioctl.h"
 
@@ -1355,63 +1356,31 @@ static VOID OhfRecordInit(ULONG Stage, NTSTATUS Status)
     ZwClose(Key);
 }
 
-/* DACL del dispositivo de control: SYSTEM y administradores, acceso
- * total; nadie más. Se aplica con ZwSetSecurityObject sobre el
- * device object tras IoCreateDevice, sin wdmsec.lib: la primera
- * carga real (2026-12-24) falló con ERROR 487 antes de crear el
- * dispositivo y IoCreateDeviceSecure de wdmsec (que además escribe
- * la clase en Control\Class\{GUID} del registro) era el único
- * componente no trivial y ajeno en esa ruta; se elimina la
- * dependencia entera. FILE_DEVICE_SECURE_OPEN hace que la ACL se
- * compruebe también abriendo por el enlace simbólico. */
-static NTSTATUS OhfSetDeviceSecurity(PDEVICE_OBJECT DeviceObject)
-{
-    /* SD absoluto en pila: cabecera + DACL con 2 ACEs. Los SID de
-     * SYSTEM (S-1-5-18, 12 B) y Administradores (S-1-5-32-544,
-     * 16 B) vienen de SeExports; RtlLengthSid da su tamaño real. */
-    UCHAR Buffer[256];
-    PSECURITY_DESCRIPTOR Sd = (PSECURITY_DESCRIPTOR)Buffer;
-    PACL Dacl;
-    ULONG DaclSize;
-    NTSTATUS Status;
+/* Seguridad del dispositivo de control: IoCreateDeviceSecure con
+ * SDDL_DEVOBJ_SYS_ALL_ADM_ALL = D:P(A;;GA;;;SY)(A;;GA;;;BA), es
+ * decir SYSTEM y administradores con GENERIC_ALL y nadie mas; es la
+ * via estandar documentada para dispositivos de control legacy y
+ * aplica la DACL atomicamente al crear el objeto (sin ventana con
+ * la ACL por defecto). Requiere wdmsec.lib, presente en el WDK de
+ * NuGet que usa el build MSVC de GitHub Actions.
+ *
+ * Historia: la correccion 4 sustituyo esto por IoCreateDevice +
+ * ZwSetSecurityObject pasandole el PDEVICE_OBJECT, pero esa API
+ * espera un HANDLE: con el binario MSVC (el primero que cargo) la
+ * etapa 3 fallo con STATUS_INVALID_HANDLE (0xC0000008, ERROR 6).
+ * wdmsec nunca fue el problema: el ERROR 487 que lo hizo sospechoso
+ * era del binario cruzado clang/lld, confirmado cuando el minimo
+ * MSVC cargo RUNNING.
+ *
+ * GUID de clase propio del dispositivo (no es el UniqueName del
+ * filtro ni una clase PnP): IoCreateDeviceSecure lo usa para que un
+ * administrador pueda sobrescribir la SDDL por defecto en
+ * Control\Class\{GUID}. Debe ser estable entre versiones. */
+static const GUID OhfDeviceClassGuid = {
+    0xb5da59f3, 0x4d71, 0x4331,
+    { 0xa4, 0x7c, 0x1f, 0x09, 0xba, 0xa4, 0xbf, 0xc5 }
+};
 
-    DaclSize = sizeof(ACL) +
-        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) +
-         RtlLengthSid(SeExports->SeLocalSystemSid)) +
-        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) +
-         RtlLengthSid(SeExports->SeAliasAdminsSid));
-    if (sizeof(SECURITY_DESCRIPTOR) + DaclSize > sizeof(Buffer)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    RtlZeroMemory(Buffer, sizeof(Buffer));
-    Status = RtlCreateSecurityDescriptor(Sd,
-                                         SECURITY_DESCRIPTOR_REVISION);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Dacl = (PACL)(Buffer + sizeof(SECURITY_DESCRIPTOR));
-    Status = RtlCreateAcl(Dacl, DaclSize, ACL_REVISION);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Status = RtlAddAccessAllowedAce(Dacl, ACL_REVISION, GENERIC_ALL,
-                                    SeExports->SeLocalSystemSid);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Status = RtlAddAccessAllowedAce(Dacl, ACL_REVISION, GENERIC_ALL,
-                                    SeExports->SeAliasAdminsSid);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Status = RtlSetDaclSecurityDescriptor(Sd, TRUE, Dacl, FALSE);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    return ZwSetSecurityObject(DeviceObject, DACL_SECURITY_INFORMATION,
-                               Sd);
-}
 
 static NDIS_STATUS OhfSetOptions(NDIS_HANDLE NdisFilterDriverHandle,
                                  NDIS_HANDLE FilterDriverContext)
@@ -1472,29 +1441,26 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     RtlInitUnicodeString(&DeviceName, OHF_DEVICE_NAME);
     RtlInitUnicodeString(&SymlinkName, OHF_SYMLINK_NAME);
 
-    /* FILE_DEVICE_SECURE_OPEN: la ACL se comprueba también al abrir
-     * por el enlace simbólico, no solo por el nombre NT. Sin
-     * extensión de dispositivo: el estado vive en g_Ohf. Exclusivo =
-     * FALSE: el servicio puede reabrir tras un reinicio sin esperar a
-     * que el handle anterior se cierre del todo. La DACL restrictiva
-     * se aplica justo después y antes de crear el enlace simbólico:
-     * ningún instante con el dispositivo accesible por su nombre
-     * público y la ACL por defecto. */
-    Status = IoCreateDevice(DriverObject, 0, &DeviceName,
-                            FILE_DEVICE_NETWORK,
-                            FILE_DEVICE_SECURE_OPEN, FALSE,
-                            &g_Ohf.ControlDevice);
+    /* FILE_DEVICE_SECURE_OPEN: la ACL se comprueba tambien al abrir
+     * por el enlace simbolico, no solo por el nombre NT. Sin
+     * extension de dispositivo: el estado vive en g_Ohf. Exclusivo =
+     * FALSE: el servicio puede reabrir tras un reinicio sin esperar
+     * a que el handle anterior se cierre del todo.
+     * IoCreateDeviceSecure aplica la DACL (SYSTEM + administradores,
+     * GENERIC_ALL) al crear el objeto: no hay ventana con la ACL
+     * por defecto ni paso de seguridad separado que pueda fallar
+     * despues. Las etapas DEVICE y SECURITY registran el mismo
+     * Status porque creacion y DACL son una sola operacion. */
+    Status = IoCreateDeviceSecure(DriverObject, 0, &DeviceName,
+                                  FILE_DEVICE_NETWORK,
+                                  FILE_DEVICE_SECURE_OPEN, FALSE,
+                                  &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
+                                  &OhfDeviceClassGuid,
+                                  &g_Ohf.ControlDevice);
     OhfRecordInit(OHF_INIT_DEVICE, Status);
-    if (!NT_SUCCESS(Status)) {
-        OHF_TRACE("IoCreateDevice fallo 0x%08x\n", Status);
-        return Status;
-    }
-
-    Status = OhfSetDeviceSecurity(g_Ohf.ControlDevice);
     OhfRecordInit(OHF_INIT_SECURITY, Status);
     if (!NT_SUCCESS(Status)) {
-        OHF_TRACE("OhfSetDeviceSecurity fallo 0x%08x\n", Status);
-        IoDeleteDevice(g_Ohf.ControlDevice);
+        OHF_TRACE("IoCreateDeviceSecure fallo 0x%08x\n", Status);
         g_Ohf.ControlDevice = NULL;
         return Status;
     }
@@ -1510,8 +1476,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     g_Ohf.SymbolicLinkCreated = TRUE;
 
     /* Características NDIS 6.30 (revisión 2: incluye OID directo).
-     * SetOptionsHandler/SetFilterModuleOptionsHandler a NULL: no
-     * tenemos opciones que negociar en la v0. Flags a 0 (reservado).
+     * SetOptionsHandler implementado (sin opciones que negociar);
+     * SetFilterModuleOptionsHandler a NULL, opcional en la v0. Flags a 0 (reservado).
      * Todos los handlers de datos/OID/estado están implementados,
      * aunque la mayoría sean pass-through: un handler NULL en datos
      * haría que NDIS saltara el filtro y no contaríamos nada. */
