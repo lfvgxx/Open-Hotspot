@@ -318,10 +318,12 @@ Write-Host ''
 Write-Host "INF del driver: $rutaInf"
 
 if (-not $RutaCertificado) {
-    $cerJuntoAlInf = @(Get-ChildItem -Path (Split-Path -Parent $rutaInf) -Filter '*.cer' -ErrorAction SilentlyContinue)
-    if ($cerJuntoAlInf.Count -eq 1) {
-        $RutaCertificado = $cerJuntoAlInf[0].FullName
-        Write-Host "Certificado de prueba encontrado junto al INF: $RutaCertificado"
+    # ohfilter.cer = raiz CA de prueba; ohfilter-leaf.cer (si existe) =
+    # hoja code-signing que firma .sys y .cat.
+    $cerRaiz = Join-Path (Split-Path -Parent $rutaInf) 'ohfilter.cer'
+    if (Test-Path $cerRaiz) {
+        $RutaCertificado = $cerRaiz
+        Write-Host "Certificado raiz de prueba encontrado junto al INF: $RutaCertificado"
     }
 }
 
@@ -339,6 +341,19 @@ if ($RutaCertificado) {
         } elseif ($PSCmdlet.ShouldProcess($almacen, "instalar certificado de prueba $($cert.Thumbprint)")) {
             Import-Certificate -FilePath (Resolve-Path $RutaCertificado).Path -CertStoreLocation $almacen | Out-Null
             Write-Host "  Instalado en $almacen."
+        }
+    }
+    $cerHoja = Join-Path (Split-Path -Parent $rutaInf) 'ohfilter-leaf.cer'
+    if (Test-Path $cerHoja) {
+        $hoja = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path $cerHoja).Path)
+        Write-Host ("Certificado hoja: {0} (huella {1})" -f $hoja.Subject, $hoja.Thumbprint)
+        $yaEsta = Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Thumbprint -eq $hoja.Thumbprint }
+        if ($yaEsta) {
+            Write-Host '  Ya estaba en TrustedPublisher (no se duplica).'
+        } elseif ($PSCmdlet.ShouldProcess('Cert:\LocalMachine\TrustedPublisher', "instalar certificado hoja $($hoja.Thumbprint)")) {
+            Import-Certificate -FilePath (Resolve-Path $cerHoja).Path -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+            Write-Host '  Instalado en TrustedPublisher.'
         }
     }
 } else {

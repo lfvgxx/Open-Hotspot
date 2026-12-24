@@ -325,10 +325,27 @@ guía es la primera validación real.
 
   | Archivo | Bytes | SHA-256 |
   |---|---:|---|
-  | `ohfilter.sys` | 27 104 | `05be54e453650fa79c50937a8f8207c099cbbf6c797c1a669ce56adbe5e044a4` |
+  **Corrección 2 (2026-12-24, 0x800B0109):** con el catálogo v2 ya
+  válido, la verificación del `.sys` contra el catálogo falló con
+  0x800B0109 (raíz no confiable) y 577, pese a estar el certificado
+  autofirmado en Root+TrustedPublisher. Ese certificado era a la vez
+  CA (`CA:TRUE`) y hoja firmante con EKU code-signing. Se regeneró
+  como cadena de dos niveles estilo makecert/real: raíz CA sin EKU
+  (`CN=Open Hotspot Test Root CA`, `ohfilter.cer`, va a Root) + hoja
+  `CA:FALSE` con EKU code-signing y Microsoft Kernel Code Signing
+  1.3.6.1.4.1.311.10.3.6 (`CN=Open Hotspot Test Signing`,
+  `ohfilter-leaf.cer`, va a TrustedPublisher); `.sys` y `.cat` se
+  refirmaron con la hoja incluyendo la cadena completa en el PKCS#7
+  y atributo `SpcSpOpusInfo`. Verificado en Linux con openssl
+  (cadena, EKU, firmas); pendiente la carga real en Windows.
+
+  | Archivo | Bytes | SHA-256 |
+  |---|---:|---|
+  | `ohfilter.sys` | 27 992 | `4ce6aad049986a6b78c36d53998d4d00e8181fa4e67df38fdf80ed48e8b11ba1` |
   | `ohfilter.inf` | 6 243 | `be437a377a7f5edc2c19962389e4b18e70616ed40699e7db382ce3284c011d7b` |
-  | `ohfilter.cat` | 3 010 | `f4b27ee538a193431f0d2753d799d3684a2e4d13bd905b6dd16629d96b5cb220` |
-  | `ohfilter.cer` | 850 | `bdec98c5451671d6d0b4f65457dc12c9766a203d064a176e1595f92827ac1573` |
+  | `ohfilter.cat` | 3 899 | `d746c575856b846e2ee0fe0af7d3d34bcf7a86e987a82fab3d101ca7bd8f2949` |
+  | `ohfilter.cer` (raíz) | 832 | `61e57298b52e023794b6c638d045bbfce8c271dfe781219ee99fdc88c123a36c` |
+  | `ohfilter-leaf.cer` | 860 | `5c68b9dcc8f71c376ca010f7e4d52b951b9f85ec7663b32468f64e00e655bfb1` |
 
 ### Si Windows rechaza el catálogo (plan B)
 

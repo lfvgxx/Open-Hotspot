@@ -25,7 +25,7 @@ Windows hasta la primera instalacion real: si Windows lo rechaza,
 la guia docs/FASE3-DRIVER-V0.md documenta el plan B.
 
 Uso:
-  make-cat.py create salida.cat cert.pem clave.pem archivo1 [archivo2...]
+  make-cat.py create [--chain raiz.pem] salida.cat cert.pem clave.pem archivo1 [...]
   make-cat.py verify catalogo.cat cert.pem archivo1 [archivo2...]
 
 Hash de miembro: para PE (.sys/.exe/.dll) el hash Authenticode
@@ -102,6 +102,7 @@ OID_CONTENT_TYPE = oid([1, 2, 840, 113549, 1, 9, 3])
 OID_MESSAGE_DIGEST = oid([1, 2, 840, 113549, 1, 9, 4])
 OID_SPC_STATEMENT = oid([1, 3, 6, 1, 4, 1, 311, 2, 1, 11])
 OID_INDIVIDUAL_CS = oid([1, 3, 6, 1, 4, 1, 311, 2, 1, 21])
+OID_SPC_OPUS = oid([1, 3, 6, 1, 4, 1, 311, 2, 1, 12])
 
 # GUID de tipo de sujeto observados en catalogos oficiales:
 # PE y INF respectivamente.
@@ -248,12 +249,20 @@ def catalog_list(paths):
         osattr,
     )
 
-def create(out_path, cert_pem, key_pem, paths):
+def opus_attr(program_name='Open Hotspot'):
+    # SpcSpOpusInfo ::= SEQUENCE { programName [0] SpcString OPTIONAL,
+    #                              moreInfo [1] SpcLink OPTIONAL }
+    # SpcString unicode: [0] IMPLICIT BMPString.
+    name = tlv(0x80, program_name.encode('utf-16-be'))
+    return seq(OID_SPC_OPUS, setof([seq(explicit(0, name))]))
+
+def create(out_path, cert_pem, key_pem, paths, chain_pems=()):
     catlist = catalog_list(paths)
     cert_der = pem_to_der(cert_pem)
     attrs = [
         seq(OID_CONTENT_TYPE, setof([OID_CATALOG_LIST])),
         seq(OID_SPC_STATEMENT, setof([seq(OID_INDIVIDUAL_CS)])),
+        opus_attr(),
         seq(OID_MESSAGE_DIGEST,
             setof([octet(hashlib.sha256(catlist).digest())])),
     ]
@@ -270,8 +279,9 @@ def create(out_path, cert_pem, key_pem, paths):
     signer_info = seq(integer(1), seq(issuer, serial), alg(OID_SHA256),
                       signed_attrs_implicit, alg(OID_RSA), octet(signature))
     content_info = seq(OID_CATALOG_LIST, explicit(0, catlist))
+    chain_der = b''.join(pem_to_der(c) for c in chain_pems)
     signed_data = seq(integer(1), setof([alg(OID_SHA256)]), content_info,
-                      explicit(0, cert_der), setof([signer_info]))
+                      explicit(0, cert_der + chain_der), setof([signer_info]))
     blob = seq(OID_SIGNED_DATA, explicit(0, signed_data))
     open(out_path, 'wb').write(blob)
     print(f'catalog: {out_path} bytes={len(blob)} members={len(paths) * 2}')
@@ -336,7 +346,10 @@ def verify(cat_path, cert_pem, paths):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'create':
-        create(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
+        args, chain = sys.argv[2:], []
+        while args and args[0] == '--chain':
+            chain.append(args[1]); args = args[2:]
+        create(args[0], args[1], args[2], args[3:], chain)
     elif sys.argv[1] == 'verify':
         sys.exit(verify(sys.argv[2], sys.argv[3], sys.argv[4:]))
     else:
