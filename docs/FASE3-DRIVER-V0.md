@@ -729,3 +729,18 @@ FilterMediaTypes="ethernet", FilterRunType=2 optional, StartType=1,
 DelService en Remove. INF nuevo: 6564 bytes (el catálogo debe
 regenerarse con este INF exacto). Además el OID de MAC ahora lleva
 RequestHandle=FilterHandle y Timeout=5 (antes NULL/0).
+
+
+### Corrección 12 — Tercer BSOD: minimal carga, nomac no
+
+Diferencia exacta minimal↔nomac: nomac activa CancelSend, OID
+(Request/Complete/Cancel), DevicePnPEventNotify, NetPnPEvent, Status
+y DirectOID (Request/Complete/Cancel). SetOptions y datos ya iban en
+minimal. Sospechoso principal: el OID de protocolo se reenviaba sin
+clonar, rompiendo el contrato de filtro NDIS. Corrección: clonado con
+NdisAllocateCloneOidRequest, lista de pendientes, cancelación buscando
+en la lista y copia de BytesWritten/Read/Needed al completar (patrón
+ndislwf), igual para DirectOID. Variantes de un solo grupo sobre
+minimal en Actions: ohfilter-min-oid, -pnp, -cancelsend, -directoid.
+Orden de prueba: min-oid (ya con clonado) -> min-pnp ->
+min-cancelsend -> min-directoid -> nomac -> completo.

@@ -74,6 +74,11 @@ $targets = @(
     @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-nomac.sys";   Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID" },
     @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-minimal.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS" },
     @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-attach.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_ATTACH_ONLY" },
+    # Biseccion de un solo grupo sobre minimal (correccion 12):
+    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-oid.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" },
+    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-pnp.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_PNP_STATUS" },
+    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-cancelsend.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_CANCELSEND" },
+    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-directoid.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_DIRECTOID" },
     @{ Src = "driver\ohfilter-min\ohfilter-min.c"; Out = "ohfilter-min.sys"; Libs = "ntoskrnl.lib hal.lib BufferOverflowK.lib"; Defs = "" }
 )
 foreach ($t in $targets) {

@@ -156,6 +156,11 @@ typedef struct _OHF_ADAPTER {
      * distingue nuestra petición de las originadas por protocolos. */
     PVOID volatile InternalOidRequest;
 
+    /* OID de protocolo clonados en vuelo (ver OhfOidRequest). */
+    LIST_ENTRY PendingOidList;
+    LIST_ENTRY PendingDirectOidList;
+    KSPIN_LOCK PendingOidLock;
+
     /* Identidad capturada en Attach (inmutable después). Los buffers
      * de AttachParameters solo son válidos durante la llamada, por
      * eso se copian. */
@@ -205,6 +210,13 @@ typedef struct _OHF_MAC_WORK {
     PIO_WORKITEM WorkItem;
     OHF_ADAPTER *Adapter;
 } OHF_MAC_WORK;
+
+typedef struct _OHF_OID_CLONE {
+    LIST_ENTRY Link;
+    PNDIS_OID_REQUEST Clone;
+    PNDIS_OID_REQUEST Original;
+    BOOLEAN Direct;
+} OHF_OID_CLONE;
 
 /* ------------------------------------------------------------------ */
 /* Prototipos                                                          */
@@ -436,6 +448,9 @@ static NDIS_STATUS OhfAttach(NDIS_HANDLE NdisFilterHandle,
     Adapter->RefCount = 1;                  /* referencia del módulo */
     KeInitializeEvent(&Adapter->RundownEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Adapter->PauseEvent, NotificationEvent, FALSE);
+    InitializeListHead(&Adapter->PendingOidList);
+    InitializeListHead(&Adapter->PendingDirectOidList);
+    KeInitializeSpinLock(&Adapter->PendingOidLock);
 
     OhfCopyName(Adapter->Name, OHFILTER_NAME_CHARS,
                 AttachParameters->BaseMiniportName);
@@ -756,12 +771,151 @@ static VOID OhfReturnNetBufferLists(NDIS_HANDLE FilterModuleContext,
  * secuencia pause/detach respecto a los OID de protocolo, igual que
  * en el sample oficial; los únicos OID que originamos nosotros (MAC)
  * están protegidos por refcount. */
+/* OID de protocolo: CLONAR siempre, nunca reenviar el original.
+ * Reenviar el NDIS_OID_REQUEST ajeno tal cual (RequestHandle del
+ * protocolo) rompe el contrato de filtro: NDIS espera que el filtro
+ * origine su propia petición clonada con su FilterHandle y complete
+ * el original en OidRequestComplete. Hacerlo mal es candidato a
+ * KMODE_EXCEPTION_NOT_HANDLED dentro de ndis.sys al enlazar, cuando
+ * los protocolos lanzan su ráfaga de OID (tercer BSOD: minimal sin
+ * handlers OID cargaba, nomac con pass-through OID crasheaba).
+ * Patrón del sample oficial ndislwf. */
+static VOID OhfOidCopyResult(PNDIS_OID_REQUEST Original,
+                             PNDIS_OID_REQUEST Clone)
+{
+    switch (Original->RequestType) {
+    case NdisRequestQueryInformation:
+    case NdisRequestQueryStatistics:
+        Original->DATA.QUERY_INFORMATION.BytesWritten =
+            Clone->DATA.QUERY_INFORMATION.BytesWritten;
+        Original->DATA.QUERY_INFORMATION.BytesNeeded =
+            Clone->DATA.QUERY_INFORMATION.BytesNeeded;
+        break;
+    case NdisRequestSetInformation:
+        Original->DATA.SET_INFORMATION.BytesRead =
+            Clone->DATA.SET_INFORMATION.BytesRead;
+        Original->DATA.SET_INFORMATION.BytesNeeded =
+            Clone->DATA.SET_INFORMATION.BytesNeeded;
+        break;
+    case NdisRequestMethod:
+        Original->DATA.METHOD_INFORMATION.BytesWritten =
+            Clone->DATA.METHOD_INFORMATION.BytesWritten;
+        Original->DATA.METHOD_INFORMATION.BytesRead =
+            Clone->DATA.METHOD_INFORMATION.BytesRead;
+        Original->DATA.METHOD_INFORMATION.BytesNeeded =
+            Clone->DATA.METHOD_INFORMATION.BytesNeeded;
+        break;
+    default:
+        break;
+    }
+}
+
+static NDIS_STATUS OhfOidForward(OHF_ADAPTER *Adapter,
+                                 PNDIS_OID_REQUEST OidRequest,
+                                 BOOLEAN Direct)
+{
+    OHF_OID_CLONE *Ctx;
+    PNDIS_OID_REQUEST Clone = NULL;
+    NDIS_STATUS Status;
+    KIRQL OldIrql;
+
+    Ctx = (OHF_OID_CLONE *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                           sizeof(OHF_OID_CLONE),
+                                           OHF_POOL_TAG);
+    if (Ctx == NULL) {
+        return NDIS_STATUS_RESOURCES;
+    }
+    Status = NdisAllocateCloneOidRequest(Adapter->FilterHandle,
+                                         OidRequest, OHF_POOL_TAG,
+                                         &Clone);
+    if (Status != NDIS_STATUS_SUCCESS) {
+        ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
+        return Status;
+    }
+    Ctx->Clone = Clone;
+    Ctx->Original = OidRequest;
+    Ctx->Direct = Direct;
+    Clone->RequestHandle = Adapter->FilterHandle;
+    RtlCopyMemory(Clone->SourceReserved, &Ctx, sizeof(Ctx));
+
+    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
+    InsertTailList(Direct ? &Adapter->PendingDirectOidList
+                          : &Adapter->PendingOidList, &Ctx->Link);
+    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
+
+    Status = Direct ? NdisFDirectOidRequest(Adapter->FilterHandle, Clone)
+                    : NdisFOidRequest(Adapter->FilterHandle, Clone);
+    if (Status != NDIS_STATUS_PENDING) {
+        KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
+        RemoveEntryList(&Ctx->Link);
+        KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
+        OhfOidCopyResult(OidRequest, Clone);
+        NdisFreeCloneOidRequest(Adapter->FilterHandle, Clone);
+        ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
+    }
+    return Status;
+}
+
+static VOID OhfOidCompleteCommon(OHF_ADAPTER *Adapter,
+                                 PNDIS_OID_REQUEST Clone,
+                                 NDIS_STATUS Status, BOOLEAN Direct)
+{
+    OHF_OID_CLONE *Ctx;
+    PNDIS_OID_REQUEST Original;
+    KIRQL OldIrql;
+
+    RtlCopyMemory(&Ctx, Clone->SourceReserved, sizeof(Ctx));
+    Original = Ctx->Original;
+
+    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
+    RemoveEntryList(&Ctx->Link);
+    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
+
+    OhfOidCopyResult(Original, Clone);
+    NdisFreeCloneOidRequest(Adapter->FilterHandle, Clone);
+    ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
+
+    if (Direct) {
+        NdisFDirectOidRequestComplete(Adapter->FilterHandle, Original,
+                                      Status);
+    } else {
+        NdisFOidRequestComplete(Adapter->FilterHandle, Original, Status);
+    }
+}
+
+static VOID OhfOidCancelCommon(OHF_ADAPTER *Adapter, PVOID RequestId,
+                               BOOLEAN Direct)
+{
+    PLIST_ENTRY Head = Direct ? &Adapter->PendingDirectOidList
+                              : &Adapter->PendingOidList;
+    PLIST_ENTRY Entry;
+    BOOLEAN Found = FALSE;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
+    for (Entry = Head->Flink; Entry != Head; Entry = Entry->Flink) {
+        OHF_OID_CLONE *Ctx = CONTAINING_RECORD(Entry, OHF_OID_CLONE, Link);
+        if (Ctx->Original->RequestId == RequestId) {
+            Found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
+
+    if (Found) {
+        if (Direct) {
+            NdisFCancelDirectOidRequest(Adapter->FilterHandle, RequestId);
+        } else {
+            NdisFCancelOidRequest(Adapter->FilterHandle, RequestId);
+        }
+    }
+}
+
 static NDIS_STATUS OhfOidRequest(NDIS_HANDLE FilterModuleContext,
                                  PNDIS_OID_REQUEST OidRequest)
 {
-    OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
-
-    return NdisFOidRequest(Adapter->FilterHandle, OidRequest);
+    return OhfOidForward((OHF_ADAPTER *)FilterModuleContext, OidRequest,
+                         FALSE);
 }
 
 static VOID OhfOidRequestComplete(NDIS_HANDLE FilterModuleContext,
@@ -771,63 +925,52 @@ static VOID OhfOidRequestComplete(NDIS_HANDLE FilterModuleContext,
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
 
     /* ¿Es nuestra petición interna de MAC? Solo si el puntero
-     * registrado coincide exactamente y ganamos el CAS que lo limpia.
-     * Un OID de protocolo nunca coincide (puntero distinto o NULL),
-     * así que no hay colisión posible con valores de SourceReserved
-     * ajenos: solo leemos SourceReserved tras ganar el CAS. */
+     * registrado coincide exactamente y ganamos el CAS que lo limpia. */
     if (InterlockedCompareExchangePointer(&Adapter->InternalOidRequest,
                                           NULL,
                                           OidRequest) == OidRequest) {
         OHF_MAC_QUERY *Query;
+        ULONG BytesWritten;
 
-        /* SourceReserved es UCHAR[2*sizeof(PVOID)] en el WDK: el
-         * puntero se guarda/recupera copiando bytes, sin casts. */
         RtlCopyMemory(&Query, OidRequest->SourceReserved,
                       sizeof(Query));
-        ULONG BytesWritten =
-            OidRequest->DATA.QUERY_INFORMATION.BytesWritten;
-
+        BytesWritten = OidRequest->DATA.QUERY_INFORMATION.BytesWritten;
         OhfMacQueryComplete(Query, Status, BytesWritten);
         return;
     }
 
-    NdisFOidRequestComplete(Adapter->FilterHandle, OidRequest, Status);
+    OhfOidCompleteCommon(Adapter, OidRequest, Status, FALSE);
 }
 
 static VOID OhfCancelOidRequest(NDIS_HANDLE FilterModuleContext,
                                 PVOID RequestId)
 {
-    OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
-
-    NdisFCancelOidRequest(Adapter->FilterHandle, RequestId);
+    OhfOidCancelCommon((OHF_ADAPTER *)FilterModuleContext, RequestId,
+                       FALSE);
 }
 
-/* OID directo (NDIS 6.30): mismo pass-through. Nunca originamos OID
+/* OID directo (NDIS 6.30): mismo clonado. Nunca originamos OID
  * directos en la v0. */
 static NDIS_STATUS OhfDirectOidRequest(NDIS_HANDLE FilterModuleContext,
                                        PNDIS_OID_REQUEST OidRequest)
 {
-    OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
-
-    return NdisFDirectOidRequest(Adapter->FilterHandle, OidRequest);
+    return OhfOidForward((OHF_ADAPTER *)FilterModuleContext, OidRequest,
+                         TRUE);
 }
 
 static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
                                         PNDIS_OID_REQUEST OidRequest,
                                         NDIS_STATUS Status)
 {
-    OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
-
-    NdisFDirectOidRequestComplete(Adapter->FilterHandle, OidRequest,
-                                  Status);
+    OhfOidCompleteCommon((OHF_ADAPTER *)FilterModuleContext, OidRequest,
+                         Status, TRUE);
 }
 
 static VOID OhfCancelDirectOidRequest(NDIS_HANDLE FilterModuleContext,
                                       PVOID RequestId)
 {
-    OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
-
-    NdisFCancelDirectOidRequest(Adapter->FilterHandle, RequestId);
+    OhfOidCancelCommon((OHF_ADAPTER *)FilterModuleContext, RequestId,
+                       TRUE);
 }
 
 /* Indicaciones de estado: actualizamos el enlace si es connect/
@@ -1547,15 +1690,24 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
         OhfReturnNetBufferLists;
 #if !defined(OHF_BISECT_MINIMAL_HANDLERS) && \
     !defined(OHF_BISECT_ATTACH_ONLY)
+#define OHF_WITH_ALL_OPTIONAL 1
+#endif
+#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_CANCELSEND)
     Characteristics.CancelSendNetBufferListsHandler =
         OhfCancelSendNetBufferLists;
+#endif
+#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_OID)
     Characteristics.OidRequestHandler = OhfOidRequest;
     Characteristics.OidRequestCompleteHandler = OhfOidRequestComplete;
     Characteristics.CancelOidRequestHandler = OhfCancelOidRequest;
+#endif
+#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_PNP_STATUS)
     Characteristics.DevicePnPEventNotifyHandler =
         OhfDevicePnPEventNotify;
     Characteristics.NetPnPEventHandler = OhfNetPnPEvent;
     Characteristics.StatusHandler = OhfStatus;
+#endif
+#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_DIRECTOID)
     Characteristics.DirectOidRequestHandler = OhfDirectOidRequest;
     Characteristics.DirectOidRequestCompleteHandler =
         OhfDirectOidRequestComplete;
