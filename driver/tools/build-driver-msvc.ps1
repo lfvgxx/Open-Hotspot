@@ -67,9 +67,14 @@ $cflags = "/nologo /c /kernel /GS /guard:cf /O2 /W3 /Zi " +
           "/DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN"
 $libpath = "$Wdk\Lib\$KV\km\x64"
 
+$ohlibs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib wdmsec.lib"
 $targets = @(
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";     Libs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib wdmsec.lib" },
-    @{ Src = "driver\ohfilter-min\ohfilter-min.c"; Out = "ohfilter-min.sys"; Libs = "ntoskrnl.lib hal.lib BufferOverflowK.lib" }
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";     Libs = $ohlibs; Defs = "" },
+    # Variantes de biseccion BSOD KMODE en ndis.sys (correccion 11):
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-nomac.sys";   Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID" },
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-minimal.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS" },
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-attach.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_ATTACH_ONLY" },
+    @{ Src = "driver\ohfilter-min\ohfilter-min.c"; Out = "ohfilter-min.sys"; Libs = "ntoskrnl.lib hal.lib BufferOverflowK.lib"; Defs = "" }
 )
 foreach ($t in $targets) {
     $obj = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($t.Out) + ".obj")
@@ -77,7 +82,7 @@ foreach ($t in $targets) {
     $pdb = [IO.Path]::ChangeExtension($sys, ".pdb")
     $src = Join-Path $Repo $t.Src
     $cmd = "call `"$vcvars`" >nul && " +
-           "cl $cflags $includes /Fo:`"$obj`" `"$src`" && " +
+           "cl $cflags $($t.Defs) $includes /Fo:`"$obj`" `"$src`" && " +
            "link /nologo /driver /subsystem:native,10.0 /entry:GsDriverEntry " +
            "/machine:x64 /nodefaultlib /integritycheck /guard:cf /debug " +
            "/pdb:`"$pdb`" /libpath:`"$libpath`" /out:`"$sys`" `"$obj`" $($t.Libs)"

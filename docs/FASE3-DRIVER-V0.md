@@ -693,3 +693,39 @@ Pendiente: push (dispara Actions), firmar/empaquetar en VM,
 reinstalar con tráfico vivo y forzar ciclos pause/restart. Si el
 BSOD persiste: build sin OID de MAC, ethernet-only vs wlan-only,
 Driver Verifier sobre ohfilter.
+
+### Corrección 11 — Segundo BSOD KMODE en ndis.sys, bisección
+
+Con la corrección 10 instalada, segundo pantallazo:
+KMODE_EXCEPTION_NOT_HANDLED, módulo erróneo ndis.sys, sin minidump
+(MiniOS). Auditoría profunda: las 19 firmas de handlers coinciden
+exactamente con ndis.h 26100 sin casts; PnP/Status correctos; INF
+válido e identidades consistentes. Sospechosos restantes: OID de MAC
+originado por el filtro tras Restart (work item, NDIS_OID_REQUEST
+propio), handlers opcionales OID/directos/PnP/Status, y la ruta
+Attach/Restart/Pause en sí.
+
+Bisección por #define, compilada en la misma pasada de Actions
+(build-driver-msvc.ps1 produce las 4 imágenes sin firmar):
+- ohfilter-nomac.sys: OHF_BISECT_NO_MAC_OID (sin OID de MAC).
+- ohfilter-minimal.sys: + OHF_BISECT_MINIMAL_HANDLERS (opcionales a
+  NULL; quedan Attach/Detach/Restart/Pause/Send/SendComplete/
+  Receive/Return/SetOptions).
+- ohfilter-attach.sys: OHF_BISECT_ATTACH_ONLY (minimal + sin MAC).
+Orden de prueba segura: attach -> minimal -> nomac -> completo,
+firmando/empaquetando cada una en la VM con el mismo INF/catálogo
+regenerado, desinstalando entre pruebas y sin tráfico ICS al
+instalar. La primera que dé BSOD acota la causa; si ni attach
+carga, el problema es Attach/INF/enlace o el entorno.
+
+Hallazgo INF (auditoría completa): monitoring no define FilterClass
+según Microsoft; un monitoring se enlaza en cada nivel de la pila
+(instancia bajo NWIFI con framing 802.11 crudo y otra encima, más
+alrededor de cada modifying), y con "ethernet, wlan" cada instancia
+originaba su OID 802.3 al reiniciar. Connectify/sample evitan eso:
+modifying/compression, sin wlan (entran por ethernet sobre NWIFI),
+SYSTEM_START. Aplicado al INF: FilterType=2, FilterClass=compression,
+FilterMediaTypes="ethernet", FilterRunType=2 optional, StartType=1,
+DelService en Remove. INF nuevo: 6564 bytes (el catálogo debe
+regenerarse con este INF exacto). Además el OID de MAC ahora lleva
+RequestHandle=FilterHandle y Timeout=5 (antes NULL/0).

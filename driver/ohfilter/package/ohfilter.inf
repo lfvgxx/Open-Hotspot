@@ -65,7 +65,11 @@ HKR, Ndi, Service,    , "OpenHotspotFilter"
 HKR, Ndi, CoServices, 0x00010000, "OpenHotspotFilter"
 HKR, Ndi, HelpText,   , %OhFilter_HelpText%
 
-; FilterClass "diagnostic": posición baja en la pila de filtros
+; CORRECCION 11 (BSOD KMODE): monitoring+diagnostic+wlan enlazaba
+; instancias multiples incl. bajo NWIFI; se pasa a la posicion
+; probada sample/Connectify: modifying/compression/ethernet,
+; FilterRunType optional (fail-open) y SYSTEM_START.
+; FilterClass anterior "diagnostic": posición baja en la pila de filtros
 ; (debajo de scheduler/encryption/compression/vpn/loadbalance/
 ; failover, encima de custom). Justificación v0: solo observamos y
 ; contamos, queremos ver el tráfico lo más cerca del miniport
@@ -76,13 +80,13 @@ HKR, Ndi, HelpText,   , %OhFilter_HelpText%
 ; filtro de monitorización pass-through en esta posición no altera
 ; su funcionamiento. Cuando llegue el NAT propio habrá que revisar
 ; clase y tipo (ver driver/README.md).
-HKR, Ndi, FilterClass, , "diagnostic"
+HKR, Ndi, FilterClass, , "compression"
 
 ; FilterType 1 = monitoring: declaramos a NDIS que no modificamos ni
 ; descartamos paquetes. Es la verdad en la v0 y minimiza la
 ; interacción con el resto de la pila. La fase NAT exigirá 2
 ; (modifying) y revalidar todo.
-HKR, Ndi, FilterType, 0x00010001, 1
+HKR, Ndi, FilterType, 0x00010001, 2
 
 ; FilterRunType 2 = optional: si el attach falla en un adaptador
 ; (sin memoria, miniport exótico), el adaptador arranca sin nosotros
@@ -108,7 +112,7 @@ HKR, Ndi\Interfaces, LowerRange, , "nolower"
 ; upstream de ICS. Se añadirán solo si un caso real lo pide y con
 ; pruebas propias. Nota: PPPoE sobre Ethernet sí se ve, porque nos
 ; adjuntamos al miniport Ethernet que hay debajo.
-HKR, Ndi\Interfaces, FilterMediaTypes, , "ethernet, wlan"
+HKR, Ndi\Interfaces, FilterMediaTypes, , "ethernet"
 
 ; ---------------------------------------------------------------------
 ; Servicio y archivos
@@ -117,13 +121,16 @@ HKR, Ndi\Interfaces, FilterMediaTypes, , "ethernet, wlan"
 [OhFilter_Install.Services]
 AddService = OpenHotspotFilter, , OhFilter_Service
 
+[OhFilter_Install.Remove.Services]
+DelService = OpenHotspotFilter, 0x200
+
 [OhFilter_Service]
 DisplayName   = %OhFilter_Desc%
 ; SERVICE_KERNEL_DRIVER
 ServiceType   = 1
 ; SERVICE_DEMAND_START: NDIS arranca el servicio cuando hay bindings
 ; que adjuntar; no debe arrancar por su cuenta en el boot.
-StartType     = 3
+StartType     = 1
 ; SERVICE_ERROR_NORMAL
 ErrorControl  = 1
 ; %12% = %SystemRoot%\System32\drivers

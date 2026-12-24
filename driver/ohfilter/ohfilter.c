@@ -529,9 +529,11 @@ static NDIS_STATUS OhfRestart(NDIS_HANDLE FilterModuleContext,
     InterlockedExchange(&Adapter->PausePending, 0);
     InterlockedExchange(&Adapter->State, OHFILTER_STATE_RUNNING);
 
+#if !defined(OHF_BISECT_NO_MAC_OID) && !defined(OHF_BISECT_ATTACH_ONLY)
     if (OhfAtomicRead(&Adapter->MacValid) == 0) {
         OhfQueueMacQuery(Adapter);
     }
+#endif
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -980,6 +982,11 @@ static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter)
     Query->Request->Header.Size = NDIS_SIZEOF_OID_REQUEST_REVISION_1;
     Query->Request->RequestType = NdisRequestQueryInformation;
     Query->Request->PortNumber = 0;
+    /* RequestHandle identifica al originador: dejarlo NULL es
+     * pedir que un miniport/NDIS lo desreferencie (sospechoso
+     * BSOD KMODE corrección 11). Timeout en segundos para NDIS. */
+    Query->Request->RequestHandle = Adapter->FilterHandle;
+    Query->Request->Timeout = 5;
     /* RequestId único (el propio contexto) por si alguna vez hay que
      * cancelar; SourceReserved es nuestro como originadores y guarda
      * el contexto para el handler de compleción. */
@@ -1521,6 +1528,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     Characteristics.MinorDriverVersion = OHFILTER_DRIVER_MINOR;
     Characteristics.Flags = 0;
 
+    /* Bisección BSOD KMODE en ndis.sys (2026-12-24): variantes por
+     * #define, ver docs/FASE3-DRIVER-V0.md corrección 11.
+     *  - OHF_BISECT_MINIMAL_HANDLERS: opcionales a NULL.
+     *  - OHF_BISECT_ATTACH_ONLY: además sin OID de MAC (arriba). */
     Characteristics.SetOptionsHandler = OhfSetOptions;
     Characteristics.SetFilterModuleOptionsHandler = NULL;
     Characteristics.AttachHandler = OhfAttach;
@@ -1530,12 +1541,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     Characteristics.SendNetBufferListsHandler = OhfSendNetBufferLists;
     Characteristics.SendNetBufferListsCompleteHandler =
         OhfSendNetBufferListsComplete;
-    Characteristics.CancelSendNetBufferListsHandler =
-        OhfCancelSendNetBufferLists;
     Characteristics.ReceiveNetBufferListsHandler =
         OhfReceiveNetBufferLists;
     Characteristics.ReturnNetBufferListsHandler =
         OhfReturnNetBufferLists;
+#if !defined(OHF_BISECT_MINIMAL_HANDLERS) && \
+    !defined(OHF_BISECT_ATTACH_ONLY)
+    Characteristics.CancelSendNetBufferListsHandler =
+        OhfCancelSendNetBufferLists;
     Characteristics.OidRequestHandler = OhfOidRequest;
     Characteristics.OidRequestCompleteHandler = OhfOidRequestComplete;
     Characteristics.CancelOidRequestHandler = OhfCancelOidRequest;
@@ -1548,6 +1561,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
         OhfDirectOidRequestComplete;
     Characteristics.CancelDirectOidRequestHandler =
         OhfCancelDirectOidRequest;
+#endif
 
     NdisStatus = NdisFRegisterFilterDriver(DriverObject, NULL,
                                            &Characteristics,
