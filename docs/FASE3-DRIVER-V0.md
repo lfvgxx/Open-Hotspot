@@ -479,3 +479,152 @@ INF y certificados sin cambio. `osslsigncode verify` OK y catálogo
 verificado. Pendiente la carga real; un LWF con enlaces habilitados
 debe cargar al instalar/reiniciar sin `sc start` manual, y
 `ohfilterctl version` es la prueba.
+
+### Corrección 5 (2026-12-24, 487 sin LastInitStage: auditoría de carga)
+
+Tras la corrección 4 el 487 persistió y no apareció
+`LastInitStage`: o `DriverEntry` no corre, o el registro de etapa
+fallaba en silencio. Auditoría de la imagen (no de la lógica NDIS):
+imports solo `ntoskrnl.exe` (29) y `NDIS.SYS` (16), todos presentes
+en las `.lib` del kit 26100 y antiguos salvo `ExAllocatePool2`
+(Win10 2004+, 19045 lo tiene); PE32+ AMD64, subsistema NATIVE (1)
+v10.0, `DllCharacteristics 0x81E0`
+(HIGH_ENTROPY_VA|DYNAMIC_BASE|FORCE_INTEGRITY|NX_COMPAT|
+TERMINAL_SERVER_AWARE), SectionAlignment 0x1000, FileAlignment
+0x200, SizeOfImage 0x9000, secciones `.text` RX / `.rdata` R /
+`.data` RW / `.pdata` R / `INIT` RX / `.reloc` R descartable,
+relocaciones DIR64 presentes, entry RVA 0x7064 en `INIT`
+(`GsDriverEntry` -> inicializa cookie /GS -> `DriverEntry`),
+load config 0x148 B con SecurityCookie y GuardCF check/dispatch
+apuntando a stubs en `.text` (GuardFlags solo CF_INSTRUMENTED).
+Nada en la imagen explica un rechazo del loader de 19045; un import
+no resuelto daría 127, no 487.
+
+El punto débil era el propio diagnóstico: copiaba `RegistryPath` a
+`g_Ohf` y abría con `ZwOpenKey` ignorando el error. Ahora
+`OhfRecordInit` usa ruta fija
+`\Registry\Machine\SYSTEM\CurrentControlSet\Services\OpenHotspotFilter`
+con `ZwCreateKey` y la etapa 0 se escribe como primera acción de
+`DriverEntry`, antes de tocar `g_Ohf`/`RegistryPath`.
+
+Variante de aislamiento `driver/ohfilter-min/ohfilter-min.sys`
+(8 040 B, SHA-256
+`78423585a12095ab7d5f911787e5f69eae31c462bb25a79ae55cf612492d883d`,
+firmada hoja+raíz, `osslsigncode verify` OK): `DriverEntry` solo
+registra etapa 99 en su servicio `OhFilterMin` y devuelve éxito;
+sin NDIS ni dispositivo, mismo toolchain/PE/load config. Si carga,
+el loader acepta nuestras imágenes y el 487 está en el código de
+ohfilter; si también da 487 sin etapa 99, el problema es la imagen/
+toolchain/entorno (MiniOS) y no la lógica.
+
+Paquete real regenerado: `.sys` 18 280 B SHA-256
+`d33a5ecebbc05025e0bb73e053f876a228947d813a796656da0e612bf6a76900`,
+`.cat` 3 899 B SHA-256
+`7d8e3f168fd8c643ef00cbeab5f0e51b82ea3f0ac70033b26afb2370b28d1de9`,
+INF/certs sin cambio, `osslsigncode verify` OK, catálogo v2 OK.
+
+### Corrección 6 (2026-12-24, el mínimo también da 487: matriz de variantes)
+
+Resultado en el PC de Leo: `ohfilter-min.sys` también dio ERROR
+487 sin etapa 99 (HVCI `Enabled=0`). No es la lógica: es la
+imagen/toolchain cruzado o el entorno MiniOS.
+
+Comparación byte a byte contra drivers reales del kit 26100
+(`busenum.sys`, `wimmount.sys`, link.exe WDK). Diferencias del
+mínimo nuestro: FileAlignment 512 vs 4096; SizeOfHeaders 1024 vs
+4096; DllCharacteristics 0x81E0 (FORCE_INTEGRITY +
+TERMINAL_SERVER_AWARE, sin GUARD_CF) vs 0x4160 (GUARD_CF);
+subsistema 10.0 (busenum también; wimmount 6.0);
+MajorOperatingSystemVersion 10.0 en ambos; sin `.rsrc` ni debug
+directory; SizeOfStackReserve 1 MiB vs 256 KiB; load config
+0x148 en ambos pero GuardFlags 0x100 (solo CF_INSTRUMENTED) vs
+0x51c500, DependentLoadFlags 0 vs 0xb, sin GuardTable/GFIDS;
+secciones sin MEM_NOT_PAGED (0x08000000) y `INIT` 0x60000020 sin
+MEM_DISCARDABLE vs 0x62000020; VirtualSize/SizeOfRawData
+coherentes; CheckSum calculado (no cero); COFF Characteristics
+0x22 idénticas; TimeDateStamp real vs reproducible 1981;
+tabla de certificados alineada a 8 y al final en ambos.
+
+Matriz en `driver/ohfilter-min/variants/` (una variable por
+variante, firmadas hoja+raíz, `osslsigncode verify` OK; detalle y
+secuencia en su README): min1 sin FORCE_INTEGRITY, min2
+subsistema 6.0, min3 FileAlignment 4096, min4 sin load config,
+min5 con recurso de versión, min6 `INIT` descartable. Orden de
+prueba recomendado: min3, min1, min2, min4, min6, min5. Ninguna
+diferencia es tan claramente «el estándar WDK» como para aplicar
+a ciegas al ohfilter real sin saber cuál carga; el paquete real
+queda como en la corrección 5 hasta el resultado de la matriz.
+
+### Corrección 7 (2026-12-24, matriz 6/6 487: build MSVC en GitHub Actions)
+
+Resultado de la matriz en el PC de Leo: **min1..min6 dan todas
+ERROR 487** sin etapa 99 (firma Valid, test-signing activado,
+HVCI off, Secure Boot off). La cabecera PE no era la causa; el
+sospechoso es el toolchain cruzado clang/lld o su interacción
+con MiniOS.
+
+Nueva ruta principal: compilar con **MSVC + WDK reales en
+GitHub Actions** sobre el repo privado `lfvgxx/Open-Hotspot`:
+
+- `.github/workflows/build-driver.yml`: runner `windows-2022`,
+  se dispara a mano (`workflow_dispatch`) o al tocar
+  `driver/ohfilter/**`, `driver/ohfilter-min/**` o el script.
+  Permisos solo `contents: read`, sin secretos.
+- `driver/tools/build-driver-msvc.ps1`: descarga los NuGet
+  oficiales `Microsoft.Windows.WDK.x64` +
+  `Microsoft.Windows.SDK.CPP[.x64]` fijados a
+  `10.0.26100.6584` (solo cabeceras/.lib kernel, sin VSIX),
+  localiza VS con vswhere, compila con `cl /kernel /GS
+  /guard:cf /O2` y enlaza con `link /driver
+  /subsystem:native,10.0 /entry:GsDriverEntry /integritycheck
+  /guard:cf /debug` contra `ntoskrnl/ndis/hal/BufferOverflowK`.
+  El código no necesitó adaptación: ya era C de kernel sin
+  extensiones GNU, compilable con ambos toolchains.
+- Artefacto `ohfilter-msvc-unsigned`: `ohfilter.sys` y
+  `ohfilter-min.sys` **sin firmar** (+ PDBs). La firma de
+  prueba se sigue haciendo en la VM con osslsigncode y la
+  cadena propia; el catálogo, con `driver/tools/make-cat.py`.
+- Equivalente local: `driver/tools/build-driver-msvc.bat`
+  (requiere VS con C++; el WDK se baja de NuGet, no se instala).
+
+Orden tras el push: (1) descargar el artefacto del run,
+(2) firmar en la VM primero `ohfilter-min.sys` y probarlo en
+el PC de Leo (debe dar RUNNING + etapa 99), (3) solo si el
+mínimo carga, firmar el `ohfilter.sys` real, regenerar el
+catálogo y seguir la secuencia de instalación de esta guía.
+Si el mínimo MSVC también diera 487, el problema es el entorno
+MiniOS, no el toolchain.
+
+### Corrección 8 (2026-12-24, el mínimo MSVC carga: paquete real MSVC)
+
+Resultado en el PC de Leo: el `ohfilter-min.sys` compilado con
+**MSVC + WDK reales en GitHub Actions** y firmado en la VM con
+osslsigncode (hoja+raíz) **cargó: servicio RUNNING y
+`LastInitStage` 99**. Queda confirmado que el ERROR 487 era del
+binario del toolchain cruzado clang/lld (o su interacción con
+MiniOS), no del código, la firma ni el entorno.
+
+**Toolchain oficial del driver desde ahora: MSVC/WDK en GitHub
+Actions** (`.github/workflows/build-driver.yml` +
+`driver/tools/build-driver-msvc.ps1`); artefacto sin firmar,
+firma de prueba en la VM con osslsigncode + cadena propia y
+catálogo con `make-cat.py`. El build cruzado de la VM queda como
+respaldo: compila, pero sus binarios dan 487 en el MiniOS de Leo
+y no son ruta de entrega.
+
+Paquete real regenerado con el `ohfilter.sys` MSVC (19 968 B sin
+firmar): firmado hoja+raíz, descripción «Open Hotspot»,
+`osslsigncode verify -CAfile root-cert.pem` OK (digest
+`a770c11c…`); catálogo v2 regenerado (4 miembros SHA-256+SHA-1,
+verify OK). INF (6 243 B) y certificados sin cambio.
+
+| Archivo | Bytes | SHA-256 |
+|---|---:|---|
+| ohfilter.sys | 22 376 | `751358d8bd06ac05cf8e68a88aa02abcc21b776f229d98d305cff0461be0eba9` |
+| ohfilter.cat | 3 899 | `ac64149a7d2e4aa4b78b0a516c95e0b8236cf24995c4406813583b1b656c8e1a` |
+| ohfilter.inf | 6 243 | `be437a37…011d7b` (sin cambio) |
+
+Siguiente prueba: instalar este paquete en el PC de Leo con la
+secuencia habitual (limpieza del paquete anterior + reinicio +
+instalador); éxito = `OpenHotspotFilter` RUNNING y
+`ohfilterctl version` respondiendo, después contadores.

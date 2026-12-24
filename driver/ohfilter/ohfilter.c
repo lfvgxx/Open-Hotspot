@@ -1310,6 +1310,7 @@ static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
  * LastInitStage/LastInitStatus bajo la clave del servicio) para
  * diagnosticar un fallo de arranque sin depurador kernel: el
  * instalador los lee si sc start falla (p. ej. ERROR 487). */
+#define OHF_INIT_STAGE0       0
 #define OHF_INIT_ENTRY        1
 #define OHF_INIT_DEVICE       2
 #define OHF_INIT_SECURITY     3
@@ -1317,21 +1318,34 @@ static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
 #define OHF_INIT_REGISTER     5
 #define OHF_INIT_OK           6
 
+/* Diagnostico primitivo a proposito (correccion 5): ruta fija de la
+ * clave del servicio y ZwCreateKey, sin depender de RegistryPath ni
+ * de g_Ohf. La version anterior copiaba RegistryPath a g_Ohf y abria
+ * con ZwOpenKey en silencio: si esa copia/apertura fallaba, no quedaba
+ * LastInitStage y parecia que DriverEntry nunca corrio. Ahora la
+ * etapa 0 se escribe como primera accion de DriverEntry; si ni eso
+ * aparece, el fallo esta en la carga de la imagen antes de
+ * DriverEntry (ver ohfilter-min, variante de aislamiento). */
 static VOID OhfRecordInit(ULONG Stage, NTSTATUS Status)
 {
     OBJECT_ATTRIBUTES Attr;
     HANDLE Key = NULL;
+    UNICODE_STRING KeyPath;
     UNICODE_STRING Name;
     NTSTATUS S;
 
-    if (g_Ohf.RegistryPath.Buffer == NULL) {
-        return;
-    }
-    InitializeObjectAttributes(&Attr, &g_Ohf.RegistryPath,
+    RtlInitUnicodeString(&KeyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\"
+        L"OpenHotspotFilter");
+    InitializeObjectAttributes(&Attr, &KeyPath,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL, NULL);
-    S = ZwOpenKey(&Key, KEY_SET_VALUE, &Attr);
+    S = ZwCreateKey(&Key, KEY_SET_VALUE, &Attr, 0, NULL,
+                    REG_OPTION_NON_VOLATILE, NULL);
     if (!NT_SUCCESS(S)) {
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                   "ohfilter: ZwCreateKey etapa %lu fallo 0x%08x\n",
+                   Stage, S);
         return;
     }
     RtlInitUnicodeString(&Name, L"LastInitStage");
@@ -1431,6 +1445,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     NTSTATUS Status;
     NDIS_STATUS NdisStatus;
 
+    /* Primera accion: si esto no queda en el registro, DriverEntry
+     * no llego a ejecutarse (carga de imagen) o ZwCreateKey falla. */
+    OhfRecordInit(OHF_INIT_STAGE0, STATUS_SUCCESS);
     RtlZeroMemory(&g_Ohf, sizeof(g_Ohf));
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL &&
         RegistryPath->Length <
