@@ -1,11 +1,36 @@
 // Persistencia de ajustes en %ProgramData%\OpenHotspot\settings.json.
 //
-// LIMITACIÓN CONOCIDA DEL MVP: la contraseña Wi-Fi se guarda EN CLARO en el
-// JSON. Quien pueda leer %ProgramData%\OpenHotspot\settings.json puede verla.
-// Pendiente: cifrarla con DPAPI (ProtectedData, ámbito LocalMachine para que
-// App y CLI la compartan) antes de considerar esto apto para distribuir.
+// Fase 2: la clave Wi-Fi ya NO se guarda en claro. Formato en disco:
+//   {
+//     "Ssid": "...",
+//     "PasswordProtected": "<base64 DPAPI ámbito máquina>",
+//     "UpstreamConnectionName": "...",
+//     "AutoStartHotspot": false,
+//     "AutoStartOnServiceStart": false
+//   }
+// Ver DpapiProtector para el porqué del ámbito máquina (servicio LocalSystem
+// + app de usuario) y RestrictedFileSecurity para la ACL del archivo
+// (SYSTEM + Administradores + usuario creador), que es la otra mitad de la
+// defensa frente a otros usuarios locales.
+//
+// Migración transparente desde la fase 1: si el JSON trae "Password" en
+// claro (formato MVP), Load lo acepta y reescribe el archivo ya protegido
+// con DPAPI (best-effort: si no puede reescribir, devuelve la clave igual y
+// el próximo Save lo migra).
+//
+// Fallbacks documentados si DPAPI falla:
+//  - Al guardar: si CryptProtectData falla, se guarda la clave en claro con
+//    el campo "PasswordStorage": "plain-fallback" y un aviso en el log (sin
+//    la clave). Es preferible a perder los ajustes; la ACL restrictiva sigue
+//    aplicada. En cuanto DPAPI vuelva a funcionar, el siguiente Load/Save
+//    lo migra a protegido.
+//  - Al cargar: si "PasswordProtected" existe pero no se puede descifrar
+//    (archivo copiado de otro PC, blob corrupto), se genera una clave nueva,
+//    se avisa en el log y se intenta guardar. El SSID y el resto de ajustes
+//    se conservan; solo cambia la clave, visible en la app/QR.
 
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace OpenHotspot.Core;
 
@@ -21,34 +46,70 @@ public static class SettingsStore
 
     /// <summary>
     /// Carga los ajustes. Si el archivo no existe o está corrupto, devuelve
-    /// los valores por defecto. Si la contraseña está vacía, genera una
-    /// nueva y la guarda, para que siempre haya una clave que mostrar.
+    /// los valores por defecto. Si la contraseña está vacía (o el blob DPAPI
+    /// ya no se puede descifrar), genera una nueva y la guarda, para que
+    /// siempre haya una clave que mostrar. Migra en silencio el formato en
+    /// claro de la fase 1 a DPAPI.
     /// </summary>
-    public static HotspotSettings Load()
+    public static HotspotSettings Load() => Load(SettingsPath, new HotspotLogger());
+
+    internal static HotspotSettings Load(string path, HotspotLogger log)
     {
-        HotspotSettings settings;
+        var settings = new HotspotSettings();
+        bool needsMigrationSave = false;
+        bool protectedBlobUnreadable = false;
 
         try
         {
-            if (File.Exists(SettingsPath))
+            if (File.Exists(path)
+                && JsonNode.Parse(File.ReadAllText(path)) is JsonObject root)
             {
-                string json = File.ReadAllText(SettingsPath);
-                settings = JsonSerializer.Deserialize<HotspotSettings>(json, JsonOptions)
-                           ?? new HotspotSettings();
-            }
-            else
-            {
-                settings = new HotspotSettings();
+                settings.Ssid = GetString(root, "Ssid") ?? settings.Ssid;
+                settings.UpstreamConnectionName =
+                    GetString(root, "UpstreamConnectionName");
+                settings.AutoStartHotspot = GetBool(root, "AutoStartHotspot");
+                settings.AutoStartOnServiceStart =
+                    GetBool(root, "AutoStartOnServiceStart");
+
+                string? protectedBlob = GetString(root, "PasswordProtected");
+                string? plainPassword = GetString(root, "Password");
+
+                if (!string.IsNullOrEmpty(protectedBlob))
+                {
+                    if (DpapiProtector.TryUnprotect(protectedBlob, out string? clear)
+                        && clear is not null)
+                    {
+                        settings.Password = clear;
+                    }
+                    else
+                    {
+                        // Blob de otra máquina o corrupto: no hay forma de
+                        // recuperar esa clave; se generará una nueva abajo.
+                        protectedBlobUnreadable = true;
+                        log.Warn(
+                            "La clave Wi-Fi guardada no se pudo descifrar con DPAPI " +
+                            "(¿settings.json copiado de otro PC?). Se generará una " +
+                            "clave nueva; revísala en la app antes de conectar " +
+                            "dispositivos.");
+                    }
+                }
+                else if (!string.IsNullOrEmpty(plainPassword))
+                {
+                    // Formato fase 1 (o fallback en claro): aceptar y migrar.
+                    settings.Password = plainPassword;
+                    needsMigrationSave = true;
+                }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException
+                                       or UnauthorizedAccessException
+                                       or JsonException)
         {
             // Archivo ilegible o corrupto: mejor arrancar con valores por
             // defecto que impedir abrir la app. El próximo Save lo reescribe.
             settings = new HotspotSettings();
         }
 
-        // El JSON podría traer nulls pese a los tipos no anulables.
         if (string.IsNullOrWhiteSpace(settings.Ssid))
             settings.Ssid = "OpenHotspot";
         settings.Password ??= "";
@@ -56,16 +117,31 @@ public static class SettingsStore
         if (settings.Password.Length == 0)
         {
             settings.Password = PasswordGenerator.Generate();
+            needsMigrationSave = true;
+            if (protectedBlobUnreadable)
+            {
+                log.Warn(
+                    "Se ha generado una clave Wi-Fi nueva porque la anterior " +
+                    "no era descifrable en esta máquina.");
+            }
+        }
+
+        if (needsMigrationSave)
+        {
             try
             {
-                Save(settings);
+                Save(settings, path, log);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Sin permiso de escritura (p. ej. la carpeta la creó un
-                // administrador y ahora corre un usuario normal): se devuelve
-                // la clave generada igualmente; no se podrá persistir hasta
-                // que alguien con permiso guarde. Save() explícito sí lanza.
+                // administrador y ahora corre un usuario normal, o la ACL
+                // restrictiva es de otro usuario): se devuelven los ajustes
+                // igualmente; la migración ocurrirá en el próximo Save con
+                // permiso (servicio o app elevada). Save() explícito sí lanza.
+                log.Warn(
+                    "No se pudo reescribir settings.json al cargar (migración " +
+                    $"DPAPI o clave nueva): {ex.Message}");
             }
         }
 
@@ -73,15 +149,69 @@ public static class SettingsStore
     }
 
     /// <summary>
-    /// Guarda los ajustes creando la carpeta si hace falta.
-    /// Lanza IOException/UnauthorizedAccessException si no puede escribir.
+    /// Guarda los ajustes creando la carpeta si hace falta, con la clave
+    /// protegida con DPAPI y ACL restrictiva. Lanza
+    /// IOException/UnauthorizedAccessException si no puede escribir.
     /// </summary>
-    public static void Save(HotspotSettings settings)
+    public static void Save(HotspotSettings settings) =>
+        Save(settings, SettingsPath, new HotspotLogger());
+
+    internal static void Save(HotspotSettings settings, string path, HotspotLogger log)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        AppPaths.EnsureBaseDirectory();
-        string json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(SettingsPath, json);
+        var root = new JsonObject
+        {
+            ["Ssid"] = settings.Ssid,
+            ["UpstreamConnectionName"] = settings.UpstreamConnectionName,
+            ["AutoStartHotspot"] = settings.AutoStartHotspot,
+            ["AutoStartOnServiceStart"] = settings.AutoStartOnServiceStart,
+        };
+
+        string password = settings.Password ?? "";
+        if (password.Length > 0
+            && DpapiProtector.TryProtect(password, out string? blob)
+            && blob is not null)
+        {
+            root["PasswordProtected"] = blob;
+        }
+        else if (password.Length > 0)
+        {
+            // Fallback documentado: DPAPI no disponible. En claro pero
+            // marcado y con ACL restrictiva; se migra solo al recuperarse.
+            root["Password"] = password;
+            root["PasswordStorage"] = "plain-fallback";
+            log.Warn(
+                "DPAPI no pudo proteger la clave Wi-Fi; se guarda en claro en " +
+                "settings.json (marcado como plain-fallback, con ACL " +
+                "restrictiva). Revisa el estado de Windows si esto se repite.");
+        }
+
+        string json = root.ToJsonString(JsonOptions);
+        RestrictedFileSecurity.WriteAllTextRestricted(path, json, log);
+    }
+
+    private static string? GetString(JsonObject root, string name)
+    {
+        try
+        {
+            return root[name]?.GetValue<string>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool GetBool(JsonObject root, string name)
+    {
+        try
+        {
+            return root[name]?.GetValue<bool>() ?? false;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

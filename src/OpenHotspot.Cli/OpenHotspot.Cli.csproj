@@ -8,10 +8,13 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ohctl</AssemblyName>
     <RootNamespace>OpenHotspot.Cli</RootNamespace>
-    <!-- Sin manifiesto de administrador a propósito: ohctl debe poder
-         ejecutarse sin elevar para status/clients/help. start/stop lo
-         comprueban en tiempo de ejecución y el motor lanza un error
-         accionable si falta elevación. -->
+    <Version>0.3.0</Version>
+    <InformationalVersion>0.3.0-fase2-bloque2</InformationalVersion>
+    <!-- Sin manifiesto de administrador a propósito: con el servicio en
+         marcha ohctl controla el hotspot por IPC sin elevar; en modo
+         directo (fallback sin servicio) start/stop lo comprueban en
+         tiempo de ejecución y el motor lanza un error accionable si falta
+         elevación. Ver README.md de esta carpeta. -->
   </PropertyGroup>
 
   <ItemGroup>

@@ -1,6 +1,9 @@
-// Tipos públicos del contrato de OpenHotspot.Core (fase 1 MVP).
-// App y CLI programan contra estos nombres y firmas: no cambiarlos sin
-// acordarlo con quien los consume.
+// Tipos públicos del contrato de OpenHotspot.Core.
+// Fase 1: ajustes, conexiones, clientes, avisos y errores.
+// Fase 2 bloque 1: clientes enriquecidos (fabricante, nombre personalizado,
+// historial, sesión), diagnóstico estructurado y estado para IPC.
+// Los cambios sobre tipos de la fase 1 son aditivos y compatibles en código
+// fuente: App/CLI de la fase 1 siguen compilando sin tocarlos.
 
 namespace OpenHotspot.Core;
 
@@ -16,7 +19,8 @@ public enum HotspotState
 
 /// <summary>
 /// Ajustes persistentes del hotspot. Se guardan con <see cref="SettingsStore"/>
-/// en %ProgramData%\OpenHotspot\settings.json.
+/// en %ProgramData%\OpenHotspot\settings.json, con la clave protegida con
+/// DPAPI (ámbito máquina; ver SettingsStore y docs/FASE2-BLOQUE1.md).
 /// </summary>
 public sealed class HotspotSettings
 {
@@ -24,7 +28,8 @@ public sealed class HotspotSettings
     public string Ssid { get; set; } = "OpenHotspot";
 
     /// <summary>
-    /// Clave WPA2 (8-63 caracteres). Si está vacía al cargar los ajustes,
+    /// Clave WPA2 (8-63 caracteres), en claro solo en memoria. En disco se
+    /// guarda cifrada con DPAPI. Si está vacía al cargar los ajustes,
     /// <see cref="SettingsStore.Load"/> genera una y la guarda.
     /// </summary>
     public string Password { get; set; } = "";
@@ -36,8 +41,20 @@ public sealed class HotspotSettings
     /// </summary>
     public string? UpstreamConnectionName { get; set; }
 
-    /// <summary>Si la app debe arrancar el hotspot nada más abrirse.</summary>
+    /// <summary>
+    /// Si la app (modo directo de la fase 1) debe arrancar el hotspot nada
+    /// más abrirse. En modo servicio manda
+    /// <see cref="AutoStartOnServiceStart"/>.
+    /// </summary>
     public bool AutoStartHotspot { get; set; }
+
+    /// <summary>
+    /// Fase 2: si el servicio OpenHotspot debe arrancar el hotspot al
+    /// iniciar (p. ej. al arrancar Windows si el servicio está en
+    /// automático). Apagado por defecto: instalar el servicio nunca levanta
+    /// el hotspot por sorpresa.
+    /// </summary>
+    public bool AutoStartOnServiceStart { get; set; }
 }
 
 /// <summary>
@@ -70,16 +87,39 @@ public sealed record ConnectionInfo(
     IReadOnlyList<string> IPv4Gateways);
 
 /// <summary>
-/// Un cliente visto en la subred del hotspot (tabla ARP). En el MVP
-/// <paramref name="Name"/> suele ser null: no hay resolución de nombres,
-/// salvo que una petición Wi-Fi Direct identifique al cliente.
+/// Un cliente del hotspot, visto en la subred ICS (tabla ARP) y enriquecido
+/// con el historial persistente (clients.json).
+///
+/// Semántica de los campos de tiempo (fase 2):
+/// <paramref name="FirstSeen"/>/<paramref name="LastSeen"/> son de la sesión
+/// actual del hotspot (compatibles con la fase 1);
+/// <paramref name="HistoryFirstSeen"/>/<paramref name="HistoryLastSeen"/>
+/// cubren todo el historial conocido de esa MAC;
+/// <paramref name="ConnectedSince"/> es cuándo empezó la presencia continua
+/// actual y <paramref name="SessionSeconds"/> su duración hasta la última
+/// vez visto (o hasta ahora si sigue conectado).
+/// <paramref name="Name"/> es el nombre a mostrar: nombre personalizado si
+/// lo hay, si no el nombre de dispositivo detectado, si no null.
+/// <paramref name="IsRandomizedMac"/> indica MAC localmente administrada
+/// (bit LA): en la práctica, MAC aleatoria de privacidad del móvil; su OUI
+/// no identifica fabricante y puede cambiar entre redes.
 /// </summary>
 public sealed record HotspotClient(
     string MacAddress,
     string? IpAddress,
     string? Name,
     DateTimeOffset FirstSeen,
-    DateTimeOffset LastSeen);
+    DateTimeOffset LastSeen,
+    string? Vendor = null,
+    bool IsRandomizedMac = false,
+    string? CustomName = null,
+    string? DeviceName = null,
+    DateTimeOffset? HistoryFirstSeen = null,
+    DateTimeOffset? HistoryLastSeen = null,
+    DateTimeOffset? ConnectedSince = null,
+    bool IsConnected = false,
+    double SessionSeconds = 0,
+    int TimesSeen = 0);
 
 /// <summary>
 /// Aviso de diagnóstico. <paramref name="Code"/> es estable para programar
@@ -92,6 +132,39 @@ public sealed record DiagnosticWarning(
     string Message,
     bool IsBlocking);
 
+/// <summary>Severidad de una comprobación de diagnóstico (fase 2).</summary>
+public enum DiagnosticSeverity
+{
+    /// <summary>Comprobación superada.</summary>
+    Correcto,
+
+    /// <summary>Dato útil, sin problema.</summary>
+    Informativo,
+
+    /// <summary>Problema que conviene resolver; no bloquea por sí solo.</summary>
+    Aviso,
+
+    /// <summary>Problema que impide arrancar o compartir internet.</summary>
+    Error,
+}
+
+/// <summary>
+/// Resultado estructurado de una comprobación de diagnóstico (fase 2).
+/// <paramref name="Code"/> estable ("WifiAdapter", "ServiceRunning",
+/// "IcsAvailable", "SubnetConflict", "ForeignLwf", "UpstreamGateway", ...),
+/// <paramref name="Title"/> corto para la UI y <paramref name="Message"/>
+/// accionable en español. Ver <see cref="HotspotDiagnostics"/>.
+/// </summary>
+public sealed record DiagnosticCheck(
+    string Code,
+    string Title,
+    DiagnosticSeverity Severity,
+    string Message)
+{
+    /// <summary>True si esta comprobación impide arrancar tal cual.</summary>
+    public bool IsBlocking => Severity == DiagnosticSeverity.Error;
+}
+
 /// <summary>
 /// Error del hotspot con código estable y mensaje en español listo para
 /// mostrar. La UI/CLI debería enseñar <see cref="Exception.Message"/> y,
@@ -100,7 +173,8 @@ public sealed record DiagnosticWarning(
 public sealed class HotspotException : Exception
 {
     /// <summary>Código estable del error, p. ej. "NotAdministrator",
-    /// "NoUpstream", "SubnetConflict", "IcsUnavailable".</summary>
+    /// "NoUpstream", "SubnetConflict", "IcsUnavailable",
+    /// "ServiceNotInstalled", "ServiceNotRunning", "UnknownMethod".</summary>
     public string Code { get; }
 
     public HotspotException(string code, string message, Exception? inner = null)
@@ -124,8 +198,9 @@ public sealed class StartOptions
 /// <summary>
 /// Estado en caliente que el motor escribe en
 /// %ProgramData%\OpenHotspot\runtime-state.json al quedar activo, para que
-/// otro proceso (ohctl) sepa qué hay en marcha. Ver
-/// <see cref="RuntimeStateStore"/>.
+/// otro proceso (ohctl en modo directo) sepa qué hay en marcha. Ver
+/// <see cref="RuntimeStateStore"/>. En modo servicio la vía principal es el
+/// IPC; este archivo se mantiene como fallback de la fase 1.
 /// </summary>
 public sealed record HotspotRuntimeState(
     int ProcessId,
@@ -134,3 +209,29 @@ public sealed record HotspotRuntimeState(
     string? DownstreamConnectionName,
     DateTimeOffset StartedAt,
     string State);
+
+/// <summary>
+/// Foto del estado del hotspot tal como la devuelve el servicio por IPC
+/// (método "status") y como la puede construir el modo directo.
+/// Nunca incluye la clave Wi-Fi.
+/// </summary>
+/// <param name="State">Estado del motor.</param>
+/// <param name="Ssid">SSID en marcha, o el configurado si está detenido.</param>
+/// <param name="UpstreamConnectionName">Upstream en uso o configurada.</param>
+/// <param name="DownstreamConnectionName">Adaptador virtual en uso.</param>
+/// <param name="StartedAt">Cuándo quedó activo; null si está detenido.</param>
+/// <param name="ClientCount">Clientes de la sesión actual.</param>
+/// <param name="ServiceVersion">Versión del proceso que responde.</param>
+/// <param name="ProcessId">PID del proceso que aloja el motor.</param>
+/// <param name="IsService">True si responde el servicio Windows; false en
+/// modo consola/directo.</param>
+public sealed record HotspotStatusSnapshot(
+    HotspotState State,
+    string? Ssid,
+    string? UpstreamConnectionName,
+    string? DownstreamConnectionName,
+    DateTimeOffset? StartedAt,
+    int ClientCount,
+    string ServiceVersion,
+    int ProcessId,
+    bool IsService);

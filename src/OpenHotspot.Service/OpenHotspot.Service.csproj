@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      OpenHotspot.Service: servicio Windows que aloja HotspotEngine elevado
+      (LocalSystem) y atiende el IPC por named pipe, para que App/CLI no
+      necesiten administrador. Sin paquetes NuGet: ServiceBase no esta en
+      el ref pack de .NET 10 (vive en un paquete), asi que el protocolo de
+      servicio SCM va a mano por P/Invoke a advapi32 (WindowsServiceRunner).
+      Sin manifiesto de administrador: como servicio lo arranca el SCM como
+      LocalSystem; en modo consola corre como el usuario que lo lance
+      (para depurar, elevar la consola si se quiere arrancar el hotspot).
+    -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>OpenHotspot.Service</AssemblyName>
+    <RootNamespace>OpenHotspot.Service</RootNamespace>
+    <Version>0.2.0</Version>
+    <InformationalVersion>0.2.0-fase2-bloque1</InformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OpenHotspot.Core\OpenHotspot.Core.csproj" />
+  </ItemGroup>
+
+</Project>

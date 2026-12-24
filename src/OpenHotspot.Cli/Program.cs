@@ -1,20 +1,46 @@
+// ohctl — control por consola de Open Hotspot (fase 2, bloque 2).
+//
+// Modo de operación: si el servicio Windows OpenHotspot responde por IPC,
+// los comandos van contra el servicio y no hace falta administrador
+// (start ya no se queda en primer plano: el hotspot vive en el servicio).
+// Si el servicio no está instalado o está detenido, se cae al modo
+// directo de la fase 1 (motor en este proceso; start en primer plano,
+// requiere administrador). Cada comando imprime qué modo usó.
+//
+//   --service  fuerza IPC: si el servicio no responde, error (sin fallback)
+//   --direct   fuerza el modo directo aunque el servicio responda
+//
+// Si el servicio consta en marcha pero no responde, hay acceso denegado o
+// el pipe lo atiende otro proceso, NO se cae en silencio al modo directo:
+// se informa del problema (podría haber un hotspot del servicio en marcha
+// con el que el modo directo chocaría).
+//
+// Códigos de salida:
+//   0  correcto
+//   1  error de ejecución, incluido stop/clients sin hotspot en marcha y
+//      diagnostics con errores bloqueantes
+//   2  uso incorrecto (comando u opción no reconocidos, falta un valor;
+//      también ejecutar ohctl sin argumentos)
+
+using System.Diagnostics;
 using System.Text;
 using OpenHotspot.Core;
 
 namespace OpenHotspot.Cli;
 
-/// <summary>
-/// ohctl — control por consola de Open Hotspot.
-///
-/// Códigos de salida:
-///   0  correcto
-///   1  error de ejecución (HotspotException u otro), incluido
-///      «stop»/«clients» cuando no hay hotspot en marcha
-///   2  uso incorrecto (comando u opción no reconocidos, falta un valor;
-///      también ejecutar ohctl sin argumentos)
-/// </summary>
 internal static class Program
 {
+    private enum ModePreference
+    {
+        Auto,
+        Servicio,
+        Directo,
+    }
+
+    /// <summary>Modo ya resuelto para un comando.</summary>
+    private sealed record ResolvedMode(
+        bool UseService, HotspotIpcClient? Client, IpcPingResult? Ping);
+
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -36,9 +62,12 @@ internal static class Program
             {
                 "start" => await StartAsync(rest),
                 "stop" => await StopAsync(rest),
-                "status" => Status(rest),
-                "clients" => Clients(rest),
-                "help" or "--help" or "-h" or "/?" => Help(rest),
+                "status" => await StatusAsync(rest),
+                "clients" => await ClientsAsync(rest),
+                "diagnostics" => await DiagnosticsAsync(rest),
+                "rename" => await RenameAsync(rest),
+                "qr" => await QrAsync(rest),
+                "help" or "--help" or "-h" or "/?" => Help(),
                 _ => UnknownCommand(args[0]),
             };
         }
@@ -55,28 +84,145 @@ internal static class Program
     }
 
     // ------------------------------------------------------------------
+    // Resolución de modo (servicio IPC o directo)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Extrae --direct/--service de los argumentos de un comando.
+    /// Devuelve false si aparecen ambos (uso incorrecto).
+    /// </summary>
+    private static bool TryExtractModeFlags(
+        string[] args, out ModePreference preference, out string[] rest)
+    {
+        preference = ModePreference.Auto;
+        var remaining = new List<string>();
+        foreach (string arg in args)
+        {
+            if (arg == "--direct" || arg == "--service")
+            {
+                ModePreference requested = arg == "--direct"
+                    ? ModePreference.Directo
+                    : ModePreference.Servicio;
+                if (preference != ModePreference.Auto && preference != requested)
+                {
+                    rest = [];
+                    return false;
+                }
+                preference = requested;
+            }
+            else
+            {
+                remaining.Add(arg);
+            }
+        }
+        rest = remaining.ToArray();
+        return true;
+    }
+
+    /// <summary>
+    /// Decide el modo e imprime la línea «Modo: ...». Lanza
+    /// HotspotException si se forzó --service y no responde, o si el
+    /// servicio está en un estado anómalo (no responde / sin acceso /
+    /// suplantación) en el que no es seguro caer al modo directo.
+    /// </summary>
+    private static async Task<ResolvedMode> ResolveModeAsync(ModePreference preference)
+    {
+        if (preference == ModePreference.Directo)
+        {
+            Console.WriteLine(
+                "Modo: directo (motor en este proceso; iniciar/detener puede " +
+                "requerir una consola de administrador).");
+            return new ResolvedMode(false, null, null);
+        }
+
+        var probeClient = new HotspotIpcClient(new HotspotIpcClientOptions
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(2),
+            DefaultTimeout = TimeSpan.FromSeconds(5),
+        });
+        try
+        {
+            IpcPingResult ping = await probeClient.PingAsync();
+            Console.WriteLine(
+                "Modo: servicio Open Hotspot por IPC (sin administrador" +
+                (string.IsNullOrWhiteSpace(ping.ServiceVersion)
+                    ? ")."
+                    : $"; servicio v{ping.ServiceVersion})."));
+            return new ResolvedMode(true, new HotspotIpcClient(), ping);
+        }
+        catch (HotspotException ex)
+        {
+            bool canFallback = preference == ModePreference.Auto
+                && ex.Code is "ServiceNotInstalled" or "ServiceNotRunning";
+            if (!canFallback)
+                throw;
+
+            string reason = ex.Code == "ServiceNotInstalled"
+                ? "no está instalado"
+                : "está detenido";
+            Console.WriteLine(
+                $"Modo: directo (el servicio Open Hotspot {reason}; motor en " +
+                "este proceso, puede requerir administrador).");
+            Console.WriteLine(
+                "Consejo: con el servicio instalado, ohctl controla el " +
+                "hotspot sin administrador y «start» no se queda en primer " +
+                "plano. Guía de instalación: docs\\FASE2.md.");
+            return new ResolvedMode(false, null, null);
+        }
+    }
+
+    /// <summary>
+    /// Estado en caliente de un hotspot cuyo proceso dueño sigue vivo
+    /// (app en modo directo, ohctl start en primer plano o el servicio).
+    /// Null si no consta ninguno o el archivo quedó huérfano.
+    /// </summary>
+    private static HotspotRuntimeState? LiveRuntimeState()
+    {
+        HotspotRuntimeState? runtime = RuntimeStateStore.TryRead();
+        if (runtime is null)
+            return null;
+        try
+        {
+            using Process process = Process.GetProcessById(runtime.ProcessId);
+            if (process.HasExited)
+                return null;
+            string name = process.ProcessName;
+            bool ours = name.StartsWith("OpenHotspot", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(name, "ohctl", StringComparison.OrdinalIgnoreCase);
+            return ours ? runtime : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
     // start
     // ------------------------------------------------------------------
 
     private static async Task<int> StartAsync(string[] args)
     {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+
         string? ssid = null;
         string? password = null;
         string? upstream = null;
         bool force = false;
 
-        for (int i = 0; i < args.Length; i++)
+        for (int i = 0; i < rest.Length; i++)
         {
-            switch (args[i])
+            switch (rest[i])
             {
                 case "--ssid":
-                    if (!TryTakeValue(args, ref i, out ssid)) return UsageError("--ssid necesita un valor.");
+                    if (!TryTakeValue(rest, ref i, out ssid)) return UsageError("--ssid necesita un valor.");
                     break;
                 case "--pass":
-                    if (!TryTakeValue(args, ref i, out password)) return UsageError("--pass necesita un valor.");
+                    if (!TryTakeValue(rest, ref i, out password)) return UsageError("--pass necesita un valor.");
                     break;
                 case "--upstream":
-                    if (!TryTakeValue(args, ref i, out upstream)) return UsageError("--upstream necesita un valor.");
+                    if (!TryTakeValue(rest, ref i, out upstream)) return UsageError("--upstream necesita un valor.");
                     break;
                 case "--force":
                     force = true;
@@ -85,8 +231,82 @@ internal static class Program
                     PrintUsage();
                     return 0;
                 default:
-                    return UsageError($"Opción no reconocida: {args[i]}");
+                    return UsageError($"Opción no reconocida: {rest[i]}");
             }
+        }
+
+        if (ssid is not null && HotspotValidation.ValidateSsid(ssid) is { } ssidError)
+        {
+            Console.Error.WriteLine($"Error: {ssidError}");
+            return 1;
+        }
+        if (password is not null
+            && HotspotValidation.ValidatePassword(password) is { } passwordError)
+        {
+            Console.Error.WriteLine($"Error: {passwordError}");
+            return 1;
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        return mode.UseService
+            ? await StartViaServiceAsync(mode, ssid, password, upstream, force)
+            : await StartDirectAsync(preference, ssid, password, upstream, force);
+    }
+
+    private static async Task<int> StartViaServiceAsync(
+        ResolvedMode mode, string? ssid, string? password, string? upstream, bool force)
+    {
+        // Un hotspot en modo directo (app elevada u ohctl en primer plano)
+        // chocaría con el del servicio: avisar antes de tocar nada.
+        HotspotRuntimeState? runtime = LiveRuntimeState();
+        if (runtime is not null && runtime.ProcessId != mode.Ping?.ProcessId)
+        {
+            Console.Error.WriteLine(
+                $"Error: ya hay un hotspot en marcha en modo directo (red " +
+                $"«{runtime.Ssid}», proceso {runtime.ProcessId}). Deténlo " +
+                "desde esa aplicación/consola o con «ohctl stop --direct» " +
+                "antes de arrancar el del servicio.");
+            return 1;
+        }
+
+        Console.WriteLine("Iniciando el hotspot en el servicio…");
+        HotspotStatusSnapshot snapshot = await mode.Client!.StartAsync(new IpcStartParams
+        {
+            Ssid = ssid,
+            Password = password,
+            UpstreamConnectionName = upstream,
+            ForceSubnetConflict = force,
+        });
+
+        PrintSnapshot(snapshot);
+        Console.WriteLine(
+            "El hotspot queda en marcha en el servicio: cerrar esta consola " +
+            "no lo apaga. Deténlo con «ohctl stop».");
+        return 0;
+    }
+
+    private static async Task<int> StartDirectAsync(
+        ModePreference preference, string? ssid, string? password,
+        string? upstream, bool force)
+    {
+        if (LiveRuntimeState() is { } runtime)
+        {
+            Console.Error.WriteLine(
+                $"Error: ya hay un hotspot en marcha (red «{runtime.Ssid}», " +
+                $"proceso {runtime.ProcessId}). Deténlo antes de iniciar otro.");
+            return 1;
+        }
+
+        // Si se forzó --direct pero el servicio tiene el hotspot activo,
+        // arrancar otro en directo chocaría: comprobarlo y avisar.
+        if (preference == ModePreference.Directo
+            && await ServiceHotspotActiveAsync() is { } activeSnapshot)
+        {
+            Console.Error.WriteLine(
+                $"Error: el servicio Open Hotspot ya tiene el hotspot activo " +
+                $"(red «{activeSnapshot.Ssid}»). Deténlo con «ohctl stop» " +
+                "antes de usar el modo directo.");
+            return 1;
         }
 
         // Base: ajustes guardados; las opciones de la línea de comandos mandan.
@@ -100,7 +320,6 @@ internal static class Program
             Console.Error.WriteLine($"Error: {ssidError}");
             return 1;
         }
-
         if (HotspotValidation.ValidatePassword(settings.Password) is { } passwordError)
         {
             Console.Error.WriteLine($"Error: {passwordError}");
@@ -118,7 +337,7 @@ internal static class Program
                 ? $"Aviso [bloqueante]: {warning.Message}"
                 : $"Aviso: {warning.Message}");
         engine.ClientSeen += (_, client) =>
-            Console.WriteLine($"Cliente conectado: {DescribeClient(client)}");
+            Console.WriteLine($"Cliente conectado: {DescribeClientShort(client)}");
 
         Console.CancelKeyPress += (_, e) =>
         {
@@ -145,7 +364,7 @@ internal static class Program
 
             if (!Console.IsInputRedirected && Console.KeyAvailable)
             {
-                var key = Console.ReadKey(intercept: true);
+                ConsoleKeyInfo key = Console.ReadKey(intercept: true);
                 if (key.Key == ConsoleKey.Enter)
                     break;
             }
@@ -170,28 +389,89 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>Snapshot si el servicio responde y su hotspot está activo.</summary>
+    private static async Task<HotspotStatusSnapshot?> ServiceHotspotActiveAsync()
+    {
+        try
+        {
+            var client = new HotspotIpcClient(new HotspotIpcClientOptions
+            {
+                ConnectTimeout = TimeSpan.FromSeconds(2),
+                DefaultTimeout = TimeSpan.FromSeconds(5),
+            });
+            HotspotStatusSnapshot snapshot = await client.GetStatusAsync();
+            return snapshot.State is HotspotState.Activo or HotspotState.Arrancando
+                ? snapshot
+                : null;
+        }
+        catch (HotspotException)
+        {
+            return null; // sin servicio utilizable: el modo directo manda
+        }
+    }
+
     // ------------------------------------------------------------------
     // stop
     // ------------------------------------------------------------------
 
     private static async Task<int> StopAsync(string[] args)
     {
-        if (args.Length > 0)
-            return args[0] is "--help" or "-h" ? Help([]) : UsageError($"Opción no reconocida: {args[0]}");
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
 
-        var runtime = RuntimeStateStore.TryRead();
-        if (runtime is null)
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        if (mode.UseService)
         {
-            // Sin hotspot en marcha: código 1 (no había nada que detener).
+            HotspotStatusSnapshot snapshot = await mode.Client!.GetStatusAsync();
+            if (snapshot.State == HotspotState.Detenido)
+            {
+                if (LiveRuntimeState() is { } runtime
+                    && runtime.ProcessId != mode.Ping?.ProcessId)
+                {
+                    Console.WriteLine(
+                        $"El hotspot del servicio está detenido, pero hay uno " +
+                        $"en modo directo (red «{runtime.Ssid}», proceso " +
+                        $"{runtime.ProcessId}). Deténlo desde esa aplicación o " +
+                        "con «ohctl stop --direct».");
+                    return 1;
+                }
+                Console.WriteLine("No hay ningún hotspot en marcha.");
+                return 1;
+            }
+
+            Console.WriteLine($"Deteniendo el hotspot «{snapshot.Ssid}» del servicio…");
+            HotspotStatusSnapshot stopped = await mode.Client.StopAsync();
+            PrintSnapshot(stopped);
+            Console.WriteLine("Hotspot detenido.");
+            return 0;
+        }
+
+        // Modo directo (fase 1): pedir la parada al proceso dueño y esperar.
+        HotspotRuntimeState? directRuntime = LiveRuntimeState();
+        if (directRuntime is null)
+        {
             Console.WriteLine("No hay ningún hotspot en marcha.");
             return 1;
         }
 
-        Console.WriteLine($"Pidiendo la parada del hotspot «{runtime.Ssid}» " +
-                          $"(proceso {runtime.ProcessId})…");
+        WindowsServiceStatus service = WindowsServiceInfo.Query();
+        if (service.IsRunning && service.ProcessId == directRuntime.ProcessId)
+        {
+            Console.WriteLine(
+                "Ese hotspot lo aloja el servicio Open Hotspot, no un proceso " +
+                "en modo directo. Deténlo con «ohctl stop» (sin --direct).");
+            return 1;
+        }
+
+        Console.WriteLine($"Pidiendo la parada del hotspot «{directRuntime.Ssid}» " +
+                          $"(proceso {directRuntime.ProcessId})…");
         RuntimeStateStore.RequestStop();
 
-        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
         while (DateTimeOffset.UtcNow < deadline)
         {
             if (RuntimeStateStore.TryRead() is null)
@@ -211,72 +491,68 @@ internal static class Program
     // status
     // ------------------------------------------------------------------
 
-    private static int Status(string[] args)
+    private static async Task<int> StatusAsync(string[] args)
     {
-        if (args.Length > 0)
-            return args[0] is "--help" or "-h" ? Help([]) : UsageError($"Opción no reconocida: {args[0]}");
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
 
-        var runtime = RuntimeStateStore.TryRead();
-        if (runtime is null)
-        {
-            Console.WriteLine("Estado: detenido (no hay ningún hotspot en marcha).");
-        }
-        else
-        {
-            Console.WriteLine($"Estado: en marcha ({runtime.State}).");
-            Console.WriteLine($"  Red (SSID):        {runtime.Ssid}");
-            Console.WriteLine($"  Conexión a compartir: {runtime.UpstreamConnectionName ?? "—"}");
-            Console.WriteLine($"  Adaptador del hotspot: {runtime.DownstreamConnectionName ?? "—"}");
-            Console.WriteLine($"  Desde:             {runtime.StartedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
-            Console.WriteLine($"  Proceso:           {runtime.ProcessId}");
-        }
-
+        ResolvedMode mode = await ResolveModeAsync(preference);
         var logger = new HotspotLogger();
-        using var engine = new HotspotEngine(logger);
 
-        Console.WriteLine();
-        Console.WriteLine("Conexiones disponibles:");
-        var connections = engine.ListConnections();
-        if (connections.Count == 0)
+        if (mode.UseService)
         {
-            Console.WriteLine("  (ninguna)");
-        }
-        else
-        {
-            foreach (var c in connections
-                         .OrderByDescending(c => c.IsUpstreamCandidate)
-                         .ThenBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase))
+            HotspotStatusSnapshot snapshot = await mode.Client!.GetStatusAsync();
+            PrintSnapshot(snapshot);
+
+            if (LiveRuntimeState() is { } runtime
+                && runtime.ProcessId != mode.Ping?.ProcessId)
             {
-                var marks = new List<string>();
-                if (c.IsUpstreamCandidate) marks.Add("candidata a compartir");
-                if (c.IsWiFiDirectVirtual) marks.Add("adaptador virtual Wi-Fi Direct");
-                if (c.SharingEnabled) marks.Add("compartida (ICS activo)");
-
-                Console.WriteLine($"  - {c.Name} — {c.DeviceName} [{c.StatusText}]" +
-                                  (marks.Count > 0 ? $" ({string.Join(", ", marks)})" : ""));
-                if (c.IPv4Addresses.Count > 0)
-                    Console.WriteLine($"      IPv4: {string.Join(", ", c.IPv4Addresses)}");
-                if (c.IPv4Gateways.Count > 0)
-                    Console.WriteLine($"      Puerta de enlace: {string.Join(", ", c.IPv4Gateways)}");
+                Console.WriteLine(
+                    $"Nota: también consta un hotspot en modo directo (red " +
+                    $"«{runtime.Ssid}», proceso {runtime.ProcessId}).");
             }
-        }
 
-        string? upstreamForDiagnostics =
-            runtime?.UpstreamConnectionName ?? SettingsStore.Load().UpstreamConnectionName;
-        var warnings = engine.CheckDiagnostics(upstreamForDiagnostics);
+            Console.WriteLine();
+            Console.WriteLine("Conexiones disponibles:");
+            PrintConnections(await mode.Client.ListConnectionsAsync());
 
-        Console.WriteLine();
-        if (warnings.Count == 0)
-        {
-            Console.WriteLine("Diagnóstico: sin avisos.");
+            Console.WriteLine();
+            Console.WriteLine("Diagnóstico:");
+            IpcDiagnosticsResult diagnostics =
+                await mode.Client.GetDiagnosticsAsync(snapshot.UpstreamConnectionName);
+            PrintChecks(diagnostics.Checks);
         }
         else
         {
+            HotspotRuntimeState? runtime = LiveRuntimeState();
+            if (runtime is null)
+            {
+                Console.WriteLine("Estado: detenido (no hay ningún hotspot en marcha).");
+            }
+            else
+            {
+                Console.WriteLine($"Estado: en marcha ({runtime.State}).");
+                Console.WriteLine($"  Red (SSID):            {runtime.Ssid}");
+                Console.WriteLine($"  Conexión a compartir:  {runtime.UpstreamConnectionName ?? "—"}");
+                Console.WriteLine($"  Adaptador del hotspot: {runtime.DownstreamConnectionName ?? "—"}");
+                Console.WriteLine($"  Desde:                 {runtime.StartedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
+                Console.WriteLine($"  Proceso:               {runtime.ProcessId}");
+            }
+
+            using var engine = new HotspotEngine(logger);
+            Console.WriteLine();
+            Console.WriteLine("Conexiones disponibles:");
+            PrintConnections(engine.ListConnections());
+
+            string? upstreamForDiagnostics =
+                runtime?.UpstreamConnectionName ?? SettingsStore.Load().UpstreamConnectionName;
+            Console.WriteLine();
             Console.WriteLine("Diagnóstico:");
-            foreach (var warning in warnings)
-                Console.WriteLine(warning.IsBlocking
-                    ? $"  - [Bloqueante] {warning.Message}"
-                    : $"  - {warning.Message}");
+            PrintChecks(engine.RunDiagnostics(upstreamForDiagnostics));
         }
 
         Console.WriteLine();
@@ -288,44 +564,475 @@ internal static class Program
     // clients
     // ------------------------------------------------------------------
 
-    private static int Clients(string[] args)
+    private static async Task<int> ClientsAsync(string[] args)
     {
-        if (args.Length > 0)
-            return args[0] is "--help" or "-h" ? Help([]) : UsageError($"Opción no reconocida: {args[0]}");
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
 
-        var runtime = RuntimeStateStore.TryRead();
-        if (runtime is null)
+        bool includeHistory = false;
+        foreach (string arg in rest)
         {
-            // Sin hotspot activo no hay clientes que listar: código 1.
-            Console.WriteLine("El hotspot no está activo; no hay clientes que listar.");
+            switch (arg)
+            {
+                case "--history":
+                    includeHistory = true;
+                    break;
+                case "--help" or "-h":
+                    PrintUsage();
+                    return 0;
+                default:
+                    return UsageError($"Opción no reconocida: {arg}");
+            }
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        DateTimeOffset now = DateTimeOffset.Now;
+
+        if (mode.UseService)
+        {
+            IpcClientsResult result = await mode.Client!.GetClientsAsync(includeHistory);
+            if (!result.HotspotActive && !includeHistory)
+            {
+                Console.WriteLine(
+                    "El hotspot no está activo; no hay clientes que listar. " +
+                    "Usa «ohctl clients --history» para ver el historial.");
+                return 1;
+            }
+            PrintClients(result.Clients, now, includeHistory, result.HotspotActive);
+            return 0;
+        }
+
+        // Modo directo: ohctl no aloja el motor, así que la lista sale del
+        // historial persistente que actualiza el proceso dueño del hotspot
+        // (app elevada u ohctl start). «Conectado» es aproximado: visto en
+        // el historial hace menos de 2 minutos. En modo servicio la lista
+        // es en vivo desde el propio motor.
+        HotspotRuntimeState? runtime = LiveRuntimeState();
+        if (runtime is null && !includeHistory)
+        {
+            Console.WriteLine(
+                "El hotspot no está activo; no hay clientes que listar. " +
+                "Usa «ohctl clients --history» para ver el historial.");
             return 1;
         }
 
         var logger = new HotspotLogger();
         using var engine = new HotspotEngine(logger);
-        var clients = engine.GetClients();
+        IReadOnlyList<HotspotClient> history = engine.GetClientHistory();
 
+        List<HotspotClient> clients;
+        if (includeHistory)
+        {
+            clients = history.ToList();
+        }
+        else
+        {
+            // Sesión actual del proceso dueño: vistos desde que arrancó.
+            clients = history
+                .Where(c => (c.HistoryLastSeen ?? c.LastSeen) >= runtime!.StartedAt.AddMinutes(-1))
+                .ToList();
+        }
+
+        // Recalcular «conectado» aproximado para la presentación.
+        clients = clients
+            .Select(c => c with
+            {
+                IsConnected = runtime is not null
+                    && now - (c.HistoryLastSeen ?? c.LastSeen) <= TimeSpan.FromMinutes(2),
+            })
+            .ToList();
+
+        PrintClients(clients, now, includeHistory, runtime is not null);
+        if (runtime is not null)
+        {
+            Console.WriteLine(
+                "Nota: en modo directo la lista viene del historial que " +
+                "actualiza el proceso dueño del hotspot; puede tardar unos " +
+                "segundos en reflejar altas y bajas. Con el servicio es en vivo.");
+        }
+        return 0;
+    }
+
+    private static void PrintClients(
+        IReadOnlyList<HotspotClient> clients, DateTimeOffset now,
+        bool includeHistory, bool hotspotActive)
+    {
         if (clients.Count == 0)
         {
-            Console.WriteLine($"Hotspot «{runtime.Ssid}» activo, sin clientes conectados todavía.");
+            Console.WriteLine(includeHistory
+                ? "El historial de clientes está vacío: todavía no se ha " +
+                  "conectado ningún dispositivo."
+                : "Hotspot activo, sin clientes conectados todavía.");
+            return;
+        }
+
+        int connected = clients.Count(c => c.IsConnected);
+        Console.WriteLine(includeHistory
+            ? $"Clientes conocidos ({clients.Count}, {connected} conectado(s) ahora):"
+            : $"Clientes de la sesión ({clients.Count}, {connected} conectado(s) ahora):");
+
+        foreach (HotspotClient client in clients
+                     .OrderByDescending(c => c.IsConnected)
+                     .ThenBy(c => c.ConnectedSince ?? c.FirstSeen)
+                     .ThenByDescending(c => c.HistoryLastSeen ?? c.LastSeen))
+        {
+            Console.WriteLine($"  - {DescribeClientShort(client)}");
+            Console.WriteLine($"      {DescribeClientStatus(client, now)}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // diagnostics
+    // ------------------------------------------------------------------
+
+    private static async Task<int> DiagnosticsAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+
+        string? upstream = null;
+        for (int i = 0; i < rest.Length; i++)
+        {
+            switch (rest[i])
+            {
+                case "--upstream":
+                    if (!TryTakeValue(rest, ref i, out upstream))
+                        return UsageError("--upstream necesita un valor.");
+                    break;
+                case "--help" or "-h":
+                    PrintUsage();
+                    return 0;
+                default:
+                    return UsageError($"Opción no reconocida: {rest[i]}");
+            }
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        IReadOnlyList<DiagnosticCheck> checks;
+        if (mode.UseService)
+        {
+            IpcDiagnosticsResult result = await mode.Client!.GetDiagnosticsAsync(upstream);
+            checks = result.Checks;
+        }
+        else
+        {
+            var logger = new HotspotLogger();
+            using var engine = new HotspotEngine(logger);
+            checks = engine.RunDiagnostics(
+                upstream ?? SettingsStore.Load().UpstreamConnectionName);
+        }
+
+        int errors = PrintChecks(checks);
+        Console.WriteLine();
+        Console.WriteLine(errors > 0
+            ? $"Resultado: {errors} error(es) bloqueante(s). Resuélvelos antes de iniciar el hotspot."
+            : "Resultado: sin errores bloqueantes.");
+        // Código 1 si hay errores bloqueantes: útil para scripts.
+        return errors > 0 ? 1 : 0;
+    }
+
+    // ------------------------------------------------------------------
+    // rename
+    // ------------------------------------------------------------------
+
+    private static async Task<int> RenameAsync(string[] args)
+    {
+        // Sintaxis: rename [--direct|--service] MAC [NOMBRE... | --clear]
+        // El nombre puede ir sin comillas (se unen las palabras).
+        var preference = ModePreference.Auto;
+        int index = 0;
+        while (index < args.Length && args[index] is "--direct" or "--service")
+        {
+            ModePreference requested = args[index] == "--direct"
+                ? ModePreference.Directo
+                : ModePreference.Servicio;
+            if (preference != ModePreference.Auto && preference != requested)
+                return UsageError("No puedes usar --direct y --service a la vez.");
+            preference = requested;
+            index++;
+        }
+
+        if (index < args.Length && args[index] is "--help" or "-h")
+        {
+            PrintUsage();
+            return 0;
+        }
+        if (index >= args.Length)
+            return UsageError("rename necesita la MAC del cliente: ohctl rename AA:BB:CC:DD:EE:FF \"Nombre\"");
+
+        string mac = args[index++];
+        string[] nameParts = args[index..];
+        string? name;
+        if (nameParts.Length == 1 && nameParts[0] == "--clear")
+        {
+            name = null;
+        }
+        else if (nameParts.Length == 0)
+        {
+            return UsageError(
+                "rename necesita el nombre nuevo (o --clear para quitarlo): " +
+                "ohctl rename AA:BB:CC:DD:EE:FF \"Nombre\"");
+        }
+        else
+        {
+            name = string.Join(" ", nameParts).Trim();
+            if (name.Length == 0)
+                name = null;
+        }
+
+        if (MacAddressInfo.Normalize(mac) is null)
+        {
+            Console.Error.WriteLine(
+                $"Error: «{mac}» no es una dirección MAC válida. Usa el formato " +
+                "AA:BB:CC:DD:EE:FF tal como aparece en «ohctl clients».");
+            return 1;
+        }
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        HotspotClient client;
+        if (mode.UseService)
+        {
+            client = await mode.Client!.RenameClientAsync(mac, name);
+        }
+        else
+        {
+            var logger = new HotspotLogger();
+            using var engine = new HotspotEngine(logger);
+            client = engine.RenameClient(mac, name);
+            if (LiveRuntimeState() is not null)
+            {
+                Console.WriteLine(
+                    "Aviso: hay un hotspot en marcha en modo directo en otro " +
+                    "proceso; si ese proceso guarda su historial después, " +
+                    "podría pisar este nombre. Para evitarlo, renombra desde " +
+                    "esa aplicación o con el servicio en marcha.");
+            }
+        }
+
+        Console.WriteLine(name is null
+            ? $"Nombre personalizado retirado para {client.MacAddress}."
+            : $"Cliente {client.MacAddress} renombrado a «{name}».");
+        Console.WriteLine($"  - {DescribeClientShort(client)}");
+        return 0;
+    }
+
+    // ------------------------------------------------------------------
+    // qr
+    // ------------------------------------------------------------------
+
+    private static async Task<int> QrAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        HotspotSettings settings = mode.UseService
+            ? await mode.Client!.GetSettingsAsync()
+            : SettingsStore.Load();
+
+        // WifiQrCode.Create valida SSID/clave y capacidad; sus errores ya
+        // son accionables en español (HotspotException -> código 1).
+        QrCodeMatrix matrix = WifiQrCode.Create(settings.Ssid, settings.Password);
+
+        Console.WriteLine($"Red «{settings.Ssid}» — apunta la cámara del móvil para unirte:");
+        Console.WriteLine();
+        PrintQr(matrix);
+        Console.WriteLine();
+        Console.WriteLine(
+            "La clave va dentro del código QR (no se imprime en texto). " +
+            "Si la cámara no lo lee, aleja un poco el móvil o sube el brillo " +
+            "de la pantalla.");
+        return 0;
+    }
+
+    /// <summary>
+    /// Pinta la matriz con zona tranquila de 4 módulos. En consola
+    /// interactiva usa fondos ANSI blanco/negro (polaridad correcta sea
+    /// cual sea el tema de la terminal); con la salida redirigida usa
+    /// bloques Unicode de media altura, sin códigos de escape.
+    /// </summary>
+    private static void PrintQr(QrCodeMatrix matrix)
+    {
+        const int quiet = 4;
+        int total = matrix.Size + quiet * 2;
+        bool Dark(int x, int y) =>
+            x >= quiet && y >= quiet
+            && x < quiet + matrix.Size && y < quiet + matrix.Size
+            && matrix.IsDark(x - quiet, y - quiet);
+
+        if (!Console.IsOutputRedirected)
+        {
+            for (int y = 0; y < total; y++)
+            {
+                var line = new StringBuilder();
+                for (int x = 0; x < total; x++)
+                    line.Append(Dark(x, y) ? "\u001b[48;5;0m  " : "\u001b[48;5;15m  ");
+                line.Append("\u001b[0m");
+                Console.WriteLine(line.ToString());
+            }
+            return;
+        }
+
+        for (int y = 0; y < total; y += 2)
+        {
+            var line = new StringBuilder();
+            for (int x = 0; x < total; x++)
+            {
+                bool top = Dark(x, y);
+                bool bottom = y + 1 < total && Dark(x, y + 1);
+                line.Append((top, bottom) switch
+                {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    _ => ' ',
+                });
+            }
+            Console.WriteLine(line.ToString());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Presentación compartida
+    // ------------------------------------------------------------------
+
+    private static void PrintSnapshot(HotspotStatusSnapshot snapshot)
+    {
+        Console.WriteLine($"Estado: {StateText(snapshot.State)}.");
+        Console.WriteLine($"  Red (SSID):            {snapshot.Ssid ?? "—"}");
+        Console.WriteLine($"  Conexión a compartir:  {snapshot.UpstreamConnectionName ?? "—"}");
+        if (snapshot.DownstreamConnectionName is not null)
+            Console.WriteLine($"  Adaptador del hotspot: {snapshot.DownstreamConnectionName}");
+        if (snapshot.StartedAt is { } startedAt)
+            Console.WriteLine($"  Desde:                 {startedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
+        if (snapshot.State == HotspotState.Activo)
+            Console.WriteLine($"  Clientes en la sesión: {snapshot.ClientCount}");
+        Console.WriteLine(snapshot.IsService
+            ? $"  Proceso:               servicio Open Hotspot (PID {snapshot.ProcessId})"
+            : $"  Proceso:               {snapshot.ProcessId}");
+    }
+
+    private static void PrintConnections(IReadOnlyList<ConnectionInfo> connections)
+    {
+        if (connections.Count == 0)
+        {
+            Console.WriteLine("  (ninguna)");
+            return;
+        }
+
+        foreach (ConnectionInfo c in connections
+                     .OrderByDescending(c => c.IsUpstreamCandidate)
+                     .ThenBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase))
+        {
+            var marks = new List<string>();
+            if (c.IsUpstreamCandidate) marks.Add("candidata a compartir");
+            if (c.IsWiFiDirectVirtual) marks.Add("adaptador virtual Wi-Fi Direct");
+            if (c.SharingEnabled) marks.Add("compartida (ICS activo)");
+
+            Console.WriteLine($"  - {c.Name} — {c.DeviceName} [{c.StatusText}]" +
+                              (marks.Count > 0 ? $" ({string.Join(", ", marks)})" : ""));
+            if (c.IPv4Addresses.Count > 0)
+                Console.WriteLine($"      IPv4: {string.Join(", ", c.IPv4Addresses)}");
+            if (c.IPv4Gateways.Count > 0)
+                Console.WriteLine($"      Puerta de enlace: {string.Join(", ", c.IPv4Gateways)}");
+        }
+    }
+
+    /// <summary>Imprime las comprobaciones; devuelve cuántas son Error.</summary>
+    private static int PrintChecks(IReadOnlyList<DiagnosticCheck> checks)
+    {
+        if (checks.Count == 0)
+        {
+            Console.WriteLine("  (sin comprobaciones)");
             return 0;
         }
 
-        Console.WriteLine($"Clientes del hotspot «{runtime.Ssid}» ({clients.Count}):");
-        foreach (var client in clients.OrderBy(c => c.FirstSeen))
+        foreach (DiagnosticCheck check in checks)
         {
-            Console.WriteLine($"  - {DescribeClient(client)}" +
-                              $" · desde las {client.FirstSeen.ToLocalTime():HH:mm:ss}" +
-                              $" · visto por última vez a las {client.LastSeen.ToLocalTime():HH:mm:ss}");
+            Console.WriteLine($"  [{check.Severity}] {check.Title}");
+            Console.WriteLine($"      {check.Message}");
         }
-        return 0;
+        return checks.Count(c => c.Severity == DiagnosticSeverity.Error);
+    }
+
+    private static string DescribeClientShort(HotspotClient client)
+    {
+        string name = string.IsNullOrWhiteSpace(client.Name)
+            ? "Sin nombre"
+            : client.Name;
+        string vendor = client.IsRandomizedMac
+            ? "MAC aleatoria"
+            : client.Vendor ?? "fabricante desconocido";
+        string ip = string.IsNullOrWhiteSpace(client.IpAddress)
+            ? "sin IP conocida"
+            : client.IpAddress;
+        return $"{name} — {vendor} · {ip} · {client.MacAddress}";
+    }
+
+    private static string DescribeClientStatus(HotspotClient client, DateTimeOffset now)
+    {
+        string times = client.TimesSeen switch
+        {
+            <= 0 => "",
+            1 => " · visto 1 vez",
+            _ => $" · visto {client.TimesSeen} veces",
+        };
+        if (client.IsConnected)
+        {
+            string since = client.ConnectedSince is { } connectedSince
+                ? $"Conectado desde las {connectedSince.ToLocalTime():HH:mm:ss}"
+                : "Conectado";
+            string session = client.SessionSeconds >= 60
+                ? $" · sesión de {FormatDuration(TimeSpan.FromSeconds(client.SessionSeconds))}"
+                : "";
+            return since + session + times;
+        }
+
+        DateTimeOffset lastSeen = client.HistoryLastSeen ?? client.LastSeen;
+        return $"Última vez: {FormatWhen(lastSeen, now)} ({FormatRelative(lastSeen, now)})"
+               + times;
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration.TotalDays >= 1)
+            return $"{(int)duration.TotalDays} día(s) {duration.Hours} h";
+        if (duration.TotalHours >= 1)
+            return $"{(int)duration.TotalHours} h {duration.Minutes:00} min";
+        return $"{Math.Max(1, (int)duration.TotalMinutes)} min";
+    }
+
+    private static string FormatWhen(DateTimeOffset when, DateTimeOffset now)
+    {
+        DateTime local = when.ToLocalTime().DateTime;
+        if (local.Date == now.ToLocalTime().Date)
+            return $"hoy a las {local:HH:mm}";
+        if (local.Date == now.ToLocalTime().Date.AddDays(-1))
+            return $"ayer a las {local:HH:mm}";
+        return local.ToString("dd/MM/yyyy HH:mm");
+    }
+
+    private static string FormatRelative(DateTimeOffset when, DateTimeOffset now)
+    {
+        TimeSpan ago = now - when;
+        if (ago < TimeSpan.FromMinutes(1))
+            return "hace unos segundos";
+        if (ago < TimeSpan.FromHours(1))
+            return $"hace {(int)ago.TotalMinutes} min";
+        if (ago < TimeSpan.FromDays(1))
+            return $"hace {(int)ago.TotalHours} h {ago.Minutes:00} min";
+        return $"hace {(int)ago.TotalDays} día(s)";
     }
 
     // ------------------------------------------------------------------
     // Ayuda y utilidades
     // ------------------------------------------------------------------
 
-    private static int Help(string[] args)
+    private static int Help()
     {
         PrintUsage();
         return 0;
@@ -366,16 +1073,6 @@ internal static class Program
         _ => state.ToString(),
     };
 
-    private static string DescribeClient(HotspotClient client)
-    {
-        string text = client.MacAddress;
-        if (!string.IsNullOrWhiteSpace(client.IpAddress))
-            text += $" ({client.IpAddress})";
-        if (!string.IsNullOrWhiteSpace(client.Name))
-            text += $" — {client.Name}";
-        return text;
-    }
-
     private static void PrintUsage()
     {
         Console.WriteLine("""
@@ -385,27 +1082,51 @@ internal static class Program
               ohctl start [--ssid NOMBRE] [--pass CLAVE] [--upstream "Conexión"] [--force]
               ohctl stop
               ohctl status
-              ohctl clients
+              ohctl clients [--history]
+              ohctl diagnostics [--upstream "Conexión"]
+              ohctl rename [--direct|--service] MAC [NOMBRE... | --clear]
+              ohctl qr
               ohctl help
 
+            Modo de operación (todos los comandos lo indican al ejecutarse):
+              Si el servicio Windows Open Hotspot responde, ohctl lo controla
+              por IPC sin necesitar administrador y «start» no se queda en
+              primer plano: el hotspot vive en el servicio. Si el servicio
+              no está instalado o está detenido, se usa el modo directo de
+              la fase 1 (motor en este proceso; «start» en primer plano y
+              puede requerir consola de administrador).
+              --service  Fuerza el servicio: si no responde, error.
+              --direct   Fuerza el modo directo aunque el servicio responda.
+
             Comandos:
-              start     Inicia el hotspot y se queda en primer plano hasta que
-                        pulses Enter o Ctrl+C, o hasta que otro proceso pida
-                        la parada con «ohctl stop». Sin opciones usa los
-                        ajustes guardados; las opciones tienen prioridad.
-                        --force  Continúa aunque haya conflicto de subred.
-              stop      Pide la parada del hotspot en marcha y espera a que
-                        se detenga (máximo 15 segundos). Si no hay ninguno
-                        en marcha, lo indica y sale con código 1.
-              status    Muestra si el hotspot está en marcha, las conexiones
-                        disponibles y los avisos de diagnóstico.
-              clients   Lista los clientes conectados. Si el hotspot no está
-                        activo, lo indica y sale con código 1.
-              help      Muestra esta ayuda.
+              start       Inicia el hotspot. Sin opciones usa los ajustes
+                          guardados; las opciones tienen prioridad y se
+                          guardan. --force continúa aunque haya conflicto
+                          de subred. En modo directo se queda en primer
+                          plano hasta Enter, Ctrl+C u «ohctl stop» desde
+                          otra consola.
+              stop        Detiene el hotspot en marcha. Si no hay ninguno,
+                          lo indica y sale con código 1.
+              status      Estado del hotspot, conexiones disponibles y
+                          diagnóstico con severidades.
+              clients     Clientes de la sesión (conectados e historial
+                          reciente). Con --history, todo el historial
+                          conocido, también con el hotspot detenido. Sin
+                          hotspot activo y sin --history, código 1.
+              diagnostics Comprobaciones de diagnóstico (adaptador Wi-Fi,
+                          servicio, ICS, upstream, conflicto de subred,
+                          filtros ajenos) con severidad y mensaje
+                          accionable. Sale con código 1 si hay errores
+                          bloqueantes.
+              rename      Pone nombre personalizado a un cliente por su MAC
+                          (persistente; funciona aunque no esté conectado).
+                          El nombre puede ir sin comillas. --clear lo quita.
+              qr          Muestra en la terminal el código QR para unirse a
+                          la red guardada (la clave va dentro del QR, no se
+                          imprime en texto).
+              help        Muestra esta ayuda.
 
             Códigos de salida: 0 correcto, 1 error de ejecución, 2 uso incorrecto.
-            Nota: iniciar o detener el hotspot puede requerir una consola con
-            permisos de administrador.
             """);
     }
 }

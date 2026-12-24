@@ -29,3 +29,7 @@ Desktop.ini
 .vscode/
 .idea/
 *.swp
+
+# Scripts entregados como texto para renombrar en el PC de Leo
+# (build.ps1.txt, scripts/*.ps1.txt): no versionar la copia .txt
+*.ps1.txt

@@ -1,9 +1,11 @@
-// Rutas compartidas bajo %ProgramData%\OpenHotspot: ajustes, logs y el
-// estado en caliente que permite a ohctl hablar con el proceso del hotspot.
+// Rutas compartidas bajo %ProgramData%\OpenHotspot: ajustes, historial de
+// clientes, logs y el estado en caliente del modo directo (fase 1).
+// Público desde la fase 2 para que App/CLI/servicio compartan las rutas sin
+// duplicar literales.
 
 namespace OpenHotspot.Core;
 
-internal static class AppPaths
+public static class AppPaths
 {
     /// <summary>%ProgramData%\OpenHotspot (se crea al escribir, no al leer).</summary>
     public static string BaseDirectory =>
@@ -11,8 +13,13 @@ internal static class AppPaths
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "OpenHotspot");
 
+    /// <summary>settings.json (clave protegida con DPAPI, ver SettingsStore).</summary>
     public static string SettingsPath => Path.Combine(BaseDirectory, "settings.json");
 
+    /// <summary>clients.json (historial de clientes, ver ClientHistoryStore).</summary>
+    public static string ClientsPath => Path.Combine(BaseDirectory, "clients.json");
+
+    /// <summary>Carpeta de logs diarios.</summary>
     public static string LogsDirectory => Path.Combine(BaseDirectory, "logs");
 
     public static string RuntimeStatePath => Path.Combine(BaseDirectory, "runtime-state.json");

@@ -10,11 +10,19 @@ ICS, IPHLPAPI y, en fases posteriores, un driver NDIS propio).
 
 ## Estado
 
-**Fase 1 — MVP.** App WPF + CLI sobre un motor común, pendiente de la
-primera prueba completa en el PC de Leo. La fase 0 quedó cerrada el
-2026-12-23: AP Wi-Fi Direct, ICS desde USB tethering y modo repetidor
-Wi-Fi→Wi-Fi funcionan en su hardware
-(resultados y lecciones en [docs/decisiones.md](docs/decisiones.md)).
+**Fase 2 completa — servicio Windows + app sin administrador.** El MVP
+de la fase 1 funcionó de maravilla en el PC de Leo. El motor vive en un
+servicio Windows elevado (`OpenHotspot.Service`) controlado por IPC
+local, con la clave protegida con DPAPI, historial de clientes con
+renombrar, diagnóstico estructurado por severidad, QR de unión propio y
+tema claro/oscuro/sistema. La app WPF ya no pide administrador
+(controla el servicio; cerrar la ventana no apaga el hotspot; el modo
+directo elevado queda como fallback si no hay servicio) y `ohctl`
+opera por IPC con fallback directo. Guía de instalación y prueba paso
+a paso en [docs/FASE2.md](docs/FASE2.md); detalle técnico del
+servicio/IPC en [docs/FASE2-BLOQUE1.md](docs/FASE2-BLOQUE1.md).
+Pendiente de la fase: DHCP/DNS propios (chocan con ICS; diseño en
+[docs/FASE2.md](docs/FASE2.md#dhcpdns-propios-diseño-pendiente-fases-3)).
 
 - [x] Plan completo por fases: [docs/PLAN.md](docs/PLAN.md)
 - [x] Fase 0: spikes A (AP), B (ICS) y C (inventario) — ver
@@ -23,28 +31,43 @@ Wi-Fi→Wi-Fi funcionan en su hardware
       estado residual, diagnósticos y clientes por ARP),
       `OpenHotspot.App` (WPF) y `ohctl` (CLI) — guía en
       [docs/FASE1.md](docs/FASE1.md)
-- [ ] Fase 2: DHCP/DNS propios con bloqueo e historial de clientes
+- [x] Fase 2 bloque 1: servicio Windows + IPC, DPAPI, historial de
+      clientes, diagnóstico y QR — guía en
+      [docs/FASE2-BLOQUE1.md](docs/FASE2-BLOQUE1.md)
+- [x] Fase 2 bloque 2: app WPF sin administrador por IPC (QR, clientes
+      con historial/renombrar, diagnóstico, tema) y `ohctl` por IPC con
+      fallback directo
+- [x] Fase 2 bloque 3: guía completa [docs/FASE2.md](docs/FASE2.md) y
+      scripts idempotentes de instalar/desinstalar el servicio
+      (`scripts/instalar-servicio.ps1`, `scripts/desinstalar-servicio.ps1`)
+- [ ] DHCP/DNS propios con bloqueo (diseño pendiente: conviven mal con
+      ICS; modo red propia experimental o fase 3, ver docs/FASE2.md)
 - [ ] Fase 3: driver NDIS propio (NAT/firewall/límites por cliente)
 
 ## Estructura
 
 ```
 Open Hotspot/
-├─ OpenHotspot.sln            solución (Core + App + CLI + spikes)
+├─ OpenHotspot.sln            solución (Core + Service + App + CLI + spikes)
 ├─ build.ps1                  compila todo en Release con un comando
 ├─ src/
-│  ├─ OpenHotspot.Core/       motor del hotspot y de ICS
+│  ├─ OpenHotspot.Core/       motor, IPC, DPAPI, clientes, QR, diagnóstico
+│  ├─ OpenHotspot.Service/    servicio Windows (motor elevado + pipe IPC)
 │  ├─ OpenHotspot.App/        ventana WPF
-│  └─ OpenHotspot.Cli/        ohctl: start/stop/status/clients
+│  └─ OpenHotspot.Cli/        ohctl: start/stop/status/clients/diagnostics/rename/qr
 ├─ spikes/
 │  ├─ SpikeA-WiFiDirect/      AP Wi-Fi Direct legacy en consola C#
 │  └─ SpikeB-Ics/             compartir internet con ICS (INetSharingManager)
 ├─ scripts/
+│  ├─ instalar-servicio.ps1    instala/actualiza el servicio (idempotente)
+│  ├─ desinstalar-servicio.ps1 para y borra el servicio (no borra ajustes)
 │  └─ inventario-adaptador.ps1  inventario de red/Wi-Fi (solo lectura)
 └─ docs/
    ├─ PLAN.md                 plan completo por fases
    ├─ FASE0.md                guía de la fase 0
    ├─ FASE1.md                guía de prueba del MVP
+   ├─ FASE2.md                guía fase 2: instalar servicio y probar
+   ├─ FASE2-BLOQUE1.md        detalle técnico servicio/IPC/DPAPI/QR
    └─ decisiones.md           resultados y decisiones de los spikes
 ```
 
@@ -53,7 +76,9 @@ Open Hotspot/
 - Windows 10 22H2 o Windows 11, x64, con adaptador Wi-Fi compatible
   con Wi-Fi Direct.
 - SDK de .NET 10 para compilar.
-- Permisos de administrador para ejecutar el hotspot (ICS los exige).
+- Permisos de administrador una sola vez para instalar el servicio (o
+  para el modo directo sin servicio); con el servicio en marcha, la app
+  y ohctl no los necesitan.
 
 ## Compilar y probar
 
@@ -63,5 +88,17 @@ Desde PowerShell, en esta carpeta:
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Después ejecuta la app que imprime el script (pedirá UAC) y sigue
-[docs/FASE1.md](docs/FASE1.md).
+Después instala el servicio una sola vez (PowerShell de administrador;
+el script es idempotente y `build.ps1` imprime también los comandos
+`sc.exe` equivalentes):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\instalar-servicio.ps1
+sc.exe query OpenHotspot
+```
+
+Y ejecuta la app que imprime `build.ps1`: ya no pide UAC y cerrar la
+ventana no apaga el hotspot; si el servicio no está instalado, la
+propia app explica cómo instalarlo u ofrece el modo directo como
+administrador. Prueba completa paso a paso en
+[docs/FASE2.md](docs/FASE2.md).

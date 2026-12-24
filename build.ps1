@@ -1,5 +1,5 @@
 # Build de Open Hotspot: compila la solucion completa en Release
-# (Core + App WPF + CLI ohctl + spikes de la fase 0).
+# (Core + App WPF + CLI ohctl + servicio Windows + spikes de la fase 0).
 #
 # Uso (desde la raiz del proyecto):
 #   powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -12,7 +12,7 @@ $raiz = Split-Path -Parent $MyInvocation.MyCommand.Path
 $solucion = Join-Path $raiz 'OpenHotspot.sln'
 $tfm = 'net10.0-windows10.0.19041.0'
 
-Write-Host '=== Open Hotspot - build (fase 1 MVP) ==='
+Write-Host '=== Open Hotspot - build (fase 2: servicio + app/CLI por IPC) ==='
 Write-Host ''
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
@@ -56,16 +56,41 @@ if ($LASTEXITCODE -ne 0) {
 
 $app = Join-Path $raiz "src\OpenHotspot.App\bin\Release\$tfm\OpenHotspot.exe"
 $cli = Join-Path $raiz "src\OpenHotspot.Cli\bin\Release\$tfm\ohctl.exe"
+$servicio = Join-Path $raiz "src\OpenHotspot.Service\bin\Release\$tfm\OpenHotspot.Service.exe"
+
+foreach ($exe in @($app, $cli, $servicio)) {
+    if (-not (Test-Path $exe)) {
+        Write-Host "ERROR: la compilacion dijo OK pero no aparece $exe"
+        exit 1
+    }
+}
 
 Write-Host ''
 Write-Host 'Compilacion correcta.'
 Write-Host "App (WPF) : $app"
 Write-Host "CLI       : $cli"
+Write-Host "Servicio  : $servicio"
 Write-Host ''
-Write-Host 'Para probar el MVP:'
-Write-Host '  1. Ejecuta la app; pedira permisos de administrador (UAC), aceptalos.'
-Write-Host '  2. Elige SSID, clave y la conexion a compartir, y pulsa Iniciar.'
-Write-Host '  3. Conecta el movil a tu SSID y comprueba que navega.'
-Write-Host '  4. Deten el hotspot desde la app antes de cerrarla.'
+Write-Host 'Para probar la fase 2 (servicio + app/CLI por IPC):'
+Write-Host '  1. Instala el servicio (PowerShell como administrador, desde la raiz):'
+Write-Host '       powershell -ExecutionPolicy Bypass -File .\scripts\instalar-servicio.ps1'
+Write-Host '     (si te llego como .ps1.txt, renombralo quitando el .txt). Es idempotente.'
+Write-Host '     O a mano, tambien como administrador:'
+Write-Host "       sc.exe create OpenHotspot binPath= `"$servicio`" start= auto DisplayName= `"Open Hotspot`""
+Write-Host '       sc.exe description OpenHotspot "Punto de acceso Wi-Fi de Open Hotspot."'
+Write-Host '       sc.exe start OpenHotspot'
+Write-Host '  2. Verifica sin administrador: sc.exe query OpenHotspot (RUNNING) y'
+Write-Host "       & `"$cli`" status   (debe decir Modo: servicio... por IPC)"
+Write-Host '  3. La app ya no pide administrador: con el servicio en marcha lo'
+Write-Host '     controla por IPC y cerrarla no apaga el hotspot; sin servicio,'
+Write-Host '     explica como instalarlo u ofrece el modo directo como administrador.'
+Write-Host '     ohctl hace lo mismo por consola.'
+Write-Host '  4. Depuracion sin instalar: ejecuta el servicio con --console'
+Write-Host '     (consola de administrador si vas a arrancar el hotspot).'
+Write-Host "       & `"$servicio`" --console"
+Write-Host '  5. Para desinstalar el servicio (administrador; no borra ajustes/logs):'
+Write-Host '       powershell -ExecutionPolicy Bypass -File .\scripts\desinstalar-servicio.ps1'
+Write-Host '     O a mano: sc.exe stop OpenHotspot; sc.exe delete OpenHotspot'
 Write-Host ''
-Write-Host 'Guia completa: docs\FASE1.md'
+Write-Host 'Guia completa de la fase 2 (instalacion y prueba paso a paso): docs\FASE2.md'
+Write-Host 'Detalle tecnico del servicio/IPC: docs\FASE2-BLOQUE1.md'

@@ -1,10 +1,26 @@
 // Clientes del hotspot a partir de la tabla de vecinos IPv4 (ARP) de
 // Windows, vía P/Invoke GetIpNetTable2 (iphlpapi.dll, MIB_IPNET_TABLE2).
 // Se filtra a la subred /24 de ICS (ScopeAddress) excluyendo la propia
-// dirección del hotspot, broadcast/multicast y entradas incompletas o
-// permanentes de broadcast. Se mantiene first/last seen entre llamadas.
-// Name queda null en el MVP salvo que una petición Wi-Fi Direct identifique
-// a un cliente ya conocido por su MAC.
+// dirección del hotspot, broadcast/multicast y entradas incompletas.
+//
+// Fase 2: cada cliente se enriquece con fabricante por OUI, detección de
+// MAC aleatoria, nombre personalizado/dispositivo e historial persistente
+// (ClientHistoryStore). La sesión actual (desde que arrancó el hotspot) se
+// mantiene en memoria; el historial sobrevive en clients.json.
+//
+// Nombre de dispositivo automático: ICS no expone las concesiones DHCP.
+// La vía principal es la escucha pasiva DHCP (DhcpNameListener): el
+// hostname de la opción 12 que el cliente anuncia al pedir IP, igual que
+// lo lee Connectify con su DHCP propio. Como complemento, al ver un
+// cliente sin nombre se lanza en segundo plano ClientNameResolver
+// (mDNS/NetBIOS/LLMNR/DNS inverso) con reintentos espaciados. Todo se
+// persiste vía NoteName/NoteDeviceName y nunca pisa el nombre
+// personalizado (CustomName manda en Enrich).
+//
+// Limitación heredada: ARP no es presencia en tiempo real. Una entrada
+// puede seguir en la tabla un rato tras desconectarse el dispositivo, así
+// que IsConnected significa "visto en ARP hace menos de 90 s" y el tiempo
+// de sesión es aproximado. Sin driver propio (fase 3) no hay señal mejor.
 
 using System.Net;
 using System.Runtime.InteropServices;
@@ -13,30 +29,113 @@ namespace OpenHotspot.Core;
 
 internal sealed class ClientTracker
 {
+    /// <summary>Visto hace menos de esto = se considera conectado.</summary>
+    private static readonly TimeSpan ConnectedWindow = TimeSpan.FromSeconds(90);
+
+    /// <summary>Hueco sin verse tras el que se cuenta como reconexión nueva.</summary>
+    private static readonly TimeSpan ReconnectGap = TimeSpan.FromMinutes(3);
+
+    private sealed class SessionEntry
+    {
+        public required string MacAddress { get; init; }
+        public string? IpAddress { get; set; }
+        public string? DeviceName { get; set; }
+        public DateTimeOffset FirstSeen { get; init; }
+        public DateTimeOffset LastSeen { get; set; }
+        public DateTimeOffset ConnectedSince { get; set; }
+    }
+
     private readonly object _gate = new();
-    private readonly Dictionary<string, HotspotClient> _clients =
+    private readonly Dictionary<string, SessionEntry> _session =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ClientHistoryStore _history;
+
+    // Estado del descubrimiento de nombre por MAC: evita duplicar consultas
+    // en vuelo y martillar a un cliente que no responde.
+    private readonly HashSet<string> _resolvingNames =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, NameAttempt> _nameAttempts =
         new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Foto actual de clientes conocidos, por orden de primera vez.</summary>
-    public IReadOnlyList<HotspotClient> Snapshot()
+    private sealed class NameAttempt
     {
+        public required string IpAddress { get; set; }
+        public DateTimeOffset LastAttempt { get; set; }
+        public int Attempts { get; set; }
+        public bool FailureLogged { get; set; }
+    }
+
+    public ClientTracker(ClientHistoryStore history)
+    {
+        _history = history;
+    }
+
+    public ClientHistoryStore History => _history;
+
+    /// <summary>Clientes de la sesión actual, por orden de primera vez.</summary>
+    public IReadOnlyList<HotspotClient> Snapshot(bool hotspotActive)
+    {
+        DateTimeOffset now = DateTimeOffset.Now;
         lock (_gate)
         {
-            return _clients.Values
-                .OrderBy(c => c.FirstSeen)
+            return _session.Values
+                .OrderBy(e => e.FirstSeen)
+                .Select(e => Enrich(e, now, hotspotActive))
                 .ToList();
         }
     }
 
-    public void Clear()
+    /// <summary>
+    /// Historial completo: todos los clientes conocidos alguna vez, con los
+    /// de la sesión actual marcados como conectados si procede.
+    /// </summary>
+    public IReadOnlyList<HotspotClient> HistorySnapshot(bool hotspotActive)
     {
+        DateTimeOffset now = DateTimeOffset.Now;
+        IReadOnlyList<ClientHistoryRecord> records = _history.Snapshot();
         lock (_gate)
-            _clients.Clear();
+        {
+            var result = new List<HotspotClient>(records.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ClientHistoryRecord record in records)
+            {
+                seen.Add(record.MacAddress);
+                result.Add(_session.TryGetValue(record.MacAddress, out SessionEntry? entry)
+                    ? Enrich(entry, now, hotspotActive, record)
+                    : FromHistory(record));
+            }
+
+            // Sesión sin registro histórico (no debería pasar: NoteSeen crea
+            // el registro, pero si el guardado falló por permisos sí puede).
+            foreach (SessionEntry entry in _session.Values)
+            {
+                if (!seen.Contains(entry.MacAddress))
+                    result.Add(Enrich(entry, now, hotspotActive));
+            }
+
+            return result
+                .OrderByDescending(c => c.HistoryLastSeen ?? c.LastSeen)
+                .ToList();
+        }
     }
 
+    /// <summary>Empieza sesión nueva (arranque del hotspot); el historial queda.</summary>
+    public void ClearSession()
+    {
+        lock (_gate)
+        {
+            _session.Clear();
+            // Sesión nueva: quien siga sin nombre merece un intento inmediato.
+            _nameAttempts.Clear();
+        }
+    }
+
+    /// <summary>Guarda el historial pendiente (parada del hotspot).</summary>
+    public void FlushHistory() => _history.Flush();
+
     /// <summary>
-    /// Relee la tabla ARP, actualiza first/last seen y devuelve los clientes
-    /// vistos por primera vez en esta pasada (para disparar ClientSeen).
+    /// Relee la tabla ARP, actualiza sesión e historial y devuelve los
+    /// clientes vistos por primera vez en esta sesión (para ClientSeen).
     /// Si el P/Invoke falla, registra y devuelve vacío: se conserva lo
     /// conocido.
     /// </summary>
@@ -54,55 +153,248 @@ internal sealed class ClientTracker
         }
 
         var newClients = new List<HotspotClient>();
+        var toResolve = new List<(string Mac, string Ip)>();
         DateTimeOffset now = DateTimeOffset.Now;
 
         lock (_gate)
         {
             foreach ((string mac, string ip) in entries)
             {
-                if (_clients.TryGetValue(mac, out HotspotClient? existing))
+                if (_session.TryGetValue(mac, out SessionEntry? existing))
                 {
-                    _clients[mac] = existing with { IpAddress = ip, LastSeen = now };
+                    bool reconnected = now - existing.LastSeen > ReconnectGap;
+                    if (reconnected)
+                        existing.ConnectedSince = now;
+                    existing.IpAddress = ip;
+                    existing.LastSeen = now;
+                    _history.NoteSeen(mac, ip, newSession: reconnected, now);
                 }
                 else
                 {
-                    var client = new HotspotClient(
-                        MacAddress: mac,
-                        IpAddress: ip,
-                        Name: null,
-                        FirstSeen: now,
-                        LastSeen: now);
-                    _clients[mac] = client;
+                    var entry = new SessionEntry
+                    {
+                        MacAddress = mac,
+                        IpAddress = ip,
+                        FirstSeen = now,
+                        LastSeen = now,
+                        ConnectedSince = now,
+                    };
+                    _session[mac] = entry;
+                    bool firstEver = _history.NoteSeen(mac, ip, newSession: true, now);
+                    HotspotClient client = Enrich(entry, now, hotspotActive: true);
                     newClients.Add(client);
+                    log.Info(
+                        $"Cliente {(firstEver ? "nuevo" : "conocido")} en el hotspot: " +
+                        $"{client.MacAddress} ({client.IpAddress})" +
+                        (client.Vendor is not null ? $", fabricante {client.Vendor}" : "") +
+                        (client.IsRandomizedMac ? ", MAC aleatoria" : "") +
+                        (client.Name is not null ? $", «{client.Name}»" : "") + ".");
                 }
+
+                if (ShouldResolveName(mac, ip, now))
+                    toResolve.Add((mac, ip));
             }
         }
 
-        foreach (HotspotClient client in newClients)
-            log.Info($"Cliente nuevo en el hotspot: {client.MacAddress} ({client.IpAddress}).");
+        // Fuera del lock y en segundo plano: descubrir el nombre jamás
+        // debe retrasar el refresco de clientes ni la UI.
+        foreach ((string mac, string ip) in toResolve)
+            _ = ResolveNameInBackgroundAsync(mac, ip, scopeAddress, log);
 
         return newClients;
     }
 
     /// <summary>
-    /// Pone nombre a un cliente ya conocido (petición Wi-Fi Direct con MAC
-    /// identificable). No crea clientes nuevos: una petición Wi-Fi Direct
-    /// no garantiza que el dispositivo llegara a unirse por la clave WPA2.
+    /// True si toca intentar descubrir el nombre de este cliente: no tiene
+    /// nombre de dispositivo (ni en sesión ni en historial), no hay otra
+    /// consulta en vuelo para su MAC y ha pasado el tiempo de espera desde
+    /// el último intento (inmediato la primera vez o si cambió de IP,
+    /// después 30 s y luego cada 60 s). Llamar con _gate adquirido; marca
+    /// la MAC como en vuelo si devuelve true.
     /// </summary>
-    public void NoteName(string macAddress, string name)
+    private bool ShouldResolveName(string mac, string ip, DateTimeOffset now)
     {
-        if (string.IsNullOrWhiteSpace(name))
-            return;
+        if (_resolvingNames.Contains(mac))
+            return false;
 
-        lock (_gate)
+        bool hasName =
+            (_session.TryGetValue(mac, out SessionEntry? entry)
+                && !string.IsNullOrWhiteSpace(entry.DeviceName))
+            || !string.IsNullOrWhiteSpace(_history.Find(mac)?.DeviceName);
+        if (hasName)
+            return false;
+
+        if (_nameAttempts.TryGetValue(mac, out NameAttempt? attempt)
+            && string.Equals(attempt.IpAddress, ip, StringComparison.Ordinal))
         {
-            if (_clients.TryGetValue(macAddress, out HotspotClient? existing)
-                && string.IsNullOrWhiteSpace(existing.Name))
+            TimeSpan wait = attempt.Attempts <= 1
+                ? TimeSpan.FromSeconds(30)
+                : TimeSpan.FromSeconds(60);
+            if (now - attempt.LastAttempt < wait)
+                return false;
+        }
+
+        _resolvingNames.Add(mac);
+        return true;
+    }
+
+    private async Task ResolveNameInBackgroundAsync(
+        string mac, string ip, IPAddress scopeAddress, HotspotLogger log)
+    {
+        try
+        {
+            ClientNameResolver.Result? result = IPAddress.TryParse(ip, out IPAddress? address)
+                ? await ClientNameResolver.ResolveAsync(address, scopeAddress)
+                    .ConfigureAwait(false)
+                : null;
+
+            bool logFailure = false;
+            lock (_gate)
             {
-                _clients[macAddress] = existing with { Name = name };
+                if (!_nameAttempts.TryGetValue(mac, out NameAttempt? attempt)
+                    || !string.Equals(attempt.IpAddress, ip, StringComparison.Ordinal))
+                {
+                    attempt = new NameAttempt { IpAddress = ip };
+                    _nameAttempts[mac] = attempt;
+                }
+                attempt.LastAttempt = DateTimeOffset.Now;
+                attempt.Attempts++;
+                if (result is null && !attempt.FailureLogged)
+                {
+                    attempt.FailureLogged = true;
+                    logFailure = true;
+                }
+            }
+
+            if (result is not null)
+            {
+                NoteName(mac, result.Name);
+                log.Info(
+                    $"Nombre de dispositivo descubierto para {mac} ({ip}): " +
+                    $"«{result.Name}» vía {result.Method}.");
+            }
+            else if (logFailure)
+            {
+                log.Info(
+                    $"Sin nombre de dispositivo para {mac} ({ip}): no respondió " +
+                    "a mDNS/NetBIOS/LLMNR/DNS inverso; si anuncia hostname por " +
+                    "DHCP (opción 12) se aprenderá al reconectarse, y siempre " +
+                    "se puede renombrar a mano.");
             }
         }
+        catch (Exception ex)
+        {
+            // El resolvedor ya traga sus fallos; esto es solo red de seguridad.
+            log.Warn($"Falló el descubrimiento de nombre de {mac} ({ip}): {ex.Message}");
+        }
+        finally
+        {
+            lock (_gate)
+                _resolvingNames.Remove(mac);
+        }
     }
+
+    /// <summary>
+    /// Pone nombre de dispositivo a un cliente (petición Wi-Fi Direct con
+    /// MAC identificable, resolución mDNS/NetBIOS o hostname DHCP opción
+    /// 12). No crea clientes de sesión nuevos: anunciar nombre no garantiza
+    /// que el dispositivo llegara a unirse por la clave WPA2; aparecerá en
+    /// sesión cuando ARP lo vea, ya con nombre desde el historial. El
+    /// historial sí crea el registro si faltaba, porque el DISCOVER DHCP
+    /// llega antes que la IP/ARP. Con
+    /// <paramref name="overwriteExisting"/> (DHCP, fuente más fiable) un
+    /// nombre distinto sustituye al detectado antes; el personalizado
+    /// nunca se toca. Devuelve true si el nombre era nuevo o cambió.
+    /// </summary>
+    public bool NoteName(
+        string macAddress, string name, bool overwriteExisting = false)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        string? normalized = MacAddressInfo.Normalize(macAddress);
+        if (normalized is null)
+            return false;
+
+        string trimmed = name.Trim();
+        bool sessionChanged = false;
+        lock (_gate)
+        {
+            if (_session.TryGetValue(normalized, out SessionEntry? existing)
+                && (string.IsNullOrWhiteSpace(existing.DeviceName)
+                    || (overwriteExisting
+                        && !string.Equals(
+                            existing.DeviceName, trimmed, StringComparison.Ordinal))))
+            {
+                existing.DeviceName = trimmed;
+                sessionChanged = true;
+            }
+        }
+        bool historyChanged = _history.NoteDeviceName(
+            normalized, trimmed, overwriteExisting);
+        return sessionChanged || historyChanged;
+    }
+
+    /// <summary>
+    /// Renombra un cliente por MAC (persistente). Devuelve el cliente
+    /// enriquecido resultante, esté o no en la sesión actual.
+    /// </summary>
+    public HotspotClient Rename(string macAddress, string? customName, bool hotspotActive)
+    {
+        ClientHistoryRecord record = _history.Rename(macAddress, customName);
+        DateTimeOffset now = DateTimeOffset.Now;
+        lock (_gate)
+        {
+            return _session.TryGetValue(record.MacAddress, out SessionEntry? entry)
+                ? Enrich(entry, now, hotspotActive, record)
+                : FromHistory(record);
+        }
+    }
+
+    private HotspotClient Enrich(
+        SessionEntry entry, DateTimeOffset now, bool hotspotActive,
+        ClientHistoryRecord? record = null)
+    {
+        record ??= _history.Find(entry.MacAddress);
+        bool isConnected = hotspotActive && now - entry.LastSeen <= ConnectedWindow;
+        DateTimeOffset sessionEnd = isConnected ? now : entry.LastSeen;
+        string? customName = record?.CustomName;
+        string? deviceName = entry.DeviceName ?? record?.DeviceName;
+
+        return new HotspotClient(
+            MacAddress: entry.MacAddress,
+            IpAddress: entry.IpAddress,
+            Name: customName ?? deviceName,
+            FirstSeen: entry.FirstSeen,
+            LastSeen: entry.LastSeen,
+            Vendor: MacAddressInfo.VendorFor(entry.MacAddress),
+            IsRandomizedMac: MacAddressInfo.IsRandomized(entry.MacAddress),
+            CustomName: customName,
+            DeviceName: deviceName,
+            HistoryFirstSeen: record?.FirstSeenEver ?? entry.FirstSeen,
+            HistoryLastSeen: record?.LastSeenEver ?? entry.LastSeen,
+            ConnectedSince: entry.ConnectedSince,
+            IsConnected: isConnected,
+            SessionSeconds: Math.Max(0, (sessionEnd - entry.ConnectedSince).TotalSeconds),
+            TimesSeen: record?.TimesSeen ?? 1);
+    }
+
+    private static HotspotClient FromHistory(ClientHistoryRecord record) => new(
+        MacAddress: record.MacAddress,
+        IpAddress: record.LastIpAddress,
+        Name: record.CustomName ?? record.DeviceName,
+        FirstSeen: record.FirstSeenEver,
+        LastSeen: record.LastSeenEver,
+        Vendor: MacAddressInfo.VendorFor(record.MacAddress),
+        IsRandomizedMac: MacAddressInfo.IsRandomized(record.MacAddress),
+        CustomName: record.CustomName,
+        DeviceName: record.DeviceName,
+        HistoryFirstSeen: record.FirstSeenEver,
+        HistoryLastSeen: record.LastSeenEver,
+        ConnectedSince: null,
+        IsConnected: false,
+        SessionSeconds: 0,
+        TimesSeen: record.TimesSeen);
 
     // ---- Tabla ARP vía GetIpNetTable2 ----
 

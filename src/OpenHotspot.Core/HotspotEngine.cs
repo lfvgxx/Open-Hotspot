@@ -14,6 +14,7 @@
 //    detenga el hotspot.
 
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Security.Principal;
 
 namespace OpenHotspot.Core;
@@ -21,24 +22,31 @@ namespace OpenHotspot.Core;
 public sealed class HotspotEngine : IDisposable
 {
     private readonly HotspotLogger _log;
-    private readonly ClientTracker _clientTracker = new();
+    private readonly ClientTracker _clientTracker;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private volatile HotspotState _state = HotspotState.Detenido;
     private volatile string? _upstreamConnectionName;
     private volatile string? _downstreamConnectionName;
     private volatile IPAddress? _scopeAddress;
+    private volatile string? _currentSsid;
     private volatile bool _disposed;
+    private DateTimeOffset? _startedAt;
 
     // Solo se tocan con _gate adquirido (salvo lectura de estado).
     private WifiDirectAp? _wifiAp;
     private IcsActivation? _icsActivation;
+    private DhcpNameListener? _dhcpNameListener;
     private bool _ownsRuntimeState;
     private CancellationTokenSource? _stopWatcherCts;
+    private CancellationTokenSource? _clientPollerCts;
 
-    public HotspotEngine(HotspotLogger? logger = null)
+    public HotspotEngine(
+        HotspotLogger? logger = null, ClientHistoryStore? clientHistory = null)
     {
         _log = logger ?? new HotspotLogger();
+        _clientTracker = new ClientTracker(
+            clientHistory ?? new ClientHistoryStore(_log));
     }
 
     public HotspotState State => _state;
@@ -50,6 +58,15 @@ public sealed class HotspotEngine : IDisposable
     /// <summary>Nombre de la conexión upstream elegida cuando el hotspot
     /// está en marcha; null en caso contrario.</summary>
     public string? UpstreamConnectionName => _upstreamConnectionName;
+
+    /// <summary>SSID en marcha cuando el hotspot está activo; null si no.</summary>
+    public string? CurrentSsid => _currentSsid;
+
+    /// <summary>Cuándo quedó activo el hotspot; null si está detenido.</summary>
+    public DateTimeOffset? StartedAt => _startedAt;
+
+    /// <summary>Historial persistente de clientes que usa este motor.</summary>
+    public ClientHistoryStore ClientHistory => _clientTracker.History;
 
     public event EventHandler<HotspotState>? StateChanged;
 
@@ -164,6 +181,16 @@ public sealed class HotspotEngine : IDisposable
     }
 
     /// <summary>
+    /// Diagnóstico integrado estructurado (fase 2): adaptador Wi-Fi,
+    /// servicio, ICS, upstream con puerta de enlace, conflicto de subred,
+    /// ICS en otra conexión y filtros LWF ajenos, cada uno con severidad y
+    /// mensaje accionable. Nunca lanza. Ver <see cref="HotspotDiagnostics"/>.
+    /// </summary>
+    public IReadOnlyList<DiagnosticCheck> RunDiagnostics(
+        string? upstreamConnectionName, bool runningInsideService = false) =>
+        HotspotDiagnostics.RunAll(upstreamConnectionName, _log, runningInsideService);
+
+    /// <summary>
     /// Arranca el hotspot: valida, comprueba administrador y diagnósticos,
     /// levanta el AP Wi-Fi Direct, localiza el adaptador virtual y activa
     /// ICS. Si ya está activo, no hace nada. Ante un fallo revierte lo que
@@ -207,7 +234,7 @@ public sealed class HotspotEngine : IDisposable
             }
 
             SetState(HotspotState.Arrancando);
-            _clientTracker.Clear();
+            _clientTracker.ClearSession();
             _log.Info(
                 $"Arranque solicitado: SSID «{settings.Ssid}», upstream " +
                 (string.IsNullOrWhiteSpace(settings.UpstreamConnectionName)
@@ -272,6 +299,12 @@ public sealed class HotspotEngine : IDisposable
                 }
             }
 
+            // Escucha pasiva DHCP (hostname opción 12) antes de activar
+            // ICS: así ya está oyendo cuando los clientes pidan IP. Es
+            // best-effort y nunca bloquea el arranque (ver
+            // DhcpNameListener); el DHCP que reparte IPs sigue siendo ICS.
+            StartDhcpNameListener(preflight.Scope, downstream.Guid);
+
             // 3) Activar ICS: upstream pública, downstream privada.
             IcsActivation activation = await Task.Run(
                 () => IcsManager.EnablePair(
@@ -296,9 +329,12 @@ public sealed class HotspotEngine : IDisposable
                 StartedAt: DateTimeOffset.Now,
                 State: "Activo"));
             _ownsRuntimeState = true;
+            _currentSsid = settings.Ssid;
+            _startedAt = DateTimeOffset.Now;
 
             SetState(HotspotState.Activo);
             StartStopWatcher();
+            StartClientPoller();
             _log.Info(
                 $"Hotspot activo: SSID «{settings.Ssid}», upstream " +
                 $"«{_upstreamConnectionName}» -> downstream «{_downstreamConnectionName}», " +
@@ -358,6 +394,7 @@ public sealed class HotspotEngine : IDisposable
             SetState(HotspotState.Deteniendo);
             _log.Info("Deteniendo el hotspot...");
             StopWatcher();
+            StopDhcpNameListener();
 
             if (_icsActivation is not null)
             {
@@ -393,6 +430,9 @@ public sealed class HotspotEngine : IDisposable
 
             _upstreamConnectionName = null;
             _downstreamConnectionName = null;
+            _currentSsid = null;
+            _startedAt = null;
+            _clientTracker.FlushHistory();
             SetState(HotspotState.Detenido);
             _log.Info("Hotspot detenido.");
         }
@@ -428,8 +468,32 @@ public sealed class HotspotEngine : IDisposable
             }
         }
 
-        return _clientTracker.Snapshot();
+        return _clientTracker.Snapshot(hotspotActive: _state == HotspotState.Activo);
     }
+
+    /// <summary>
+    /// Historial completo de clientes conocidos (clients.json), con los de
+    /// la sesión actual enriquecidos y marcados como conectados si procede.
+    /// Si el hotspot está activo, antes relee la tabla ARP como
+    /// <see cref="GetClients"/>.
+    /// </summary>
+    public IReadOnlyList<HotspotClient> GetClientHistory()
+    {
+        if (_state == HotspotState.Activo)
+            GetClients();
+        return _clientTracker.HistorySnapshot(
+            hotspotActive: _state == HotspotState.Activo);
+    }
+
+    /// <summary>
+    /// Renombra un cliente por MAC de forma persistente (nombre vacío o
+    /// null lo quita). Funciona esté o no conectado, e incluso antes de que
+    /// se conecte por primera vez. Lanza HotspotException
+    /// "InvalidMacAddress"/"InvalidClientName" si los datos no valen.
+    /// </summary>
+    public HotspotClient RenameClient(string macAddress, string? customName) =>
+        _clientTracker.Rename(
+            macAddress, customName, hotspotActive: _state == HotspotState.Activo);
 
     /// <summary>
     /// Detiene el hotspot si estaba en marcha (best-effort, con espera
@@ -443,6 +507,7 @@ public sealed class HotspotEngine : IDisposable
         _disposed = true;
 
         StopWatcher();
+        StopDhcpNameListener();
 
         bool stopped = true;
         if (_state is HotspotState.Activo or HotspotState.Arrancando
@@ -614,6 +679,7 @@ public sealed class HotspotEngine : IDisposable
     private async Task CleanupAfterFailedStartAsync()
     {
         StopWatcher();
+        StopDhcpNameListener();
 
         if (_icsActivation is not null)
         {
@@ -647,6 +713,9 @@ public sealed class HotspotEngine : IDisposable
 
         _upstreamConnectionName = null;
         _downstreamConnectionName = null;
+        _currentSsid = null;
+        _startedAt = null;
+        _clientTracker.FlushHistory();
     }
 
     /// <summary>
@@ -700,6 +769,102 @@ public sealed class HotspotEngine : IDisposable
         try { _stopWatcherCts?.Cancel(); }
         catch { /* best-effort */ }
         _stopWatcherCts = null;
+
+        try { _clientPollerCts?.Cancel(); }
+        catch { /* best-effort */ }
+        _clientPollerCts = null;
+    }
+
+    /// <summary>
+    /// Mientras el hotspot está activo, relee los clientes cada 5 s aunque
+    /// nadie pregunte: así ClientSeen salta en el servicio/CLI sin UI que
+    /// refresque, y el historial (última vez visto, sesiones) se mantiene
+    /// al día. GetClients ya es seguro desde varios hilos.
+    /// </summary>
+    private void StartClientPoller()
+    {
+        var cts = new CancellationTokenSource();
+        _clientPollerCts = cts;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), cts.Token)
+                        .ConfigureAwait(false);
+                    if (_state != HotspotState.Activo)
+                        return;
+                    GetClients();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Parada normal.
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Falló el refresco periódico de clientes.", ex);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Arranca la escucha pasiva DHCP para aprender el hostname (opción
+    /// 12) de los clientes al pedir IP, como hace Connectify con su DHCP
+    /// propio pero sin sustituir al de ICS. Best-effort: si no se puede
+    /// atar UDP 67, DhcpNameListener lo registra y el hotspot sigue.
+    /// Asume _gate adquirido.
+    /// </summary>
+    private void StartDhcpNameListener(IPAddress scope, string downstreamGuid)
+    {
+        StopDhcpNameListener();
+        var listener = new DhcpNameListener(
+            _log,
+            (mac, hostname) => _clientTracker.NoteName(
+                mac, hostname, overwriteExisting: true));
+        if (listener.Start(scope, ResolveInterfaceIndex(downstreamGuid)))
+            _dhcpNameListener = listener;
+        else
+            listener.Dispose();
+    }
+
+    private void StopDhcpNameListener()
+    {
+        try { _dhcpNameListener?.Stop(); }
+        catch { /* best-effort: parar el hotspot manda */ }
+        _dhcpNameListener = null;
+    }
+
+    /// <summary>
+    /// Índice IPv4 de la interfaz downstream a partir de su GUID de
+    /// conexión ICS, para que la escucha DHCP filtre por pktinfo lo que
+    /// entra por el adaptador virtual y no por el upstream. Null si no se
+    /// puede resolver (el oyente cae a filtrar por contenido).
+    /// </summary>
+    private int? ResolveInterfaceIndex(string connectionGuid)
+    {
+        try
+        {
+            string wanted = IcsManager.NormalizeGuid(connectionGuid);
+            foreach (NetworkInterface nic in
+                     NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (IcsManager.NormalizeGuid(nic.Id) != wanted)
+                    continue;
+                return nic.GetIPProperties().GetIPv4Properties()?.Index;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(
+                "No se pudo resolver el índice de la interfaz downstream " +
+                $"para la escucha DHCP ({ex.Message}); se filtrará por el " +
+                "contenido del paquete.");
+        }
+
+        return null;
     }
 
     private void OnWifiConnectionRequested(string name, string deviceId)
@@ -743,6 +908,10 @@ public sealed class HotspotEngine : IDisposable
         try
         {
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            // El servicio corre como LocalSystem: privilegio de sobra para
+            // ICS/AP aunque IsInRole no lo refleje en todos los tokens.
+            if (identity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true)
+                return true;
             return new WindowsPrincipal(identity)
                 .IsInRole(WindowsBuiltInRole.Administrator);
         }

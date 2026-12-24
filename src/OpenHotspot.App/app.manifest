@@ -1,21 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Open Hotspot — manifiesto de la aplicación (fase 1, temporal).
+  Open Hotspot — manifiesto de la aplicación (fase 2, bloque 2).
 
-  requestedExecutionLevel = requireAdministrator: en esta fase el motor
-  (OpenHotspot.Core) configura ICS y el adaptador Wi-Fi Direct desde el
-  propio proceso, y eso exige elevación en Windows.
-
-  Esto es temporal. El refinamiento previsto es mover el motor a un
-  servicio de Windows y hablar con él por IPC, de modo que esta interfaz
-  pueda ejecutarse como usuario normal, sin pedir admin al abrirla.
+  requestedExecutionLevel = asInvoker: la app ya NO pide administrador al
+  abrirse. El camino normal es controlar el servicio Windows OpenHotspot
+  por IPC (el servicio corre como LocalSystem y hace el trabajo elevado).
+  Si el servicio no está instalado o no responde, la app lo explica y
+  ofrece relanzarse elevada en «modo directo» (motor en el propio proceso,
+  como la fase 1), que es el único camino que necesita administrador.
 -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="OpenHotspot.App" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

@@ -9,10 +9,12 @@
     <Nullable>enable</Nullable>
     <AssemblyName>OpenHotspot</AssemblyName>
     <RootNamespace>OpenHotspot.App</RootNamespace>
-    <!-- Temporal (fase 1): la app pide elevación porque el motor configura
-         ICS/Wi-Fi Direct directamente. El refinamiento posterior es un
-         servicio de Windows + IPC, para que la interfaz corra sin admin.
-         Ver README.md de esta carpeta. -->
+    <Version>0.3.0</Version>
+    <InformationalVersion>0.3.0-fase2-bloque2</InformationalVersion>
+    <!-- Fase 2: la app corre sin administrador (asInvoker) y controla el
+         servicio Windows OpenHotspot por IPC. El modo directo elevado de
+         la fase 1 queda como fallback cuando no hay servicio: la propia
+         app se relanza con runas en modo directo. Ver README.md de esta carpeta. -->
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
