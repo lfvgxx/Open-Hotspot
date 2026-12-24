@@ -360,6 +360,10 @@ internal static class Program
                 Console.WriteLine(
                     "  sc.exe query OpenHotspotFilter   (debe existir y estar RUNNING)");
                 Console.WriteLine(
+                    "Si sc.exe start da ERROR 487, la firma paso y fallo la " +
+                    "inicializacion: revisa LastInitStage/LastInitStatus en " +
+                    "HKLM\\SYSTEM\\CurrentControlSet\\Services\\OpenHotspotFilter.");
+                Console.WriteLine(
                     "Guía completa: docs\\FASE3-DRIVER-V0.md. Recuerda: " +
                     "hace falta test-signing activado y reiniciar antes " +
                     "de instalar; el modo ICS actual no se toca.");

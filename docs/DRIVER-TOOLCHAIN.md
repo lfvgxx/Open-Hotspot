@@ -72,12 +72,13 @@ oficiales: `MediaConnectState`, `OidRequestHandler` y hermanos (no
 `OID…`), el OID interno de MAC sin `NdisAllocateOidRequest`/
 `NdisFreeOidRequest` (no existen en el WDK: pool propio no paginado,
 `Header.Size = NDIS_SIZEOF_OID_REQUEST_REVISION_1`, puntero en
-`SourceReserved` copiado por bytes) y el enlace con `wdmsec.lib`
-(`IoCreateDeviceSecure`). Comando usado:
+`SourceReserved` copiado por bytes) y, hasta la corrección 4 (ERROR 487), el enlace con `wdmsec.lib`
+(`IoCreateDeviceSecure`); desde entonces sin wdmsec y con entry
+`GsDriverEntry` (cookie /GS) en `build-driver.sh`. Comando usado:
 
 ```bash
 ~/workspace/tools/wdk-cross/bin/build-driver.sh \
-  driver/ohfilter/ohfilter.c ohfilter.sys wdmsec.lib
+  driver/ohfilter/ohfilter.c ohfilter.sys
 ```
 
 Resultado: PE32+ nativo x64, subsistema NT native, imports solo

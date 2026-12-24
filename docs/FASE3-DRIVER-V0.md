@@ -449,3 +449,33 @@ v0 pasa y se sigue con el NAT.
   `netcfg`, verificación y fotos de red. Idempotente, `-WhatIf`.
 - `scripts/driver/desinstalar-driver.ps1` — reversión completa;
   test-signing y certificado solo con switches explícitos.
+
+### Corrección 4 (2026-12-24, ERROR 487 con firma válida)
+
+Con la firma ya válida (`Get-AuthenticodeSignature` Valid, sin
+eventos CodeIntegrity 3004 nuevos), `sc start OpenHotspotFilter`
+devolvió ERROR 487 (ERROR_INVALID_ADDRESS) y el dispositivo no
+existía: el fallo ya no es de firma sino de carga/inicialización.
+Auditoría de `DriverEntry`: características NDIS correctas en código
+y en el binario (revisión 2, tamaño 224, NDIS 6.30, handlers
+completos, UniqueName/ServiceName coincidentes con el INF, enlaces
+Enabled en Wi-Fi/Ethernet). Sospechosos corregidos de una vez:
+`IoCreateDeviceSecure` de wdmsec.lib (kit 26100; escribe la clase
+del dispositivo en el registro) sustituido por `IoCreateDevice` +
+DACL explícita SYSTEM/Administradores vía `ZwSetSecurityObject`
+antes de crear el enlace simbólico; entry point `GsDriverEntry`
+(cookie /GS inicializada, como en el WDK) en vez de `DriverEntry`
+directo; `SetOptionsHandler` implementado; `Header.Size` con la
+macro de revisión. Además el driver registra su etapa de init en
+`HKLM\SYSTEM\CurrentControlSet\Services\OpenHotspotFilter`
+(`LastInitStage`: 1 entry, 2 device, 3 seguridad, 4 symlink,
+5 registro NDIS, 6 OK; `LastInitStatus`: NTSTATUS) y el instalador
+lo imprime distinguiendo 487 (init) de 577 (firma). Paquete:
+`.sys` 18 280 B SHA-256
+`828580a3c5e1bb67c337c652fbf8285a6feaebded67b945059e9154f76890bb4`,
+`.cat` 3 899 B SHA-256
+`95f1f93040ac38dc3dc70dda99e9ef2c38e6ea6a3d1bec283ba90d31c18fed03`,
+INF y certificados sin cambio. `osslsigncode verify` OK y catálogo
+verificado. Pendiente la carga real; un LWF con enlaces habilitados
+debe cargar al instalar/reiniciar sin `sc start` manual, y
+`ohfilterctl version` es la prueba.

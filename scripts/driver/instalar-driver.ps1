@@ -422,7 +422,25 @@ if ($servicio) {
     if ($servicio.Status -ne 'Running') {
         if ($PSCmdlet.ShouldProcess($servicio.Name, 'arrancar el servicio del driver')) {
             Write-Host '  Arrancando el servicio del driver...'
-            & sc.exe start $servicio.Name | Out-Null
+            $salidaStart = & sc.exe start $servicio.Name 2>&1
+            $codigoStart = $LASTEXITCODE
+            if ($codigoStart -ne 0) {
+                $salidaStart | ForEach-Object { Write-Host "    $_" }
+                if ($codigoStart -eq 487) {
+                    Write-Host '  ERROR 487 (ERROR_INVALID_ADDRESS): la firma ya paso;'
+                    Write-Host '  fallo la inicializacion del driver o su carga.'
+                } elseif ($codigoStart -eq 577) {
+                    Write-Host '  ERROR 577: firma/catalogo rechazado (test-signing,'
+                    Write-Host '  Secure Boot o paquete alterado tras firmar).'
+                }
+                # Etapa exacta de DriverEntry registrada por el driver.
+                try {
+                    $clave = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\OpenHotspotFilter' -ErrorAction Stop
+                    if ($null -ne $clave.LastInitStage) {
+                        Write-Host ("  LastInitStage={0} LastInitStatus=0x{1:X8} (1=entry 2=device 3=seguridad 4=symlink 5=registro NDIS 6=OK)" -f $clave.LastInitStage, $clave.LastInitStatus)
+                    }
+                } catch { }
+            }
             Start-Sleep -Seconds 2
             $servicio.Refresh()
             Write-Host ("  Servicio {0}: estado {1}" -f $servicio.Name, $servicio.Status)
