@@ -1,0 +1,42 @@
+name: build-driver
+
+# Compila ohfilter.sys y ohfilter-min.sys con MSVC + WDK reales.
+# Motivo: las imagenes del cross clang/lld dan ERROR 487 al cargar en
+# Windows 10 19045 (MiniOS) pese a firma valida; matriz min1..min6 6/6.
+# El artefacto sale SIN FIRMAR: la firma de prueba se hace en la VM con
+# osslsigncode y la cadena propia. Sin secretos en este workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "driver/ohfilter/**"
+      - "driver/ohfilter-min/**"
+      - "driver/tools/build-driver-msvc.ps1"
+      - ".github/workflows/build-driver.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar driver con MSVC + WDK (NuGet)
+        shell: pwsh
+        run: ./driver/tools/build-driver-msvc.ps1
+
+      - name: Resumen del artefacto
+        shell: pwsh
+        run: |
+          Get-ChildItem artifacts/driver-msvc |
+            ForEach-Object { "{0} {1} bytes SHA256 {2}" -f $_.Name, $_.Length,
+              (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ohfilter-msvc-unsigned
+          path: artifacts/driver-msvc/
+          if-no-files-found: error
