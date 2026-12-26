@@ -1,0 +1,77 @@
+---
+description: "Tareas de la fase 3: driver estable, NAT propio y UPnP"
+---
+
+# Tareas: Fase 3 — Driver estable, NAT propio y UPnP
+
+**Entrada**: `specs/001-driver-nat-upnp/spec.md` y `plan.md`
+**Organización**: por historia de usuario, en orden de dependencia.
+Cada tarea deja el sistema funcionando (ICS siempre disponible).
+
+## Fase A: Historia 1 — Driver v0 estable (P1) 🎯
+
+**Meta**: driver completo pass-through instalado sin BSOD en la PC de Leo.
+
+- [ ] T001 Descargar el artefacto de GitHub Actions (commit 5b26393),
+  firmar/empaquetar `ohfilter-min-oid` en la VM y verificar firma con
+  `osslsigncode verify`. *Aceptación*: paquete listo + bloque único de
+  comandos para Leo. *Depende de*: regreso de Leo a casa.
+- [ ] T002 Probar `min-oid` en la PC de Leo. *Aceptación*: servicio
+  RUNNING, `ohfilterctl version` responde, sin BSOD.
+- [ ] T003 Subir la escalera: `min-pnp` → `min-cancelsend` →
+  `min-directoid`, una variante por ciclo. *Aceptación*: cada una RUNNING
+  sin BSOD antes de la siguiente.
+- [ ] T004 Probar `nomac` y luego el driver completo con contadores.
+  *Aceptación*: RUNNING, contadores TX/RX avanzan con tráfico real, ICS
+  sigue funcionando con el driver instalado.
+- [ ] T005 Verificar desinstalación limpia y reinstalación.
+  *Aceptación*: sin residuos que bloqueen; documentar pasos exactos.
+- [ ] T006 Limpiar el comentario obsoleto (~línea 766 de ohfilter.c) y
+  revisar el drenaje de OIDs pendientes en Detach. *Aceptación*: revisión
+  offline registrada; sin cambio de comportamiento.
+
+**Checkpoint A**: driver v0 cerrado. Revisar con Leo antes de captura.
+
+## Fase B: Historia 2 — Captura/inyección + NAT propio (P1)
+
+**Meta**: clientes navegando por NAT propio en MiniOS, rollback a ICS.
+
+- [ ] T007 Diseñar el contrato captura/inyección (IOCTLs, formato de
+  paquete, colas acotadas, fail-open sin servicio). *Aceptación*:
+  contrato en `driver/ohfilter/` + espejo C#; revisión de seguridad.
+- [ ] T008 Implementar captura/inyección en el driver como variante nueva
+  de la escalera. *Aceptación*: paquetes llegan al servicio y vuelven sin
+  alterar el tráfico cuando el servicio no procesa (pass-through).
+- [ ] T009 Motor NAT en el servicio: tablas TCP/UDP/ICMP, puertos,
+  checksums, timeouts RFC 4787. *Aceptación*: tests sintéticos en VM
+  (como los 157 de DHCP/DNS) en verde.
+- [ ] T010 Conectar DHCP/DNS propios al modo red propia sobre el NAT nuevo
+  (sustituye la ruta WinNAT en MiniOS). *Aceptación*: cliente obtiene IP,
+  hostname visible, DNS resuelve.
+- [ ] T011 Prueba real en la PC de Leo: teléfono navegando en modo red
+  propia + vuelta a ICS. *Aceptación*: SC-002 y SC-004 de la spec.
+
+**Checkpoint B**: NAT propio verificado. Revisar con Leo antes de UPnP.
+
+## Fase C: Historia 3 — UPnP IGD y NAT abierta (P1)
+
+**Meta**: la Xbox de Leo reporta NAT abierta.
+
+- [ ] T012 SSDP + descripción IGD solo en la interfaz del hotspot.
+  *Aceptación*: la Xbox descubre el gateway; nada se anuncia en upstream.
+- [ ] T013 AddPortMapping/DeletePortMapping/GetExternalIPAddress con las
+  reglas de seguridad de `docs/SEGURIDAD.md` (solo mapeos para sí mismo,
+  leases, sin puertos del host). *Aceptación*: tests sintéticos + rechazo
+  de mapeos abusivos.
+- [ ] T014 Prueba real con la Xbox de Leo. *Aceptación*: SC-003, «Tipo de
+  NAT: Abierta» y multijugador funcionando.
+
+**Checkpoint C**: fase 3 cerrada. Siguiente: control por cliente (fase 4).
+
+## Notas
+
+- [P] = paralelizable; aquí casi todo es secuencial por la escalera del
+  driver y porque Leo prueba en su única PC.
+- Ninguna tarea toca la UI más allá del selector de modo existente.
+- Cada instalación en la PC de Leo sigue la constitución VI: verificación
+  offline previa, riesgo declarado, recuperación documentada.

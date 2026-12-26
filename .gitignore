@@ -33,3 +33,6 @@ Desktop.ini
 # Scripts entregados como texto para renombrar en el PC de Leo
 # (build.ps1.txt, scripts/*.ps1.txt): no versionar la copia .txt
 *.ps1.txt
+
+# Graphify (salida de trabajo; el grafo versionado va en docs/graphify/)
+graphify-out/
