@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 
 $paquetes = @(
-    @{ Zip = 'ohfilter-full-package.zip';     Sha256 = '9349f860ca04d92a58c24178ea9f74de45a41f1d187af8539e0a25add328b7c3' }
+    @{ Zip = 'ohfilter-full-package.zip';     Sha256 = '5990ec0e33d2fa906fc6b6a135df97c69eb9bb23f542f1e6d8f6395f98976632' }
 )
 
 $aqui = $PSScriptRoot
@@ -40,5 +40,5 @@ foreach ($p in $paquetes) {
 }
 
 Write-Host ''
-Write-Host 'Paquete listo en driver\packages\listos\package-full (driver 0.2 con captura).'
+Write-Host 'Paquete listo en driver\packages\listos\package-full (driver 0.3 con captura e inyeccion).'
 Write-Host 'Ver driver\packages\README.md (aviso de riesgo incluido).'
