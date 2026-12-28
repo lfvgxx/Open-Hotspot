@@ -57,6 +57,7 @@ internal sealed class FilterDevice : IDisposable
     private const int ErrorInvalidParameter = 87;
     private const int ErrorInsufficientBuffer = 122;
     private const int ErrorMoreData = 234;
+    private const int ErrorNotFound = 1168; // STATUS_NOT_FOUND
 
     private readonly SafeFileHandle _handle;
 
@@ -116,6 +117,24 @@ internal sealed class FilterDevice : IDisposable
             Contract.IoctlSetCapture,
             Contract.NewCaptureConfigBuffer(enabled), buffer);
         return CaptureStatus.ParseHeader(buffer, returned, "SET_CAPTURE");
+    }
+
+    /// <summary>
+    /// Inyecta una trama Ethernet completa por el adaptador indicado:
+    /// hacia la red (InjectDirDown) o hacia la pila local
+    /// (InjectDirUp). Solo a petición explícita; el driver no
+    /// inyecta nada por su cuenta.
+    /// </summary>
+    public InjectStatus Inject(
+        uint direction, uint ifIndex, ulong netLuid, byte[] frame)
+    {
+        var buffer = new byte[Contract.InjectStatusStructSize];
+        int returned = IoControl(
+            Contract.IoctlInject,
+            Contract.NewInjectRequestBuffer(
+                direction, ifIndex, netLuid, frame),
+            buffer);
+        return InjectStatus.Parse(buffer, returned);
     }
 
     /// <summary>Drena la cola de captura (registros completos).</summary>
@@ -189,6 +208,7 @@ internal sealed class FilterDevice : IDisposable
             Contract.IoctlResetCounters => "RESET_COUNTERS",
             Contract.IoctlSetCapture => "SET_CAPTURE",
             Contract.IoctlReadCapture => "READ_CAPTURE",
+            Contract.IoctlInject => "INJECT",
             _ => $"0x{ioctl:X8}",
         };
 
@@ -206,6 +226,11 @@ internal sealed class FilterDevice : IDisposable
                 $"el driver pide un buffer mayor en {name} " +
                 $"(error Win32 {error}); probablemente es de otra " +
                 "versión del protocolo.", error),
+            ErrorNotFound => new FilterException(
+                FilterErrorKind.Win32,
+                $"el driver no encontró el adaptador destino en {name} " +
+                $"(error Win32 {error}); comprueba el IfIndex con " +
+                "«counters».", error),
             ErrorInvalidParameter => new FilterException(
                 FilterErrorKind.Incompatible,
                 $"el driver rechazó los parámetros de {name} " +

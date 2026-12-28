@@ -2,9 +2,10 @@
 
 Herramienta de consola en modo usuario para probar el driver NDIS
 propio `ohfilter.sys` (fase 3, *pass-through* + captura opcional
-apagada por defecto: el driver cuenta paquetes/bytes por adaptador
-y, solo si se lo pides, copia paquetes a una cola; nunca modifica
-el tráfico y aún no hace NAT). Habla con el dispositivo de control `\\.\OpenHotspotFilter`
+apagada por defecto + inyección a petición explícita: el driver
+cuenta paquetes/bytes por adaptador y, solo si se lo pides, copia
+paquetes a una cola o inyecta una trama; nunca modifica el tráfico
+ajeno y aún no hace NAT). Habla con el dispositivo de control `\\.\OpenHotspotFilter`
 por P/Invoke a `CreateFile`/`DeviceIoControl`, sin paquetes NuGet.
 
 ```powershell
@@ -15,6 +16,8 @@ por P/Invoke a `CreateFile`/`DeviceIoControl`, sin paquetes NuGet.
 .\ohfilterctl.exe reset
 .\ohfilterctl.exe capture                     # captura 10 s, máx. 200 paquetes
 .\ohfilterctl.exe capture --seconds 15 --max 100
+.\ohfilterctl.exe inject-test                 # inyecta ARP + 0x88B5 y se verifica
+.\ohfilterctl.exe inject-test --if 14 --arp-target 192.168.137.1
 ```
 
 - `version`: versión del driver, versión del protocolo IOCTL y modo.
@@ -23,12 +26,19 @@ por P/Invoke a `CreateFile`/`DeviceIoControl`, sin paquetes NuGet.
   cada N segundos y añade tasas TX/s y RX/s.
 - `reset`: pone a cero los contadores de todos los adaptadores (v0 no
   tiene reset por adaptador) y muestra la tabla resultante.
-- `capture`: enciende la captura del driver 0.2, imprime un resumen
+- `capture`: enciende la captura del driver 0.2+, imprime un resumen
   por paquete (dirección, adaptador, MACs, IP, TCP/UDP/ICMP/ARP) y
   apaga al terminar (tiempo, `--max` o Ctrl+C). Genera tráfico
   mientras captura. Al final muestra capturados/descartados/
   truncados del driver. Si el proceso muere sin apagar, el driver
   apaga la captura solo al cerrarse el último handle.
+- `inject-test`: inyecta dos tramas inocuas con el driver 0.3+ (ARP
+  broadcast tipo probe hacia la red y ethertype experimental 0x88B5
+  hacia la pila local) en el primer adaptador activo con enlace, o
+  en el de `--if N`, y se verifica a sí mismo encendiendo la captura
+  antes de inyectar. `--arp-target A.B.C.D` pregunta por una IP
+  concreta. No lo corras a la vez que un `capture` en otra ventana:
+  apaga la captura al terminar.
 
 Errores accionables en español: driver no instalado/no cargado (con
 los comandos para comprobar e instalar), acceso denegado (falta

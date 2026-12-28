@@ -14,8 +14,11 @@
  * sorpresas):
  *
  *  - Las estructuras de control tienen tamaño fijo, sin punteros.
- *    La única respuesta de tamaño variable es READ_CAPTURE (cabecera
- *    fija + registros completos, acotada a OHFILTER_CAPTURE_MAX_READ).
+ *    Las únicas partes variables son la respuesta de READ_CAPTURE
+ *    (cabecera fija + registros completos, acotada a
+ *    OHFILTER_CAPTURE_MAX_READ) y la trama que sigue a la cabecera
+ *    fija de INJECT (una trama por llamada, acotada a
+ *    OHFILTER_INJECT_MAX_FRAME).
  *    Los tamaños se comprueban con aserciones al final de la cabecera.
  *  - Toda petición lleva Size (tamaño exacto de la estructura de
  *    entrada) y Version (versión del protocolo). El driver rechaza
@@ -55,14 +58,17 @@ extern "C" {
 #define OHFILTER_PROTOCOL_VERSION   1u
 
 /* Versión del driver (informativa, devuelta por GET_VERSION).
- * 0.2 = v0 pass-through + captura opcional (apagada por defecto). */
+ * 0.2 = v0 pass-through + captura opcional (apagada por defecto).
+ * 0.3 = 0.2 + inyección de una trama por IOCTL (solo a petición
+ * explícita de un administrador/SYSTEM; nada se inyecta solo). */
 #define OHFILTER_DRIVER_MAJOR       0u
-#define OHFILTER_DRIVER_MINOR       2u
+#define OHFILTER_DRIVER_MINOR       3u
 
 /* Capacidades (OHFILTER_VERSION_INFO.Features). Aditivas dentro del
  * protocolo v1: un cliente viejo ignora el campo y un driver viejo
  * responde STATUS_INVALID_DEVICE_REQUEST a los IOCTL nuevos. */
 #define OHFILTER_FEATURE_CAPTURE    0x00000001u
+#define OHFILTER_FEATURE_INJECT     0x00000002u
 
 /* Máximo de adaptadores devueltos en una sola llamada GET_COUNTERS.
  * Si hay más módulos adjuntos, AdapterCount vale este máximo,
@@ -116,13 +122,15 @@ extern "C" {
     CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define OHFILTER_IOCTL_RESET_COUNTERS \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-/* Captura (fase B, escalón 1): activar/desactivar y leer la cola.
- * La inyección es el escalón siguiente; su función 0x805 queda
- * reservada en docs/CAPTURA-INYECCION.md y aún no se define aquí. */
+/* Captura (fase B, escalón 1): activar/desactivar y leer la cola. */
 #define OHFILTER_IOCTL_SET_CAPTURE \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define OHFILTER_IOCTL_READ_CAPTURE \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
+/* Inyección (fase B, escalón 2): una trama Ethernet completa por
+ * llamada, hacia la red (abajo) o hacia la pila local (arriba). */
+#define OHFILTER_IOCTL_INJECT \
+    CTL_CODE(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 /* ------------------------------------------------------------------ */
 /* Estados de un módulo de filtro (reflejan la máquina de estados     */
@@ -290,6 +298,71 @@ typedef struct _OHFILTER_CAPTURE_RECORD {
 } OHFILTER_CAPTURE_RECORD;
 
 /* ------------------------------------------------------------------ */
+/* Inyección de paquetes (user-mode -> driver)                         */
+/*                                                                     */
+/* Diseño completo en docs/CAPTURA-INYECCION.md. Resumen normativo:   */
+/*  - Una trama Ethernet completa por llamada (cabecera L2 incluida,  */
+/*    sin FCS), entre OHFILTER_INJECT_MIN_FRAME y                     */
+/*    OHFILTER_INJECT_MAX_FRAME bytes. Sin jumbo en este escalón.     */
+/*  - Dirección DOWN: el driver la envía hacia la red por el          */
+/*    adaptador indicado (como si la hubiera originado un protocolo   */
+/*    local). Dirección UP: la indica hacia la pila local (como si    */
+/*    acabara de llegar de la red).                                   */
+/*  - El adaptador se identifica por IfIndex y/o NetLuid (al menos    */
+/*    uno distinto de cero; si van los dos, deben casar con el mismo  */
+/*    adaptador). Debe existir y estar Running: si está pausado o     */
+/*    desadjuntado, la llamada falla y no se encola nada para luego.  */
+/*  - Nada se inyecta sin este IOCTL explícito (ACL SYSTEM/           */
+/*    administradores del dispositivo). El driver copia la trama a    */
+/*    memoria propia; nunca retiene buffers de user-mode.             */
+/*  - Las tramas inyectadas cuentan en los contadores TX/RX del       */
+/*    adaptador y, si la captura está encendida, se copian a la cola  */
+/*    como el tráfico ajeno (así inject-test se verifica a sí mismo). */
+/* ------------------------------------------------------------------ */
+
+#define OHFILTER_INJECT_MIN_FRAME   14u   /* cabecera Ethernet */
+#define OHFILTER_INJECT_MAX_FRAME   2048u /* sin jumbo en este escalón */
+
+#define OHFILTER_INJECT_DIR_DOWN    0u  /* hacia la red (TX) */
+#define OHFILTER_INJECT_DIR_UP      1u  /* hacia la pila local (RX) */
+
+/* Entrada de OHFILTER_IOCTL_INJECT: cabecera fija + FrameLength
+ * bytes de trama pegados. Size es el tamaño TOTAL de la entrada
+ * (sizeof(OHFILTER_INJECT_REQUEST) + FrameLength) y debe coincidir
+ * exactamente con el tamaño de buffer que declara el I/O manager.
+ * Flags y Reserved deben ser 0. */
+typedef struct _OHFILTER_INJECT_REQUEST {
+    UINT32 Size;            /* total: cabecera + trama */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Direction;       /* OHFILTER_INJECT_DIR_* */
+    UINT32 IfIndex;         /* adaptador destino (0 = usar NetLuid) */
+    UINT64 NetLuid;         /* adaptador destino (0 = usar IfIndex) */
+    UINT32 FrameLength;     /* bytes de trama que siguen */
+    UINT32 Flags;           /* debe ser 0 */
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Reserved1;       /* debe ser 0 */
+    /* UCHAR Frame[FrameLength]; */
+} OHFILTER_INJECT_REQUEST;
+
+/* Salida de OHFILTER_IOCTL_INJECT. Injected/Failed son los totales
+ * acumulativos del adaptador destino desde que se adjuntó (no se
+ * resetean con RESET_COUNTERS, que solo toca TX/RX): Injected cuenta
+ * tramas entregadas a NDIS; Failed, peticiones rechazadas para ese
+ * adaptador (pausado, sin recursos) y envíos hacia abajo que el
+ * miniport completó con error. */
+typedef struct _OHFILTER_INJECT_STATUS {
+    UINT32 Size;            /* sizeof(OHFILTER_INJECT_STATUS) */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Direction;       /* eco de la petición */
+    UINT32 IfIndex;         /* adaptador que inyectó */
+    UINT64 NetLuid;         /* adaptador que inyectó */
+    UINT64 Injected;        /* total entregadas a NDIS */
+    UINT64 Failed;          /* total rechazadas/completadas con error */
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Reserved1;       /* debe ser 0 */
+} OHFILTER_INJECT_STATUS;
+
+/* ------------------------------------------------------------------ */
 /* Aserciones de tamaño en tiempo de compilación                       */
 /*                                                                     */
 /* Si alguna salta, la estructura cambió y hay que subir la versión   */
@@ -310,6 +383,8 @@ OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_COUNTERS) == 10520, counters_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_CONFIG) == 24, capture_config_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_STATUS) == 56, capture_status_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_RECORD) == 48, capture_record_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_INJECT_REQUEST) == 40, inject_request_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_INJECT_STATUS) == 48, inject_status_size);
 
 #ifdef __cplusplus
 }

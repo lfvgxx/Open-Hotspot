@@ -1,7 +1,8 @@
 /*
  * ohfilter.c - ohfilter.sys: filtro ligero NDIS 6.30 (LWF) de
- * Open Hotspot, versión 0.2 (pass-through con contadores y captura
- * opcional apagada por defecto).
+ * Open Hotspot, versión 0.3 (pass-through con contadores, captura
+ * opcional apagada por defecto e inyección de una trama por IOCTL
+ * solo a petición explícita de un administrador/SYSTEM).
  *
  * Licencia: MIT. Copyright (c) 2026 Proyecto Open Hotspot.
  *
@@ -24,14 +25,22 @@
  *    defecto; si el servicio la activa por IOCTL, copia cada
  *    NET_BUFFER a una cola global acotada (descarte contado si se
  *    llena) y el original sigue su camino intacto. Contrato y
- *    diseño de la futura inyección: docs/CAPTURA-INYECCION.md.
+ *    diseño de captura/inyección: docs/CAPTURA-INYECCION.md.
+ *  - Inyección (escalón 2 de la fase B): un IOCTL explícito entrega
+ *    una trama Ethernet completa y el driver la envía hacia la red
+ *    o la indica hacia la pila local por el adaptador indicado,
+ *    desde un pool NBL propio creado perezosamente en el primer
+ *    inject (el camino de instalación/attach no cambia). Nada se
+ *    inyecta sin ese IOCTL; sin servicio, el driver sigue siendo
+ *    pass-through + captura apagada.
  *  - Expone un dispositivo de control con IOCTLs versionados para
- *    que el servicio lea contadores y drene la cola de captura.
- *  - NO hace NAT, NO modifica paquetes, NO inyecta tráfico, NO
- *    descarta nada en estado Running. La v0 validó attach/detach/
- *    pause, firma de prueba e instalación sin riesgo para la red
- *    (en particular, sin interferir con ICS); la captura es el
- *    primer paso hacia el NAT propio en user-mode.
+ *    que el servicio lea contadores, drene la cola de captura e
+ *    inyecte tramas.
+ *  - NO hace NAT, NO modifica paquetes ajenos, NO descarta nada en
+ *    estado Running. La v0 validó attach/detach/pause, firma de
+ *    prueba e instalación sin riesgo para la red (en particular,
+ *    sin interferir con ICS); captura e inyección son los pasos
+ *    hacia el NAT propio en user-mode.
  *
  * Decisiones de diseño que conviene conocer antes de tocar esto:
  *
@@ -160,6 +169,20 @@ typedef struct _OHF_ADAPTER {
     volatile LONG MacValid;         /* 1 tras escribir MacAddress */
     volatile LONG MacQueryQueued;   /* evita work items duplicados */
     UCHAR MacAddress[6];
+
+    /* Inyección: pool NBL propio creado perezosamente en el primer
+     * IOCTL INJECT (NULL hasta entonces; el camino de instalación y
+     * attach no lo toca) y protegido por InjectLock en su creación.
+     * Se libera en Detach tras el rundown: Pause ya drenó las
+     * inyecciones en vuelo (cuentan como pendientes igual que el
+     * tráfico ajeno), así que ningún NBL del pool sigue vivo. Los
+     * NBLs propios se distinguen en SendComplete/Return por
+     * NdisGetPoolFromNetBufferList, nunca por constantes en campos
+     * reservados. */
+    NDIS_HANDLE InjectPool;
+    KSPIN_LOCK InjectLock;
+    volatile LONG64 InjectedPackets;
+    volatile LONG64 InjectFailed;
 
     /* Petición OID interna en vuelo, o NULL. Solo se accede con
      * operaciones interlocked de puntero: es el mecanismo que
@@ -294,6 +317,9 @@ static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
 static VOID OhfCaptureChain(OHF_ADAPTER *Adapter,
                             PNET_BUFFER_LIST Chain, UINT32 Direction);
 static VOID OhfCaptureDisableAndFree(VOID);
+static BOOLEAN OhfIsInjectedNbl(OHF_ADAPTER *Adapter,
+                                PNET_BUFFER_LIST Nbl);
+static VOID OhfFreeInjectedNbl(PNET_BUFFER_LIST Nbl);
 static VOID OhfQueueMacQuery(OHF_ADAPTER *Adapter);
 static VOID OhfMacWorkRoutine(PDEVICE_OBJECT DeviceObject, PVOID Context);
 static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter);
@@ -560,6 +586,143 @@ static VOID OhfCaptureDisableAndFree(VOID)
 }
 
 /* ------------------------------------------------------------------ */
+/* Inyección de paquetes (user-mode -> driver)                         */
+/*                                                                     */
+/* Invariantes de seguridad:                                           */
+/*  - Solo por IOCTL explícito tras la ACL SYSTEM/administradores.    */
+/*    Ningún camino automático (attach, restart, captura, tráfico     */
+/*    ajeno) inyecta nada: sin servicio, pass-through intacto.        */
+/*  - Una trama por llamada, copiada a memoria propia no paginada     */
+/*    con su MDL y un NBL del pool propio del adaptador (creado       */
+/*    perezosamente en el primer inject, a PASSIVE_LEVEL en el        */
+/*    IOCTL: el camino de instalación/attach no cambia). Nunca se     */
+/*    retienen buffers de user-mode.                                  */
+/*  - Los NBLs propios se distinguen en SendComplete/Return por       */
+/*    NdisGetPoolFromNetBufferList == InjectPool del adaptador,       */
+/*    nunca por constantes en campos reservados que un protocolo o    */
+/*    miniport pudiera colisionar. Las cadenas de compleción pueden   */
+/*    mezclar NBLs propios y ajenos: se separan uno a uno, los        */
+/*    ajenos siguen su camino exacto de la v0 y los propios se        */
+/*    liberan aquí (NBL + MDL + buffer + contexto).                   */
+/*  - Una inyección en vuelo cuenta como pendiente de Pause igual     */
+/*    que el tráfico ajeno (OutstandingSends/Receives, con el mismo   */
+/*    orden anti-carrera incremento->lectura de State): Pause no se   */
+/*    completa con inyecciones en vuelo y Detach libera el pool tras  */
+/*    el rundown, sin NBLs vivos. Inyectar en un adaptador no         */
+/*    Running falla limpio y no encola nada para después.             */
+/*  - La trama inyectada cuenta en TX/RX y se copia a la captura si   */
+/*    está encendida, igual que el tráfico ajeno: así el servicio     */
+/*    (y ohfilterctl inject-test) puede verificar lo que inyectó.     */
+/*    Ojo: inyectar hacia arriba una trama que el servicio luego      */
+/*    capture y reinyecte sería un bucle del servicio, no del         */
+/*    driver; el NAT deberá clasificar por dirección/origen.          */
+/* ------------------------------------------------------------------ */
+
+/* Contexto de una inyección en vuelo. Su puntero viaja en el área de
+ * contexto del NBL (16 B reservados al asignarlo). Lo
+ * libera quien completa/devuelve el NBL (SendComplete hacia abajo,
+ * Return hacia arriba), o el propio IOCTL si la inyección se
+ * rechaza antes de entregar el NBL a NDIS. No guarda puntero al
+ * adaptador: la compleción lo recibe como FilterModuleContext y la
+ * vida del adaptador la garantizan Pause (drena pendientes) y el
+ * rundown de Detach. */
+typedef struct _OHF_INJECT_CONTEXT {
+    PVOID Buffer;       /* trama copiada, pool no paginado propio */
+    PMDL Mdl;           /* MDL sobre Buffer */
+    ULONG Length;       /* bytes de trama */
+    UINT32 Direction;   /* OHFILTER_INJECT_DIR_* */
+} OHF_INJECT_CONTEXT;
+
+static BOOLEAN OhfIsInjectedNbl(OHF_ADAPTER *Adapter,
+                                PNET_BUFFER_LIST Nbl)
+{
+    NDIS_HANDLE Pool = (NDIS_HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&Adapter->InjectPool, NULL, NULL);
+
+    /* Sin pool creado no puede existir ningún NBL propio. */
+    return Pool != NULL &&
+           NdisGetPoolFromNetBufferList(Nbl) == Pool;
+}
+
+/* Libera un NBL propio y todo lo suyo. Seguro a DISPATCH_LEVEL
+ * (compleciones) y a PASSIVE_LEVEL (rechazo en el IOCTL). */
+static VOID OhfFreeInjectedNbl(PNET_BUFFER_LIST Nbl)
+{
+    OHF_INJECT_CONTEXT *Context = NULL;
+
+    RtlCopyMemory(&Context, NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl),
+                  sizeof(Context));
+    /* Primero el NBL (libera también su NET_BUFFER, asignado por el
+     * pool con fAllocateNetBuffer); después MDL, buffer y contexto,
+     * que son nuestros y NDIS no los toca. */
+    NdisFreeNetBufferList(Nbl);
+    if (Context != NULL) {
+        if (Context->Mdl != NULL) {
+            NdisFreeMdl(Context->Mdl);
+        }
+        if (Context->Buffer != NULL) {
+            ExFreePoolWithTag(Context->Buffer, OHF_POOL_TAG);
+        }
+        ExFreePoolWithTag(Context, OHF_POOL_TAG);
+    }
+}
+
+/* Crea el pool NBL propio del adaptador si aún no existe. Solo
+ * PASSIVE_LEVEL (IOCTL INJECT, con referencia al adaptador tomada:
+ * Detach esperará el rundown antes de liberar adaptador y pool).
+ * La asignación se hace fuera del spinlock; si dos IOCTLs compiten,
+ * el perdedor libera su pool y usa el del ganador. */
+static NDIS_HANDLE OhfInjectEnsurePool(OHF_ADAPTER *Adapter)
+{
+    NET_BUFFER_LIST_POOL_PARAMETERS Parameters;
+    NDIS_HANDLE Pool;
+    NDIS_HANDLE Existing;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&Adapter->InjectLock, &OldIrql);
+    Pool = Adapter->InjectPool;
+    KeReleaseSpinLock(&Adapter->InjectLock, OldIrql);
+    if (Pool != NULL) {
+        return Pool;
+    }
+
+    RtlZeroMemory(&Parameters, sizeof(Parameters));
+    Parameters.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    Parameters.Header.Revision =
+        NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    Parameters.Header.Size =
+        NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    Parameters.ProtocolId = 0; /* sin protocolo: somos un filtro */
+    Parameters.fAllocateNetBuffer = TRUE;
+    /* Contexto por NBL al asignar (16 B: múltiplo de
+     * MEMORY_ALLOCATION_ALIGNMENT, como exige la documentación de
+     * NdisAllocateNetBufferAndNetBufferList; guardamos un puntero). */
+    Parameters.ContextSize = 0;
+    Parameters.PoolTag = OHF_POOL_TAG;
+    Parameters.DataSize = 0; /* la trama va en MDL propio, no en el pool */
+
+    Pool = NdisAllocateNetBufferListPool(Adapter->FilterHandle,
+                                         &Parameters);
+    if (Pool == NULL) {
+        return NULL;
+    }
+
+    KeAcquireSpinLock(&Adapter->InjectLock, &OldIrql);
+    Existing = Adapter->InjectPool;
+    if (Existing == NULL) {
+        Adapter->InjectPool = Pool;
+        Existing = Pool;
+        Pool = NULL;
+    }
+    KeReleaseSpinLock(&Adapter->InjectLock, OldIrql);
+
+    if (Pool != NULL) {
+        NdisFreeNetBufferListPool(Pool); /* perdimos la carrera */
+    }
+    return Existing;
+}
+
+/* ------------------------------------------------------------------ */
 /* Máquina de estados NDIS: Attach / Restart / Pause / Detach          */
 /*                                                                     */
 /* Transiciones que garantiza NDIS (documentación pública):           */
@@ -606,6 +769,7 @@ static NDIS_STATUS OhfAttach(NDIS_HANDLE NdisFilterHandle,
     Adapter->RefCount = 1;                  /* referencia del módulo */
     KeInitializeEvent(&Adapter->RundownEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Adapter->PauseEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&Adapter->InjectLock);
 
     OhfCopyName(Adapter->Name, OHFILTER_NAME_CHARS,
                 AttachParameters->BaseMiniportName);
@@ -683,6 +847,13 @@ static VOID OhfDetach(NDIS_HANDLE FilterModuleContext)
     if (!OhfDereferenceAdapter(Adapter)) {
         KeWaitForSingleObject(&Adapter->RundownEvent, Executive,
                               KernelMode, FALSE, NULL);
+    }
+    /* Tras el rundown nadie más puede inyectar en este adaptador y
+     * Pause ya drenó las inyecciones en vuelo: el pool propio (si
+     * se llegó a crear) no tiene NBLs vivos y se puede liberar. */
+    if (Adapter->InjectPool != NULL) {
+        NdisFreeNetBufferListPool(Adapter->InjectPool);
+        Adapter->InjectPool = NULL;
     }
     ExFreePoolWithTag(Adapter, OHF_POOL_TAG);
 }
@@ -804,19 +975,44 @@ static VOID OhfSendNetBufferListsComplete(NDIS_HANDLE FilterModuleContext,
                                           ULONG SendCompleteFlags)
 {
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
+    PNET_BUFFER_LIST ForeignHead = NULL;
+    PNET_BUFFER_LIST *ForeignTail = &ForeignHead;
     ULONG ChainCount = 0;
 
     if (NetBufferLists == NULL) {
         return;
     }
-    OhfCountChain(NetBufferLists, &ChainCount, NULL, NULL);
+
+    /* Separar propios de ajenos: la cadena puede mezclar envíos de
+     * protocolo con inyecciones nuestras hacia abajo. Los ajenos se
+     * completan hacia arriba tal cual (camino v0); los propios se
+     * liberan aquí y nunca suben a los protocolos, que no los
+     * originaron. */
+    while (NetBufferLists != NULL) {
+        PNET_BUFFER_LIST Nbl = NetBufferLists;
+        NetBufferLists = NET_BUFFER_LIST_NEXT_NBL(Nbl);
+        NET_BUFFER_LIST_NEXT_NBL(Nbl) = NULL;
+        ChainCount++;
+
+        if (OhfIsInjectedNbl(Adapter, Nbl)) {
+            if (NET_BUFFER_LIST_STATUS(Nbl) != NDIS_STATUS_SUCCESS) {
+                InterlockedIncrement64(&Adapter->InjectFailed);
+            }
+            OhfFreeInjectedNbl(Nbl);
+        } else {
+            *ForeignTail = Nbl;
+            ForeignTail = &NET_BUFFER_LIST_NEXT_NBL(Nbl);
+        }
+    }
 
     /* Primero pasar hacia arriba, después descontar: si descontáramos
      * y completáramos un Pause antes de pasar la compleción, NDIS
      * podría avanzar a Detach mientras este handler aún usa el
      * contexto. */
-    NdisFSendNetBufferListsComplete(Adapter->FilterHandle,
-                                    NetBufferLists, SendCompleteFlags);
+    if (ForeignHead != NULL) {
+        NdisFSendNetBufferListsComplete(Adapter->FilterHandle,
+                                        ForeignHead, SendCompleteFlags);
+    }
     InterlockedAdd(&Adapter->OutstandingSends, -(LONG)ChainCount);
     OhfMaybeCompletePause(Adapter);
 }
@@ -901,17 +1097,39 @@ static VOID OhfReturnNetBufferLists(NDIS_HANDLE FilterModuleContext,
                                     ULONG ReturnFlags)
 {
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
+    PNET_BUFFER_LIST ForeignHead = NULL;
+    PNET_BUFFER_LIST *ForeignTail = &ForeignHead;
     ULONG ChainCount = 0;
 
     if (NetBufferLists == NULL) {
         return;
     }
-    OhfCountChain(NetBufferLists, &ChainCount, NULL, NULL);
+
+    /* Separar propios de ajenos, igual que en SendComplete: los
+     * ajenos vuelven al miniport tal cual (camino v0); los propios
+     * son indicaciones nuestras hacia arriba que los protocolos ya
+     * soltaron, y se liberan aquí en vez de devolverlos a un
+     * miniport que nunca los originó. */
+    while (NetBufferLists != NULL) {
+        PNET_BUFFER_LIST Nbl = NetBufferLists;
+        NetBufferLists = NET_BUFFER_LIST_NEXT_NBL(Nbl);
+        NET_BUFFER_LIST_NEXT_NBL(Nbl) = NULL;
+        ChainCount++;
+
+        if (OhfIsInjectedNbl(Adapter, Nbl)) {
+            OhfFreeInjectedNbl(Nbl);
+        } else {
+            *ForeignTail = Nbl;
+            ForeignTail = &NET_BUFFER_LIST_NEXT_NBL(Nbl);
+        }
+    }
 
     /* Mismo orden que en SendComplete: primero devolver hacia abajo,
      * después descontar y quizá completar el Pause. */
-    NdisFReturnNetBufferLists(Adapter->FilterHandle, NetBufferLists,
-                              ReturnFlags);
+    if (ForeignHead != NULL) {
+        NdisFReturnNetBufferLists(Adapter->FilterHandle, ForeignHead,
+                                  ReturnFlags);
+    }
     InterlockedAdd(&Adapter->OutstandingReceives, -(LONG)ChainCount);
     OhfMaybeCompletePause(Adapter);
 }
@@ -1418,7 +1636,7 @@ static NTSTATUS OhfIoctlGetVersion(PVOID SystemBuffer,
     Info->DriverMajor = OHFILTER_DRIVER_MAJOR;
     Info->DriverMinor = OHFILTER_DRIVER_MINOR;
     Info->MaxAdapters = OHFILTER_MAX_ADAPTERS;
-    Info->Features = OHFILTER_FEATURE_CAPTURE;
+    Info->Features = OHFILTER_FEATURE_CAPTURE | OHFILTER_FEATURE_INJECT;
     *Information = sizeof(OHFILTER_VERSION_INFO);
     return STATUS_SUCCESS;
 }
@@ -1686,6 +1904,204 @@ static NTSTATUS OhfIoctlReadCapture(PVOID SystemBuffer,
     return STATUS_SUCCESS;
 }
 
+
+/* Busca un adaptador por IfIndex y/o NetLuid y devuelve una
+ * referencia tomada, o NULL si no existe. Al menos uno de los dos
+ * debe ser distinto de cero (validado por el llamante); si van los
+ * dos, deben casar con el mismo adaptador. */
+static OHF_ADAPTER *OhfFindAdapter(UINT32 IfIndex, UINT64 NetLuid)
+{
+    OHF_ADAPTER *Found = NULL;
+    PLIST_ENTRY Entry;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&g_Ohf.AdapterListLock, &OldIrql);
+    for (Entry = g_Ohf.AdapterList.Flink;
+         Entry != &g_Ohf.AdapterList;
+         Entry = Entry->Flink) {
+        OHF_ADAPTER *Adapter =
+            CONTAINING_RECORD(Entry, OHF_ADAPTER, Link);
+        if ((IfIndex == 0 || Adapter->IfIndex == IfIndex) &&
+            (NetLuid == 0 || Adapter->NetLuid == NetLuid)) {
+            OhfReferenceAdapter(Adapter);
+            Found = Adapter;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_Ohf.AdapterListLock, OldIrql);
+    return Found;
+}
+
+/* IOCTL INJECT: una trama por llamada. Validación completa antes de
+ * tocar NDIS; la trama se copia a memoria propia y el NBL se entrega
+ * a NDIS una sola vez. Tras entregarlo no se toca ni el NBL ni su
+ * contexto: la compleción (SendComplete hacia abajo, Return hacia
+ * arriba) puede haberlos liberado ya en otro hilo, o incluso de
+ * forma síncrona reentrante en esta misma llamada. */
+static NTSTATUS OhfIoctlInject(PVOID SystemBuffer,
+                               ULONG InputLength,
+                               ULONG OutputLength,
+                               ULONG_PTR *Information)
+{
+    OHFILTER_INJECT_REQUEST Request;
+    OHFILTER_INJECT_STATUS *Status =
+        (OHFILTER_INJECT_STATUS *)SystemBuffer;
+    OHF_ADAPTER *Adapter;
+    OHF_INJECT_CONTEXT *Context = NULL;
+    PNET_BUFFER_LIST Nbl = NULL;
+    NDIS_HANDLE Pool;
+    BOOLEAN Down;
+
+    if (SystemBuffer == NULL ||
+        OutputLength != sizeof(OHFILTER_INJECT_STATUS) ||
+        InputLength < sizeof(OHFILTER_INJECT_REQUEST) +
+                          OHFILTER_INJECT_MIN_FRAME ||
+        InputLength > sizeof(OHFILTER_INJECT_REQUEST) +
+                          OHFILTER_INJECT_MAX_FRAME) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Copia local de la cabecera antes de pisar el SystemBuffer con
+     * la salida (METHOD_BUFFERED comparte buffer entrada/salida);
+     * la trama se copia a memoria propia más abajo, antes de
+     * escribir la salida. */
+    RtlCopyMemory(&Request, SystemBuffer, sizeof(Request));
+    if (Request.Size != InputLength ||
+        Request.Version != OHFILTER_PROTOCOL_VERSION ||
+        (Request.Direction != OHFILTER_INJECT_DIR_DOWN &&
+         Request.Direction != OHFILTER_INJECT_DIR_UP) ||
+        Request.FrameLength < OHFILTER_INJECT_MIN_FRAME ||
+        Request.FrameLength > OHFILTER_INJECT_MAX_FRAME ||
+        Request.FrameLength !=
+            InputLength - sizeof(OHFILTER_INJECT_REQUEST) ||
+        (Request.IfIndex == 0 && Request.NetLuid == 0) ||
+        Request.Flags != 0 || Request.Reserved != 0 ||
+        Request.Reserved1 != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Down = (Request.Direction == OHFILTER_INJECT_DIR_DOWN);
+
+    Adapter = OhfFindAdapter(Request.IfIndex, Request.NetLuid);
+    if (Adapter == NULL) {
+        return STATUS_NOT_FOUND;
+    }
+
+    Pool = OhfInjectEnsurePool(Adapter);
+    Context = (OHF_INJECT_CONTEXT *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(OHF_INJECT_CONTEXT), OHF_POOL_TAG);
+    if (Pool == NULL || Context == NULL) {
+        goto FailResources;
+    }
+    Context->Length = Request.FrameLength;
+    Context->Direction = Request.Direction;
+    Context->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                      Request.FrameLength,
+                                      OHF_POOL_TAG);
+    if (Context->Buffer == NULL) {
+        goto FailResources;
+    }
+    RtlCopyMemory(Context->Buffer,
+                  (UCHAR *)SystemBuffer +
+                      sizeof(OHFILTER_INJECT_REQUEST),
+                  Request.FrameLength);
+    Context->Mdl = NdisAllocateMdl(Adapter->FilterHandle,
+                                   Context->Buffer,
+                                   Request.FrameLength);
+    if (Context->Mdl == NULL) {
+        goto FailResources;
+    }
+    Nbl = NdisAllocateNetBufferAndNetBufferList(
+        Pool, 16, 0, Context->Mdl, 0, Request.FrameLength);
+    if (Nbl == NULL) {
+        goto FailResources;
+    }
+    RtlCopyMemory(NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl), &Context,
+                  sizeof(Context));
+    Context = NULL; /* ya es del NBL: lo libera la compleción */
+
+    /* Pendiente de Pause antes de leer State, mismo orden
+     * anti-carrera que Send/Receive: si Pause ya cerró la puerta,
+     * rechazamos y liberamos; si aún no, Pause esperará a que la
+     * compleción descuente este pendiente. */
+    if (Down) {
+        InterlockedIncrement(&Adapter->OutstandingSends);
+    } else {
+        InterlockedIncrement(&Adapter->OutstandingReceives);
+    }
+    if (OhfAtomicRead(&Adapter->State) != OHFILTER_STATE_RUNNING) {
+        if (Down) {
+            InterlockedDecrement(&Adapter->OutstandingSends);
+        } else {
+            InterlockedDecrement(&Adapter->OutstandingReceives);
+        }
+        OhfMaybeCompletePause(Adapter);
+        InterlockedIncrement64(&Adapter->InjectFailed);
+        OhfFreeInjectedNbl(Nbl);
+        OhfDereferenceAdapter(Adapter);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    /* Contar y capturar igual que el tráfico ajeno, antes de
+     * entregar el NBL: después de entregarlo ya no es nuestro. */
+    if (Down) {
+        InterlockedIncrement64(&Adapter->TxPackets);
+        InterlockedAdd64(&Adapter->TxBytes, (LONG64)Request.FrameLength);
+        OhfCaptureChain(Adapter, Nbl, OHFILTER_CAPTURE_DIR_TX);
+    } else {
+        InterlockedIncrement64(&Adapter->RxPackets);
+        InterlockedAdd64(&Adapter->RxBytes, (LONG64)Request.FrameLength);
+        OhfCaptureChain(Adapter, Nbl, OHFILTER_CAPTURE_DIR_RX);
+    }
+    InterlockedIncrement64(&Adapter->InjectedPackets);
+
+    /* Salida antes de entregar: tras la entrega el NBL puede
+     * completarse y liberarse síncronamente, y aunque el adaptador
+     * sigue vivo por nuestra referencia, no hace falta tocar nada
+     * más que soltarla. */
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->Size = sizeof(OHFILTER_INJECT_STATUS);
+    Status->Version = OHFILTER_PROTOCOL_VERSION;
+    Status->Direction = Request.Direction;
+    Status->IfIndex = Adapter->IfIndex;
+    Status->NetLuid = Adapter->NetLuid;
+    Status->Injected = OhfAtomicRead64(&Adapter->InjectedPackets);
+    Status->Failed = OhfAtomicRead64(&Adapter->InjectFailed);
+    *Information = sizeof(OHFILTER_INJECT_STATUS);
+
+    if (Down) {
+        /* Hacia la red. Puerto 0 (default), sin bandera de
+         * DISPATCH_LEVEL: estamos a PASSIVE_LEVEL en el IOCTL. La
+         * compleción llega a OhfSendNetBufferListsComplete, que
+         * reconoce el NBL por el pool y lo libera. */
+        NdisFSendNetBufferLists(Adapter->FilterHandle, Nbl, 0, 0);
+    } else {
+        /* Hacia la pila local, sin RESOURCES: los protocolos pueden
+         * retener el NBL y lo devuelven por OhfReturnNetBufferLists,
+         * que lo reconoce por el pool y lo libera. Pause drena este
+         * pendiente igual que una recepción ajena. */
+        NdisFIndicateReceiveNetBufferLists(Adapter->FilterHandle, Nbl,
+                                           0, 1, 0);
+    }
+
+    OhfDereferenceAdapter(Adapter);
+    return STATUS_SUCCESS;
+
+FailResources:
+    InterlockedIncrement64(&Adapter->InjectFailed);
+    if (Nbl != NULL) {
+        OhfFreeInjectedNbl(Nbl);
+    } else if (Context != NULL) {
+        if (Context->Mdl != NULL) {
+            NdisFreeMdl(Context->Mdl);
+        }
+        if (Context->Buffer != NULL) {
+            ExFreePoolWithTag(Context->Buffer, OHF_POOL_TAG);
+        }
+        ExFreePoolWithTag(Context, OHF_POOL_TAG);
+    }
+    OhfDereferenceAdapter(Adapter);
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
 static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
                                          PIRP Irp)
 {
@@ -1722,6 +2138,10 @@ static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
     case OHFILTER_IOCTL_READ_CAPTURE:
         Status = OhfIoctlReadCapture(SystemBuffer, InputLength,
                                      OutputLength, &Information);
+        break;
+    case OHFILTER_IOCTL_INJECT:
+        Status = OhfIoctlInject(SystemBuffer, InputLength,
+                                OutputLength, &Information);
         break;
     default:
         Status = STATUS_INVALID_DEVICE_REQUEST;

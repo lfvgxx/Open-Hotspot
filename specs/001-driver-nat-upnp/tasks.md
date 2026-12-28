@@ -49,9 +49,14 @@ hechas esa fecha. Leo autorizó seguir con la captura.
 - [ ] T008 Implementar captura/inyección en el driver como variante nueva
   de la escalera. *Aceptación*: paquetes llegan al servicio y vuelven sin
   alterar el tráfico cuando el servicio no procesa (pass-through).
-  Escalón 1 (captura) implementado 2026-12-28 en el driver 0.2:
-  cola acotada apagada por defecto, fail-open, `ohfilterctl capture`;
-  pendiente de prueba en la PC de Leo. Inyección = siguiente escalón.
+  Escalón 1 (captura) implementado 2026-12-28 en el driver 0.2 y
+  **validado en la PC de Leo el 2026-12-28**: `capture` mostró 200
+  paquetes TX/RX reales, 0 descartados, 1 truncado con bandera
+  correcta, sin BSOD. Escalón 2 (inyección) implementado 2026-12-28
+  en el driver 0.3: IOCTL 0x805 una trama por llamada, pool NBL
+  propio por adaptador, `ohfilterctl inject-test` que se verifica
+  con la captura; pendiente de prueba en la PC de Leo. T008 se
+  cierra cuando la inyección se valide en hardware.
 - [ ] T009 Motor NAT en el servicio: tablas TCP/UDP/ICMP, puertos,
   checksums, timeouts RFC 4787. *Aceptación*: tests sintéticos en VM
   (como los 157 de DHCP/DNS) en verde.

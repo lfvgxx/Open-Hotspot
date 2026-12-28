@@ -49,7 +49,32 @@
 //              OHFILTER_CAPTURE_RECORD (48 + CapturedLength cada uno),
 //              sin partir registros entre llamadas. Buffer máximo
 //              1 MiB; esta herramienta usa 256 KiB.
+//
+//   OHFILTER_IOCTL_INJECT (driver 0.3+, inyección)
+//     = CTL_CODE(0x12, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+//     = 0x0012A014
+//     Entrada: OHFILTER_INJECT_REQUEST (40 bytes) + una trama
+//              Ethernet completa (14..2048 bytes). Size de la
+//              cabecera = tamaño total de la entrada.
+//     Salida : OHFILTER_INJECT_STATUS (48 bytes) con los totales
+//              inyectados/fallidos del adaptador destino.
 //     Contrato completo: docs/CAPTURA-INYECCION.md.
+//
+// OHFILTER_INJECT_REQUEST (40 bytes) + trama:
+//   +0  UINT32 Size          total cabecera + trama
+//   +4  UINT32 Version       OHFILTER_PROTOCOL_VERSION (= 1)
+//   +8  UINT32 Direction     0 = hacia la red, 1 = hacia la pila local
+//   +12 UINT32 IfIndex       adaptador destino (0 = usar NetLuid)
+//   +16 UINT64 NetLuid       adaptador destino (0 = usar IfIndex)
+//   +24 UINT32 FrameLength   bytes de trama que siguen
+//   +28 UINT32 Flags         0
+//   +32 UINT32 Reserved      0
+//   +36 UINT32 Reserved1     0
+//
+// OHFILTER_INJECT_STATUS (48 bytes):
+//   +0  UINT32 Size, +4 Version, +8 Direction, +12 IfIndex
+//   +16 UINT64 NetLuid, +24 UINT64 Injected, +32 UINT64 Failed
+//   +40 UINT32 Reserved, +44 UINT32 Reserved1
 //
 // OHFILTER_VERSION_INFO (24 bytes):
 //   +0  UINT32 Size          sizeof de la estructura
@@ -112,6 +137,7 @@ internal static class Contract
     public const uint IoctlResetCounters = 0x0012A008;
     public const uint IoctlSetCapture = 0x0012A00C;
     public const uint IoctlReadCapture = 0x00126010;
+    public const uint IoctlInject = 0x0012A014;
 
     /// <summary>OHFILTER_PROTOCOL_VERSION: coincidencia exacta.</summary>
     public const uint ProtocolVersion = 1;
@@ -131,6 +157,9 @@ internal static class Contract
 
     /// <summary>OHFILTER_FEATURE_CAPTURE en GET_VERSION.Features.</summary>
     public const uint FeatureCapture = 0x00000001;
+
+    /// <summary>OHFILTER_FEATURE_INJECT en GET_VERSION.Features.</summary>
+    public const uint FeatureInject = 0x00000002;
 
     public const int CaptureConfigStructSize = 24;
     public const int CaptureStatusStructSize = 56;
@@ -153,6 +182,38 @@ internal static class Contract
         BinaryPrimitives.WriteUInt32LittleEndian(
             buffer.AsSpan(8), enabled ? 1u : 0u);
         // Flags y Reserved quedan a 0, como exige el contrato.
+        return buffer;
+    }
+
+    public const int InjectRequestHeaderSize = 40;
+    public const int InjectStatusStructSize = 48;
+    public const int InjectMinFrame = 14;
+    public const int InjectMaxFrame = 2048;
+    public const uint InjectDirDown = 0; // hacia la red (TX)
+    public const uint InjectDirUp = 1;   // hacia la pila local (RX)
+
+    /// <summary>
+    /// Entrada de INJECT: OHFILTER_INJECT_REQUEST + trama Ethernet
+    /// completa. Size = tamaño total, como exige el contrato.
+    /// </summary>
+    public static byte[] NewInjectRequestBuffer(
+        uint direction, uint ifIndex, ulong netLuid, byte[] frame)
+    {
+        var buffer = new byte[InjectRequestHeaderSize + frame.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(0), (uint)buffer.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(4), ProtocolVersion);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(8), direction);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(12), ifIndex);
+        BinaryPrimitives.WriteUInt64LittleEndian(
+            buffer.AsSpan(16), netLuid);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(24), (uint)frame.Length);
+        // Flags y Reserved quedan a 0, como exige el contrato.
+        frame.CopyTo(buffer.AsSpan(InjectRequestHeaderSize));
         return buffer;
     }
 
@@ -183,6 +244,10 @@ internal sealed record FilterVersion(
     /// <summary>El driver soporta captura (0.2+; en 0.1 Features=0).</summary>
     public bool CaptureSupported =>
         (Features & Contract.FeatureCapture) != 0;
+
+    /// <summary>El driver soporta inyección (0.3+).</summary>
+    public bool InjectSupported =>
+        (Features & Contract.FeatureInject) != 0;
 
     public static FilterVersion Parse(ReadOnlySpan<byte> buffer, int bytesReturned)
     {
@@ -478,4 +543,41 @@ internal static class CaptureParser
         new(FilterErrorKind.Incompatible,
             $"registro de captura {index} inválido ({detail}); " +
             "driver y herramienta no son de la misma versión.");
+}
+
+/// <summary>OHFILTER_INJECT_STATUS ya interpretada.</summary>
+internal sealed record InjectStatus(
+    uint Direction,
+    uint IfIndex,
+    ulong NetLuid,
+    ulong Injected,
+    ulong Failed)
+{
+    public static InjectStatus Parse(
+        ReadOnlySpan<byte> buffer, int bytesReturned)
+    {
+        if (bytesReturned != Contract.InjectStatusStructSize ||
+            buffer.Length < Contract.InjectStatusStructSize)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"el driver devolvió {bytesReturned} bytes para INJECT " +
+                $"y el contrato exige exactamente " +
+                $"{Contract.InjectStatusStructSize}.");
+        }
+        uint size = BinaryPrimitives.ReadUInt32LittleEndian(buffer[0..]);
+        uint protocol = BinaryPrimitives.ReadUInt32LittleEndian(buffer[4..]);
+        if (size != Contract.InjectStatusStructSize ||
+            protocol != Contract.ProtocolVersion)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"cabecera de inyección incompatible " +
+                $"(Size={size}, protocolo {protocol}).");
+        }
+        return new InjectStatus(
+            Direction: BinaryPrimitives.ReadUInt32LittleEndian(buffer[8..]),
+            IfIndex: BinaryPrimitives.ReadUInt32LittleEndian(buffer[12..]),
+            NetLuid: BinaryPrimitives.ReadUInt64LittleEndian(buffer[16..]),
+            Injected: BinaryPrimitives.ReadUInt64LittleEndian(buffer[24..]),
+            Failed: BinaryPrimitives.ReadUInt64LittleEndian(buffer[32..]));
+    }
 }

@@ -4,7 +4,8 @@
     <!--
       OpenHotspot.FilterCtl: ohfilterctl, herramienta de prueba en modo
       usuario para el driver NDIS propio ohfilter.sys (fase 3,
-      pass-through + captura opcional apagada por defecto).
+      pass-through + captura opcional apagada por defecto +
+      inyección a petición explícita).
       - net10.0-windows10.0.19041.0, x64, sin paquetes NuGet: habla con
         el driver por P/Invoke a CreateFile/DeviceIoControl (kernel32).
       - Sin manifiesto de administrador a propósito: si el ACL del
@@ -22,8 +23,8 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ohfilterctl</AssemblyName>
     <RootNamespace>OpenHotspot.FilterCtl</RootNamespace>
-    <Version>0.2.0</Version>
-    <InformationalVersion>0.2.0-fase3-captura</InformationalVersion>
+    <Version>0.3.0</Version>
+    <InformationalVersion>0.3.0-fase3-inyeccion</InformationalVersion>
   </PropertyGroup>
 
 </Project>

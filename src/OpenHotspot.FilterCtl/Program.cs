@@ -13,6 +13,12 @@
 //   ohfilterctl capture --seconds N --max M
 //                                    captura N segundos / M paquetes;
 //                                    resumen por paquete, Ctrl+C para
+//   ohfilterctl inject-test          inyecta un ARP broadcast hacia
+//                                    la red y una trama experimental
+//                                    0x88B5 hacia la pila local, y se
+//                                    verifica a sí mismo con capture
+//   ohfilterctl inject-test --if N --arp-target A.B.C.D
+//                                    adaptador e IP ARP concretos
 //
 // El dispositivo \\.\OpenHotspotFilter exige administrador (ACL del
 // driver): ejecuta esto desde PowerShell como administrador.
@@ -56,6 +62,7 @@ internal static class Program
                 "counters" => Counters(rest),
                 "reset" => Reset(rest),
                 "capture" => Capture(rest),
+                "inject-test" => InjectTest(rest),
                 "help" or "--help" or "-h" or "/?" => Help(),
                 _ => UnknownCommand(args[0]),
             };
@@ -92,6 +99,12 @@ internal static class Program
             (version.CaptureSupported
                 ? "soportada (apagada por defecto; ohfilterctl capture)"
                 : "no soportada por este driver (hace falta 0.2+)"));
+        Console.WriteLine(
+            "  Inyección          : " +
+            (version.InjectSupported
+                ? "soportada (solo a petición explícita; " +
+                  "ohfilterctl inject-test)"
+                : "no soportada por este driver (hace falta 0.3+)"));
         Console.WriteLine(
             $"  Adaptadores máx.   : {version.MaxAdapters} por respuesta");
 
@@ -395,6 +408,269 @@ internal static class Program
         return 0;
     }
 
+
+    // --- Inyección de prueba --------------------------------------------------
+    //
+    // Inyecta dos tramas inocuas y se verifica a sí mismo con la
+    // captura del propio driver (las tramas inyectadas se copian a
+    // la cola igual que el tráfico ajeno):
+    //  1. Hacia la red: ARP request broadcast tipo probe (IP origen
+    //     0.0.0.0, no envenena cachés ni espera respuesta; con
+    //     --arp-target pregunta por una IP concreta y la respuesta,
+    //     si llega, también se ve en la captura).
+    //  2. Hacia la pila local: ethertype experimental 0x88B5, que
+    //     ningún protocolo local consume; se descarta en silencio.
+    // Si la captura ya estaba encendida por otro proceso, este
+    // comando la apaga al terminar: no lo corras a la vez que un
+    // capture en otra ventana.
+
+    private static int InjectTest(string[] args)
+    {
+        uint? ifIndex = null;
+        byte[] arpTarget = { 0, 0, 0, 0 };
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i].ToLowerInvariant();
+            if (arg is "--if" or "--arp-target")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.WriteLine(
+                        $"ERROR: {arg} espera un valor (ejemplo: " +
+                        "inject-test --if 14 --arp-target 192.168.137.1).");
+                    return 2;
+                }
+                if (arg == "--if")
+                {
+                    if (!uint.TryParse(args[i + 1], out uint value) ||
+                        value == 0)
+                    {
+                        Console.WriteLine(
+                            "ERROR: --if espera el IfIndex del " +
+                            "adaptador (míralo con «counters»).");
+                        return 2;
+                    }
+                    ifIndex = value;
+                }
+                else if (!System.Net.IPAddress.TryParse(
+                             args[i + 1],
+                             out System.Net.IPAddress? ip) ||
+                         ip.AddressFamily !=
+                             System.Net.Sockets.AddressFamily.InterNetwork)
+                {
+                    Console.WriteLine(
+                        "ERROR: --arp-target espera una IPv4 " +
+                        "(ejemplo: --arp-target 192.168.137.1).");
+                    return 2;
+                }
+                else
+                {
+                    arpTarget = ip.GetAddressBytes();
+                }
+                i++;
+            }
+            else
+            {
+                return UnknownOption(args[i], "inject-test");
+            }
+        }
+
+        using FilterDevice device = FilterDevice.Open();
+        FilterVersion version = device.EnsureCompatible();
+        if (!version.InjectSupported || !version.CaptureSupported)
+        {
+            Console.WriteLine(
+                $"ERROR: el driver instalado ({version.DriverMajor}." +
+                $"{version.DriverMinor}) no soporta inyección; hace " +
+                "falta el 0.3 o superior. Instala el paquete nuevo " +
+                "(driver\\packages\\listos\\package-full) y repite.");
+            return 1;
+        }
+
+        CountersSnapshot counters = device.GetCounters();
+        AdapterCounters? adapter = ifIndex is null
+            ? counters.Adapters.FirstOrDefault(
+                  a => a.State == 1 && a.LinkState == 1)
+              ?? counters.Adapters.FirstOrDefault(a => a.State == 1)
+            : counters.Adapters.FirstOrDefault(
+                  a => a.IfIndex == ifIndex.Value);
+        if (adapter is null)
+        {
+            Console.WriteLine(ifIndex is null
+                ? "ERROR: ningún adaptador está activo (Running). " +
+                  "Comprueba con «counters» y repite, o elige uno " +
+                  "con --if N."
+                : $"ERROR: no hay adaptador con IfIndex {ifIndex} " +
+                  "(míralos con «counters»).");
+            return 1;
+        }
+        if (adapter.State != 1)
+        {
+            Console.WriteLine(
+                $"ERROR: el adaptador if{adapter.IfIndex} " +
+                $"({adapter.DisplayName}) no está activo " +
+                $"({adapter.Estado}); el driver rechaza inyectar " +
+                "en adaptadores pausados.");
+            return 1;
+        }
+
+        byte[] mac = ParseMac(adapter.MacAddress) ??
+            new byte[] { 0x02, 0x4F, 0x48, 0x46, 0x49, 0x4E };
+        byte[] arpFrame = BuildArpProbe(mac, arpTarget);
+        byte[] upFrame = BuildExperimentalFrame(mac);
+
+        Console.WriteLine(
+            $"Adaptador: if{adapter.IfIndex} {adapter.DisplayName} " +
+            $"MAC {adapter.MacAddress ?? "(desconocida, uso local)"}");
+        Console.WriteLine(
+            "Encendiendo captura para verificar la inyección...");
+        device.SetCapture(enabled: true);
+        try
+        {
+            device.ReadCapture(); // drenar lo que hubiera de antes
+
+            InjectStatus down = device.Inject(
+                Contract.InjectDirDown, adapter.IfIndex,
+                adapter.NetLuid, arpFrame);
+            Console.WriteLine(
+                $"Inyectado hacia la red: ARP broadcast " +
+                $"({arpFrame.Length} B). Totales del adaptador: " +
+                $"inyectados {Num(down.Injected)}, " +
+                $"fallidos {Num(down.Failed)}.");
+
+            InjectStatus up = device.Inject(
+                Contract.InjectDirUp, adapter.IfIndex,
+                adapter.NetLuid, upFrame);
+            Console.WriteLine(
+                $"Inyectado hacia la pila local: EtherType 0x88B5 " +
+                $"({upFrame.Length} B). Totales: inyectados " +
+                $"{Num(up.Injected)}, fallidos {Num(up.Failed)}.");
+
+            bool sawArp = false, sawUp = false, sawReply = false;
+            DateTimeOffset deadline =
+                DateTimeOffset.Now.AddSeconds(2);
+            while (DateTimeOffset.Now < deadline &&
+                   !(sawArp && sawUp))
+            {
+                CaptureBatch batch = device.ReadCapture();
+                foreach (CapturedPacket packet in batch.Packets)
+                {
+                    if (packet.IfIndex != adapter.IfIndex ||
+                        packet.Data.Length < 14)
+                        continue;
+                    ushort etherType = (ushort)(
+                        (packet.Data[12] << 8) | packet.Data[13]);
+                    if (packet.IsTx && etherType == 0x0806 &&
+                        packet.Data.AsSpan(6, 6).SequenceEqual(mac))
+                    {
+                        sawArp = true;
+                        Console.WriteLine(
+                            $"  captura TX #{packet.Sequence}: " +
+                            CaptureSummary.Describe(packet));
+                    }
+                    else if (!packet.IsTx && etherType == 0x88B5)
+                    {
+                        sawUp = true;
+                        Console.WriteLine(
+                            $"  captura RX #{packet.Sequence}: " +
+                            CaptureSummary.Describe(packet));
+                    }
+                    else if (!packet.IsTx && etherType == 0x0806 &&
+                             packet.Data.Length >= 42 &&
+                             packet.Data[21] == 2)
+                    {
+                        sawReply = true;
+                        Console.WriteLine(
+                            $"  captura RX #{packet.Sequence}: " +
+                            CaptureSummary.Describe(packet) +
+                            " (respuesta ARP real)");
+                    }
+                }
+                if (batch.Packets.Count == 0)
+                    Thread.Sleep(50);
+            }
+
+            Console.WriteLine();
+            if (sawArp && sawUp)
+            {
+                Console.WriteLine(
+                    "Inyección verificada: la captura vio el ARP " +
+                    "saliente y la trama 0x88B5 entrante. El driver " +
+                    "inyecta en las dos direcciones.");
+                return 0;
+            }
+            Console.WriteLine(
+                "AVISO: inyección aceptada por el driver pero la " +
+                $"captura no lo confirmó todo (ARP saliente: " +
+                $"{(sawArp ? "sí" : "no")}, 0x88B5 entrante: " +
+                $"{(sawUp ? "sí" : "no")}" +
+                $"{(sawReply ? ", respuesta ARP: sí" : "")}). " +
+                "Puede ser cola de captura llena por tráfico real: " +
+                "repite con menos tráfico y guarda esta salida.");
+            return 1;
+        }
+        finally
+        {
+            try { device.SetCapture(enabled: false); }
+            catch (FilterException) { /* se apaga sola al cerrar */ }
+        }
+    }
+
+    private static byte[]? ParseMac(string? text)
+    {
+        if (text is null)
+            return null;
+        string[] parts = text.Split('-');
+        if (parts.Length != 6)
+            return null;
+        var mac = new byte[6];
+        for (int i = 0; i < 6; i++)
+        {
+            if (!byte.TryParse(parts[i],
+                    System.Globalization.NumberStyles.HexNumber,
+                    CultureInfo.InvariantCulture, out mac[i]))
+                return null;
+        }
+        return mac;
+    }
+
+    // ARP request broadcast tipo probe (RFC 5227): IP origen
+    // 0.0.0.0, así no envenena cachés ajenas. Relleno hasta 60
+    // bytes, el mínimo Ethernet sin FCS.
+    private static byte[] BuildArpProbe(byte[] mac, byte[] targetIp)
+    {
+        var frame = new byte[60];
+        for (int i = 0; i < 6; i++)
+            frame[i] = 0xFF; // destino broadcast
+        mac.CopyTo(frame.AsSpan(6));
+        frame[12] = 0x08; frame[13] = 0x06; // EtherType ARP
+        frame[14] = 0x00; frame[15] = 0x01; // hardware Ethernet
+        frame[16] = 0x08; frame[17] = 0x00; // protocolo IPv4
+        frame[18] = 6;    // longitud MAC
+        frame[19] = 4;    // longitud IP
+        frame[20] = 0x00; frame[21] = 0x01; // operación request
+        mac.CopyTo(frame.AsSpan(22));       // MAC origen
+        // IP origen 0.0.0.0 (probe): bytes 28..31 a cero.
+        // MAC destino desconocida: bytes 32..37 a cero.
+        targetIp.CopyTo(frame.AsSpan(38));  // IP destino
+        return frame;
+    }
+
+    // Trama experimental 0x88B5 (rango IEEE para uso local) hacia
+    // la pila local: ningún protocolo la consume.
+    private static byte[] BuildExperimentalFrame(byte[] mac)
+    {
+        byte[] payload = Encoding.ASCII.GetBytes(
+            "OpenHotspot inject-test");
+        var frame = new byte[Math.Max(60, 14 + payload.Length)];
+        mac.CopyTo(frame.AsSpan(0)); // destino: el propio adaptador
+        new byte[] { 0x02, 0x4F, 0x48, 0x46, 0x49, 0x4E }
+            .CopyTo(frame.AsSpan(6)); // origen local "OHFIN"
+        frame[12] = 0x88; frame[13] = 0xB5;
+        payload.CopyTo(frame.AsSpan(14));
+        return frame;
+    }
+
     // --- Tabla de contadores --------------------------------------------------
 
     private static void PrintCounters(
@@ -627,13 +903,23 @@ internal static class Program
             "10 s (máx. 200, resumen por paquete)");
         Console.WriteLine(
             "  ohfilterctl capture --seconds N --max M");
+        Console.WriteLine(
+            "  ohfilterctl inject-test          inyecta un ARP " +
+            "broadcast y una trama 0x88B5");
+        Console.WriteLine(
+            "                                   y se verifica con " +
+            "la captura del driver");
+        Console.WriteLine(
+            "  ohfilterctl inject-test --if N --arp-target A.B.C.D");
         Console.WriteLine();
         Console.WriteLine(
             "El driver cuenta paquetes/bytes por adaptador y, solo si " +
-            "se lo pides con capture,");
+            "se lo pides,");
         Console.WriteLine(
-            "copia paquetes a una cola para verlos: nunca modifica " +
-            "el tráfico");
+            "copia paquetes a una cola (capture) o inyecta una trama " +
+            "(inject-test):");
+        Console.WriteLine(
+            "nunca modifica el tráfico ajeno");
         Console.WriteLine(
             "y todavía no hace NAT. Guía: docs\\FASE3-DRIVER-V0.md.");
     }

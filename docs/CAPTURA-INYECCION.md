@@ -1,9 +1,10 @@
-# Captura e inyección driver ↔ user-mode — contrato (T007) y escalón 1 (T008 captura)
+# Captura e inyección driver ↔ user-mode — contrato (T007) y escalones 1–2 (T008)
 
 **Estado**: captura implementada en el driver 0.2 (apagada por
-defecto), pendiente de prueba en la PC de Leo. Inyección diseñada
-aquí, **no implementada**: es el siguiente escalón, tras validar la
-captura en hardware real.
+defecto) y **validada en la PC de Leo el 2026-12-28** (200 paquetes
+TX/RX reales, 0 descartados, 1 truncado con bandera correcta, sin
+BSOD). Inyección implementada en el driver 0.3 según el diseño de
+este documento, pendiente de prueba en la PC de Leo.
 
 **Contexto**: `specs/001-driver-nat-upnp/` (fase B). El diseño sigue
 el patrón tipo Connectify ya decidido (ADR-0002): driver LWF pequeño
@@ -25,7 +26,9 @@ este documento en el mismo commit.
    explícito de un proceso administrador/SYSTEM (ACL del
    dispositivo). Al cerrarse el último handle del dispositivo, el
    driver la apaga solo y libera la cola: si el servicio se cae, no
-   queda nadie copiando paquetes.
+   queda nadie copiando paquetes. La inyección tampoco tiene
+   ningún camino automático: cada trama inyectada es un IOCTL
+   explícito de un administrador/SYSTEM.
 3. **Colas acotadas, cero asignaciones en la ruta caliente.** La
    cola se asigna de una vez al encender (PASSIVE_LEVEL, en el
    IOCTL) y se libera al apagar. Send/Receive nunca asignan ni
@@ -44,14 +47,15 @@ este documento en el mismo commit.
 ## IOCTLs
 
 Protocolo v1, aditivo: un `ohfilterctl` viejo funciona contra el
-driver 0.2 y uno nuevo detecta el driver 0.1 porque
-`GET_VERSION.Features` vale 0 (sin `OHFILTER_FEATURE_CAPTURE`).
+driver 0.3 y uno nuevo detecta capacidades por
+`GET_VERSION.Features` (`OHFILTER_FEATURE_CAPTURE` en 0.2+,
+`OHFILTER_FEATURE_INJECT` en 0.3+; en 0.1 Features vale 0).
 
 | IOCTL | Función | Entrada | Salida |
 |---|---|---|---|
 | `OHFILTER_IOCTL_SET_CAPTURE` | `0x803`, write | `OHFILTER_CAPTURE_CONFIG` (24 B) | `OHFILTER_CAPTURE_STATUS` (56 B) |
 | `OHFILTER_IOCTL_READ_CAPTURE` | `0x804`, read | `OHFILTER_REQUEST` (8 B) | `OHFILTER_CAPTURE_STATUS` + registros completos |
-| *(reservado)* inyección | `0x805`, write | ver «Inyección» | — |
+| `OHFILTER_IOCTL_INJECT` | `0x805`, write | `OHFILTER_INJECT_REQUEST` (40 B) + trama | `OHFILTER_INJECT_STATUS` (48 B) |
 
 ### SET_CAPTURE
 
@@ -126,65 +130,108 @@ rendimiento, no un error del tráfico.
   los handlers siempre. El paquete full anterior queda como
   rollback en la PC de Leo (ver `driver/packages/README.md`).
 
-## Inyección (diseño, siguiente escalón)
+## Inyección (escalón 2, driver 0.3)
 
-Reservada la función `0x805` (`OHFILTER_IOCTL_INJECT`, write,
-`METHOD_BUFFERED`). No se define en la cabecera hasta
-implementarla, para que ningún cliente la llame por accidente.
+`OHFILTER_IOCTL_INJECT` (`0x805`, write, `METHOD_BUFFERED`), una
+trama Ethernet completa por llamada. (El diseño T007 permitía
+lotes; este escalón hace una trama por llamada a propósito: es lo
+mínimo que valida el mecanismo en hardware, y el lote se añadirá
+solo si la medición del NAT lo pide.)
 
-- **Entrada**: cabecera fija (`Size`, `Version`, `IfIndex`/
-  `NetLuid` destino, dirección: enviar hacia la red o indicar
-  hacia arriba, número de registros) + registros con el mismo
-  formato de trama que la captura. Límites: trama ≤ 2048 B en este
-  escalón (sin jumbo), lote acotado por el mismo máximo de 1 MiB,
-  validación completa antes de tocar NDIS.
-- **Mecanismo**: pools propios de NBL/NB/MDL del filtro
-  (`NdisAllocateNetBufferListPool` y afines), un NBL por trama,
-  copia de la trama a buffer propio no paginado. Los envíos
-  propios se distinguen en SendComplete por puntero registrado
-  (mismo patrón que el OID interno de MAC), nunca por constantes
-  en campos reservados. Las indicaciones propias hacia arriba
-  respetan `RESOURCES`/retorno igual que el miniport.
-- **Pause/Detach**: los envíos/indicaciones propios cuentan como
-  pendientes de Pause igual que los de protocolo; Pause no se
-  completa con inyecciones en vuelo y Detach espera el rundown.
-- **Fail-open**: si el servicio no inyecta, nada cambia. Inyectar
-  en un adaptador pausado/desadjuntado devuelve error, no encola
-  para después. Sin servicio, no hay NAT y el modo red propia no
-  debe activarse (el rollback a ICS sigue siendo el camino seguro,
-  FR-007).
-- **Escalera**: la inyección entra como su propio escalón probado
-  en la PC de Leo (inyectar un ping/ARP de prueba y verlo en
-  captura) antes de construir el NAT encima. Nada de NAT + inyección
-  sin probar en el mismo paquete.
+- **Entrada**: `OHFILTER_INJECT_REQUEST` (40 B: `Size` = tamaño
+  total de la entrada, `Version`, dirección, `IfIndex`/`NetLuid`
+  destino, `FrameLength`, reservados a cero) + la trama pegada
+  (cabecera L2 incluida, sin FCS), entre 14 y 2048 B (sin jumbo en
+  este escalón). Al menos uno de `IfIndex`/`NetLuid` distinto de
+  cero; si van los dos, deben casar con el mismo adaptador.
+  Validación completa antes de tocar NDIS.
+- **Direcciones**: `DOWN` (0) envía hacia la red por el adaptador
+  (`NdisFSendNetBufferLists`, puerto 0); `UP` (1) indica hacia la
+  pila local (`NdisFIndicateReceiveNetBufferLists`, sin
+  `RESOURCES`: los protocolos pueden retener el NBL y lo devuelven
+  por el handler de Return).
+- **Salida**: `OHFILTER_INJECT_STATUS` (48 B) con el adaptador que
+  inyectó y sus totales acumulativos `Injected` (entregadas a
+  NDIS) y `Failed` (rechazadas para ese adaptador o envíos hacia
+  abajo completados con error por el miniport). No se resetean con
+  `RESET_COUNTERS`.
+- **Mecanismo**: pool NBL propio por adaptador
+  (`NdisAllocateNetBufferListPool`, `fAllocateNetBuffer`, contexto
+  de un puntero), creado perezosamente en el primer inject a
+  PASSIVE_LEVEL: el camino de instalación/attach no cambia y un
+  driver que nunca inyecta no asigna ningún pool. Cada inyección
+  copia la trama a buffer propio no paginado con su MDL
+  (`NdisAllocateMdl`) y un NBL del pool; nunca se retienen buffers
+  de user-mode. Los NBLs propios se distinguen en
+  SendComplete/Return por `NdisGetPoolFromNetBufferList`, nunca
+  por constantes en campos reservados; las cadenas de compleción
+  pueden mezclar propios y ajenos y se separan uno a uno (los
+  ajenos siguen el camino v0 exacto, los propios se liberan en el
+  handler: NBL + MDL + buffer + contexto).
+- **Pause/Detach**: una inyección en vuelo cuenta como pendiente
+  de Pause igual que el tráfico ajeno (mismo orden anti-carrera
+  incremento→lectura de State); Pause no se completa con
+  inyecciones en vuelo y Detach libera el pool tras el rundown,
+  sin NBLs vivos. Inyectar en un adaptador no Running devuelve
+  `STATUS_INVALID_DEVICE_STATE` y no encola nada para después;
+  adaptador inexistente, `STATUS_NOT_FOUND`; sin recursos,
+  `STATUS_INSUFFICIENT_RESOURCES`. En los tres casos no se entrega
+  nada a NDIS.
+- **Contadores y captura**: la trama inyectada cuenta en TX/RX del
+  adaptador y, si la captura está encendida, se copia a la cola
+  como el tráfico ajeno (así `ohfilterctl inject-test` se verifica
+  a sí mismo). Ojo para el NAT: el servicio deberá clasificar por
+  dirección/origen para no reinyectar lo que él mismo inyectó.
+- **Fail-open**: si el servicio no inyecta, nada cambia. Sin
+  servicio no hay NAT y el modo red propia no debe activarse (el
+  rollback a ICS sigue siendo el camino seguro, FR-007).
+- **Prueba del escalón**: `ohfilterctl inject-test` inyecta un ARP
+  broadcast tipo probe (IP origen 0.0.0.0, no envenena cachés;
+  `--arp-target` pregunta por una IP concreta) hacia la red y una
+  trama ethertype experimental 0x88B5 hacia la pila local, con la
+  captura encendida por él mismo para ver ambas. Nada de NAT +
+  inyección sin probar en el mismo paquete: el NAT (T009) entra
+  tras validar esto en la PC de Leo.
 
 ## Revisión de seguridad (T007)
 
-- Superficie nueva: dos IOCTL tras la ACL SYSTEM/administradores
+- Superficie nueva: tres IOCTL tras la ACL SYSTEM/administradores
   existente (FR-008). Un usuario sin privilegios no puede encender
-  la captura ni leer tramas ajenas.
+  la captura, leer tramas ajenas ni inyectar. Inyectar es una
+  capacidad de administrador equivalente a un capturador/inyector
+  clásico (p. ej. Npcap con privilegios): por eso va tras la misma
+  ACL y sin ningún disparador automático.
 - La captura ve todo el tráfico de los adaptadores enlazados,
   incluido el upstream: es una herramienta de administrador, como
   cualquier capturador. Por eso va apagada por defecto, se apaga
   sola sin handles y `ohfilterctl` solo imprime resúmenes (no
   vuelca payloads).
-- Sin asignaciones por paquete, sin crecimiento ilimitado, sin
-  punteros de user-mode, sin esperas en la ruta de datos: un
-  llamante hostil con administrador puede como mucho encender la
-  captura y llenar/drenar una cola fija de 268 KiB.
-- Riesgo BSOD honesto: el código nuevo corre en la ruta de datos a
-  DISPATCH_LEVEL (spinlock, `NdisGetDataBuffer`, copia). Está
-  acotado y no retiene NBLs, pero solo la prueba en la PC de Leo
-  lo valida; por eso la captura va apagada por defecto — instalar
-  el driver 0.2 sin correr `capture` ejercita casi solo el camino
-  v0 ya probado, y el primer `capture` es el momento de riesgo
-  declarado, con desinstalación documentada.
+- Sin asignaciones por paquete en captura, sin crecimiento
+  ilimitado, sin punteros de user-mode, sin esperas en la ruta de
+  datos: un llamante hostil con administrador puede como mucho
+  encender la captura y llenar/drenar una cola fija de 268 KiB. La
+  inyección asigna por llamada (buffer+MDL+NBL+contexto, todo
+  acotado por la trama ≤2048 B) y cada asignación se libera en la
+  compleción o en el rechazo; un llamante que inunde de IOCTLs
+  solo se inunda a sí mismo, como con cualquier inyector.
+- Riesgo BSOD honesto: el código de captura corre en la ruta de
+  datos a DISPATCH_LEVEL (spinlock, `NdisGetDataBuffer`, copia) y
+  ya se validó en la PC de Leo el 2026-12-28. El de inyección toca
+  SendComplete/Return (separación de cadenas) y origina NBLs
+  propios: instalar el 0.3 sin correr `inject-test` ejercita casi
+  solo el camino 0.2 ya probado (el pool ni se crea), y el primer
+  `inject-test` es el momento de riesgo declarado, con
+  desinstalación y rollback al 0.2 documentados.
 
 ## Cómo probarlo
 
-Ver `driver/packages/README.md` (paquete full 0.2) y
-`src/OpenHotspot.FilterCtl/README.md` (`ohfilterctl capture`).
-Éxito del escalón: servicio RUNNING, `version` anuncia captura,
-`capture` muestra paquetes TX/RX reales con resúmenes correctos
-mientras se genera tráfico, `Dropped` a cero o explicado, red e
-ICS intactos durante y después, y desinstalación limpia.
+Ver `driver/packages/README.md` (paquete full vigente) y
+`src/OpenHotspot.FilterCtl/README.md` (`ohfilterctl capture` /
+`inject-test`). Éxito del escalón de captura (cumplido el
+2026-12-28): servicio RUNNING, `version` anuncia captura,
+`capture` muestra paquetes TX/RX reales con resúmenes correctos,
+`Dropped` a cero o explicado, red e ICS intactos. Éxito del
+escalón de inyección: `version` anuncia inyección,
+`inject-test` verifica en captura el ARP saliente y la trama
+0x88B5 entrante con totales inyectados subiendo y fallidos a cero,
+red e ICS intactos durante y después, y desinstalación limpia.

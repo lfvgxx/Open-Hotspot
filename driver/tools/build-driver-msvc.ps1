@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Compila ohfilter.sys (full, driver 0.2 con captura) con MSVC (cl/link) real + WDK.
+  Compila ohfilter.sys (full, driver 0.3 con captura e inyeccion) con MSVC (cl/link) real + WDK.
 .DESCRIPTION
   Ruta principal desde 2026-12-24: las imagenes del cross clang/lld de la
   VM dan ERROR 487 al cargar en el MiniOS 19045 de Leo (matriz min1..min6,
