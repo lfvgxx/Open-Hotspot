@@ -76,6 +76,11 @@ $targets = @(
     @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-attach.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_ATTACH_ONLY" },
     # Biseccion de un solo grupo sobre minimal (correccion 12):
     @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-oid.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" },
+    # min-oid2 (2026-12-28): mismos defines que min-oid; el handler OID
+    # comun ahora es copia exacta del boilerplate ndislwf (RequestHandle
+    # preservado, sin lista de pendientes ni CancelOidRequest). Nombre
+    # nuevo para no confundir el artefacto con el min-oid que dio BSOD.
+    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-oid2.sys";       Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" },
     @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-pnp.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_PNP_STATUS" },
     @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-cancelsend.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_CANCELSEND" },
     @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-directoid.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_DIRECTOID" },

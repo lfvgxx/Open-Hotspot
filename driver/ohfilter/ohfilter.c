@@ -156,11 +156,6 @@ typedef struct _OHF_ADAPTER {
      * distingue nuestra petición de las originadas por protocolos. */
     PVOID volatile InternalOidRequest;
 
-    /* OID de protocolo clonados en vuelo (ver OhfOidRequest). */
-    LIST_ENTRY PendingOidList;
-    LIST_ENTRY PendingDirectOidList;
-    KSPIN_LOCK PendingOidLock;
-
     /* Identidad capturada en Attach (inmutable después). Los buffers
      * de AttachParameters solo son válidos durante la llamada, por
      * eso se copian. */
@@ -211,13 +206,6 @@ typedef struct _OHF_MAC_WORK {
     OHF_ADAPTER *Adapter;
 } OHF_MAC_WORK;
 
-typedef struct _OHF_OID_CLONE {
-    LIST_ENTRY Link;
-    PNDIS_OID_REQUEST Clone;
-    PNDIS_OID_REQUEST Original;
-    BOOLEAN Direct;
-} OHF_OID_CLONE;
-
 /* ------------------------------------------------------------------ */
 /* Prototipos                                                          */
 /* ------------------------------------------------------------------ */
@@ -252,8 +240,6 @@ static NDIS_STATUS OhfOidRequest(NDIS_HANDLE FilterModuleContext,
 static VOID OhfOidRequestComplete(NDIS_HANDLE FilterModuleContext,
                                   PNDIS_OID_REQUEST OidRequest,
                                   NDIS_STATUS Status);
-static VOID OhfCancelOidRequest(NDIS_HANDLE FilterModuleContext,
-                                PVOID RequestId);
 static VOID OhfDevicePnPEventNotify(NDIS_HANDLE FilterModuleContext,
                                     PNET_DEVICE_PNP_EVENT NetDevicePnPEvent);
 static NDIS_STATUS OhfNetPnPEvent(NDIS_HANDLE FilterModuleContext,
@@ -265,8 +251,6 @@ static NDIS_STATUS OhfDirectOidRequest(NDIS_HANDLE FilterModuleContext,
 static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
                                         PNDIS_OID_REQUEST OidRequest,
                                         NDIS_STATUS Status);
-static VOID OhfCancelDirectOidRequest(NDIS_HANDLE FilterModuleContext,
-                                      PVOID RequestId);
 
 static VOID OhfQueueMacQuery(OHF_ADAPTER *Adapter);
 static VOID OhfMacWorkRoutine(PDEVICE_OBJECT DeviceObject, PVOID Context);
@@ -448,9 +432,6 @@ static NDIS_STATUS OhfAttach(NDIS_HANDLE NdisFilterHandle,
     Adapter->RefCount = 1;                  /* referencia del módulo */
     KeInitializeEvent(&Adapter->RundownEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Adapter->PauseEvent, NotificationEvent, FALSE);
-    InitializeListHead(&Adapter->PendingOidList);
-    InitializeListHead(&Adapter->PendingDirectOidList);
-    KeInitializeSpinLock(&Adapter->PendingOidLock);
 
     OhfCopyName(Adapter->Name, OHFILTER_NAME_CHARS,
                 AttachParameters->BaseMiniportName);
@@ -763,26 +744,36 @@ static VOID OhfReturnNetBufferLists(NDIS_HANDLE FilterModuleContext,
 /* OID, estado y PnP: pass-through                                     */
 /* ------------------------------------------------------------------ */
 
-/* OID de protocolo: se pasa hacia abajo sin tocar. Si NdisFOidRequest
- * devuelve PENDING, la compleción llegará a OhfOidRequestComplete y
- * allí se pasará hacia arriba; si devuelve un estado final, se
- * devuelve tal cual y el handler de compleción no será llamado
- * (contrato NDIS). No contamos OID pendientes para Pause: NDIS
- * secuencia pause/detach respecto a los OID de protocolo, igual que
- * en el sample oficial; los únicos OID que originamos nosotros (MAC)
- * están protegidos por refcount. */
-/* OID de protocolo: CLONAR siempre, nunca reenviar el original.
- * Reenviar el NDIS_OID_REQUEST ajeno tal cual (RequestHandle del
- * protocolo) rompe el contrato de filtro: NDIS espera que el filtro
- * origine su propia petición clonada con su FilterHandle y complete
- * el original en OidRequestComplete. Hacerlo mal es candidato a
- * KMODE_EXCEPTION_NOT_HANDLED dentro de ndis.sys al enlazar, cuando
- * los protocolos lanzan su ráfaga de OID (tercer BSOD: minimal sin
- * handlers OID cargaba, nomac con pass-through OID crasheaba).
- * Patrón del sample oficial ndislwf. */
+/* OID de protocolo: CLONAR siempre, nunca reenviar el original, y
+ * hacerlo EXACTAMENTE como el boilerplate oficial ndislwf de
+ * Microsoft (FilterOidRequest / FilterOidRequestComplete):
+ *  - NdisAllocateCloneOidRequest con nuestro FilterHandle.
+ *  - NO tocar Clone->RequestHandle: el clon conserva el handle del
+ *    protocolo originador. Sobrescribirlo con el FilterHandle (lo
+ *    que haciamos hasta el 2026-12-28) enruta mal la indicacion de
+ *    estado cuando el miniport completa con
+ *    NDIS_STATUS_INDICATION_REQUIRED, frecuente en OID Wi-Fi/DOT11:
+ *    sospechoso principal del BSOD KMODE_EXCEPTION_NOT_HANDLED de
+ *    min-oid en el Realtek USB de Leo.
+ *  - Clone->RequestId = Original->RequestId (explicito, como el
+ *    sample) para que la cancelacion por RequestId siga casando.
+ *  - SourceReserved[0] = Original, sin contexto asignado ni lista
+ *    de pendientes: el sample no los necesita.
+ *  - CancelOidRequestHandler a NULL: NDIS cancela el clon
+ *    automaticamente cuando el protocolo cancela el original.
+ *  - Si NdisFOidRequest no devuelve PENDING, se completa por el
+ *    mismo handler de complecion y se devuelve PENDING, igual que
+ *    el sample; nunca se devuelve el estado final directamente.
+ * No contamos OID pendientes para Pause: NDIS secuencia
+ * pause/detach respecto a los OID de protocolo, igual que en el
+ * sample oficial; los unicos OID que originamos nosotros (MAC)
+ * estan protegidos por refcount. */
 static VOID OhfOidCopyResult(PNDIS_OID_REQUEST Original,
                              PNDIS_OID_REQUEST Clone)
 {
+    /* SupportedRevision: en sets el filtro que completa debe
+     * devolver la revision soportada que reporto el miniport. */
+    Original->SupportedRevision = Clone->SupportedRevision;
     switch (Original->RequestType) {
     case NdisRequestQueryInformation:
     case NdisRequestQueryStatistics:
@@ -798,6 +789,8 @@ static VOID OhfOidCopyResult(PNDIS_OID_REQUEST Original,
             Clone->DATA.SET_INFORMATION.BytesNeeded;
         break;
     case NdisRequestMethod:
+        Original->DATA.METHOD_INFORMATION.OutputBufferLength =
+            Clone->DATA.METHOD_INFORMATION.OutputBufferLength;
         Original->DATA.METHOD_INFORMATION.BytesWritten =
             Clone->DATA.METHOD_INFORMATION.BytesWritten;
         Original->DATA.METHOD_INFORMATION.BytesRead =
@@ -810,70 +803,16 @@ static VOID OhfOidCopyResult(PNDIS_OID_REQUEST Original,
     }
 }
 
-static NDIS_STATUS OhfOidForward(OHF_ADAPTER *Adapter,
-                                 PNDIS_OID_REQUEST OidRequest,
-                                 BOOLEAN Direct)
-{
-    OHF_OID_CLONE *Ctx;
-    PNDIS_OID_REQUEST Clone = NULL;
-    NDIS_STATUS Status;
-    KIRQL OldIrql;
-
-    Ctx = (OHF_OID_CLONE *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                           sizeof(OHF_OID_CLONE),
-                                           OHF_POOL_TAG);
-    if (Ctx == NULL) {
-        return NDIS_STATUS_RESOURCES;
-    }
-    Status = NdisAllocateCloneOidRequest(Adapter->FilterHandle,
-                                         OidRequest, OHF_POOL_TAG,
-                                         &Clone);
-    if (Status != NDIS_STATUS_SUCCESS) {
-        ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
-        return Status;
-    }
-    Ctx->Clone = Clone;
-    Ctx->Original = OidRequest;
-    Ctx->Direct = Direct;
-    Clone->RequestHandle = Adapter->FilterHandle;
-    RtlCopyMemory(Clone->SourceReserved, &Ctx, sizeof(Ctx));
-
-    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
-    InsertTailList(Direct ? &Adapter->PendingDirectOidList
-                          : &Adapter->PendingOidList, &Ctx->Link);
-    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
-
-    Status = Direct ? NdisFDirectOidRequest(Adapter->FilterHandle, Clone)
-                    : NdisFOidRequest(Adapter->FilterHandle, Clone);
-    if (Status != NDIS_STATUS_PENDING) {
-        KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
-        RemoveEntryList(&Ctx->Link);
-        KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
-        OhfOidCopyResult(OidRequest, Clone);
-        NdisFreeCloneOidRequest(Adapter->FilterHandle, Clone);
-        ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
-    }
-    return Status;
-}
-
 static VOID OhfOidCompleteCommon(OHF_ADAPTER *Adapter,
                                  PNDIS_OID_REQUEST Clone,
                                  NDIS_STATUS Status, BOOLEAN Direct)
 {
-    OHF_OID_CLONE *Ctx;
     PNDIS_OID_REQUEST Original;
-    KIRQL OldIrql;
 
-    RtlCopyMemory(&Ctx, Clone->SourceReserved, sizeof(Ctx));
-    Original = Ctx->Original;
-
-    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
-    RemoveEntryList(&Ctx->Link);
-    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
+    RtlCopyMemory(&Original, Clone->SourceReserved, sizeof(Original));
 
     OhfOidCopyResult(Original, Clone);
     NdisFreeCloneOidRequest(Adapter->FilterHandle, Clone);
-    ExFreePoolWithTag(Ctx, OHF_POOL_TAG);
 
     if (Direct) {
         NdisFDirectOidRequestComplete(Adapter->FilterHandle, Original,
@@ -883,32 +822,32 @@ static VOID OhfOidCompleteCommon(OHF_ADAPTER *Adapter,
     }
 }
 
-static VOID OhfOidCancelCommon(OHF_ADAPTER *Adapter, PVOID RequestId,
-                               BOOLEAN Direct)
+static NDIS_STATUS OhfOidForward(OHF_ADAPTER *Adapter,
+                                 PNDIS_OID_REQUEST OidRequest,
+                                 BOOLEAN Direct)
 {
-    PLIST_ENTRY Head = Direct ? &Adapter->PendingDirectOidList
-                              : &Adapter->PendingOidList;
-    PLIST_ENTRY Entry;
-    BOOLEAN Found = FALSE;
-    KIRQL OldIrql;
+    PNDIS_OID_REQUEST Clone = NULL;
+    NDIS_STATUS Status;
 
-    KeAcquireSpinLock(&Adapter->PendingOidLock, &OldIrql);
-    for (Entry = Head->Flink; Entry != Head; Entry = Entry->Flink) {
-        OHF_OID_CLONE *Ctx = CONTAINING_RECORD(Entry, OHF_OID_CLONE, Link);
-        if (Ctx->Original->RequestId == RequestId) {
-            Found = TRUE;
-            break;
-        }
+    Status = NdisAllocateCloneOidRequest(Adapter->FilterHandle,
+                                         OidRequest, OHF_POOL_TAG,
+                                         &Clone);
+    if (Status != NDIS_STATUS_SUCCESS) {
+        return Status;
     }
-    KeReleaseSpinLock(&Adapter->PendingOidLock, OldIrql);
 
-    if (Found) {
-        if (Direct) {
-            NdisFCancelDirectOidRequest(Adapter->FilterHandle, RequestId);
-        } else {
-            NdisFCancelOidRequest(Adapter->FilterHandle, RequestId);
-        }
+    /* RequestHandle NO se toca (ver comentario de cabecera). */
+    Clone->RequestId = OidRequest->RequestId;
+    RtlCopyMemory(Clone->SourceReserved, &OidRequest,
+                  sizeof(OidRequest));
+
+    Status = Direct ? NdisFDirectOidRequest(Adapter->FilterHandle, Clone)
+                    : NdisFOidRequest(Adapter->FilterHandle, Clone);
+    if (Status != NDIS_STATUS_PENDING) {
+        OhfOidCompleteCommon(Adapter, Clone, Status, Direct);
+        Status = NDIS_STATUS_PENDING;
     }
+    return Status;
 }
 
 static NDIS_STATUS OhfOidRequest(NDIS_HANDLE FilterModuleContext,
@@ -942,13 +881,6 @@ static VOID OhfOidRequestComplete(NDIS_HANDLE FilterModuleContext,
     OhfOidCompleteCommon(Adapter, OidRequest, Status, FALSE);
 }
 
-static VOID OhfCancelOidRequest(NDIS_HANDLE FilterModuleContext,
-                                PVOID RequestId)
-{
-    OhfOidCancelCommon((OHF_ADAPTER *)FilterModuleContext, RequestId,
-                       FALSE);
-}
-
 /* OID directo (NDIS 6.30): mismo clonado. Nunca originamos OID
  * directos en la v0. */
 static NDIS_STATUS OhfDirectOidRequest(NDIS_HANDLE FilterModuleContext,
@@ -966,12 +898,6 @@ static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
                          Status, TRUE);
 }
 
-static VOID OhfCancelDirectOidRequest(NDIS_HANDLE FilterModuleContext,
-                                      PVOID RequestId)
-{
-    OhfOidCancelCommon((OHF_ADAPTER *)FilterModuleContext, RequestId,
-                       TRUE);
-}
 
 /* Indicaciones de estado: actualizamos el enlace si es connect/
  * disconnect y siempre pasamos hacia arriba. Tragarse una indicación
@@ -1699,7 +1625,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
 #if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_OID)
     Characteristics.OidRequestHandler = OhfOidRequest;
     Characteristics.OidRequestCompleteHandler = OhfOidRequestComplete;
-    Characteristics.CancelOidRequestHandler = OhfCancelOidRequest;
+    /* CancelOidRequestHandler a NULL a proposito (boilerplate
+     * ndislwf): NDIS cancela el clon automaticamente. */
 #endif
 #if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_PNP_STATUS)
     Characteristics.DevicePnPEventNotifyHandler =
@@ -1711,8 +1638,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     Characteristics.DirectOidRequestHandler = OhfDirectOidRequest;
     Characteristics.DirectOidRequestCompleteHandler =
         OhfDirectOidRequestComplete;
-    Characteristics.CancelDirectOidRequestHandler =
-        OhfCancelDirectOidRequest;
+    /* CancelDirectOidRequestHandler a NULL, mismo criterio. */
 #endif
 
     NdisStatus = NdisFRegisterFilterDriver(DriverObject, NULL,
