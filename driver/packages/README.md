@@ -11,7 +11,9 @@ scripts `instalar-driver.ps1` / `desinstalar-driver.ps1`. Sin claves privadas.
 
 > Los `.zip` van codificados en base64 (`.zip.b64`) porque la herramienta de
 > subida no acepta binarios. El script `desempaquetar.ps1` los decodifica,
-> verifica su SHA-256 y los descomprime en la raíz del proyecto.
+> verifica su SHA-256 y los descomprime en `driver\packages\listos\`, sin
+> ensuciar la raíz del proyecto ni dejar `.zip` sueltos. La carpeta `listos\`
+> está en `.gitignore`: lo extraído no se sube al repo.
 
 ## Orden de la escalera de bisección
 
@@ -33,16 +35,22 @@ git pull
 powershell -ExecutionPolicy Bypass -File .\driver\packages\desempaquetar.ps1
 ```
 
-Eso deja las carpetas `package-<variante>\` en la raíz del proyecto. Para cada
-escalón, en PowerShell como administrador (sustituir `<anterior>` y `<nueva>`;
-la primera vez, anterior = min-oid2):
+Eso deja las carpetas `package-<variante>\` en `driver\packages\listos\`
+(la raíz del proyecto queda limpia). Para cada escalón, en PowerShell como
+administrador (sustituir `<anterior>` y `<nueva>`; la primera vez,
+anterior = min-oid2):
 
 ```powershell
 cd "D:\Programacion\Mis Proyectos\Open Hotspot"
-powershell -ExecutionPolicy Bypass -File .\package-<anterior>\desinstalar-driver.ps1
-powershell -ExecutionPolicy Bypass -File .\package-<nueva>\instalar-driver.ps1 -RutaInf .\package-<nueva>\ohfilter.inf
+powershell -ExecutionPolicy Bypass -File .\driver\packages\listos\package-<anterior>\desinstalar-driver.ps1
+powershell -ExecutionPolicy Bypass -File .\driver\packages\listos\package-<nueva>\instalar-driver.ps1 -RutaInf .\driver\packages\listos\package-<nueva>\ohfilter.inf
 sc.exe query OpenHotspotFilter
 ```
+
+Si de una desempaquetada anterior quedaron carpetas `package-*` o `.zip`
+sueltos en la raíz del proyecto, se pueden borrar sin riesgo: el driver
+instalado vive en el almacén de Windows, no en su carpeta, y el
+desinstalador estará en `driver\packages\listos\package-<variante>\`.
 
 Éxito = servicio **RUNNING** y red intacta; entonces se sigue al siguiente
 escalón.

@@ -1,6 +1,8 @@
 # Open Hotspot - desempaqueta los paquetes firmados de prueba del driver ohfilter.
 # Decodifica los .zip.b64 de esta carpeta, verifica su SHA-256 y los
-# descomprime en la raiz del proyecto (quedan las carpetas package-<variante>).
+# descomprime en driver\packages\listos\ (quedan las carpetas
+# package-<variante> ahi, sin ensuciar la raiz del proyecto ni dejar .zip).
+# Idempotente: se puede correr dos veces, sobrescribe lo extraido.
 # No instala nada: solo deja los paquetes listos para probar en orden.
 # Ver driver\packages\README.md para la escalera y el aviso de riesgo BSOD.
 
@@ -16,7 +18,8 @@ $paquetes = @(
 )
 
 $aqui = $PSScriptRoot
-$raiz = (Resolve-Path (Join-Path $aqui '..\..')).Path
+$listos = Join-Path $aqui 'listos'
+if (-not (Test-Path $listos)) { New-Item -ItemType Directory -Path $listos | Out-Null }
 
 foreach ($p in $paquetes) {
     $b64 = Join-Path $aqui ($p.Zip + '.b64')
@@ -30,12 +33,17 @@ foreach ($p in $paquetes) {
         throw "SHA-256 no coincide en $($p.Zip): $sha (esperado $($p.Sha256)). No se desempaqueta."
     }
 
-    $zip = Join-Path $raiz $p.Zip
-    [IO.File]::WriteAllBytes($zip, $bytes)
-    Expand-Archive -Path $zip -DestinationPath $raiz -Force
-    Write-Host "OK $($p.Zip) -> carpeta package-* en la raiz (SHA-256 verificado)"
+    $zip = Join-Path $listos $p.Zip
+    try {
+        [IO.File]::WriteAllBytes($zip, $bytes)
+        Expand-Archive -Path $zip -DestinationPath $listos -Force
+    }
+    finally {
+        if (Test-Path $zip) { Remove-Item $zip -Force }
+    }
+    Write-Host "OK $($p.Zip) -> driver\packages\listos\package-* (SHA-256 verificado, sin .zip suelto)"
 }
 
 Write-Host ''
-Write-Host 'Paquetes listos. Orden de prueba: min-pnp -> min-cancelsend -> min-directoid -> nomac -> full'
+Write-Host 'Paquetes listos en driver\packages\listos\. Orden de prueba: min-pnp -> min-cancelsend -> min-directoid -> nomac -> full'
 Write-Host 'Ver driver\packages\README.md (aviso de riesgo BSOD incluido).'
