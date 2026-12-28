@@ -191,6 +191,11 @@ public sealed class HotspotIpcClient
             _options.DefaultTimeout, cancellationToken);
 
     /// <summary>Recarga la lista de bloqueo DNS en caliente.</summary>
+    public Task<OwnNetworkNatStatus> GetNatStatsAsync(
+        CancellationToken cancellationToken = default) =>
+        CallAsync<OwnNetworkNatStatus>(
+            "natStats", null, _options.DefaultTimeout, cancellationToken);
+
     public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync(
         CancellationToken cancellationToken = default) =>
         CallAsync<OwnNetworkDnsStatus>(

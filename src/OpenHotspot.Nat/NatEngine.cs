@@ -104,6 +104,25 @@ public sealed class NatOptions
     public ushort PortRangeStart { get; init; } = 49152;
     public ushort PortRangeEnd { get; init; } = 65535;
 
+    /// <summary>
+    /// Intentar preservar el puerto interno como externo (RFC 4787
+    /// REQ-2, defecto). La integracion captura/inyeccion lo apaga y
+    /// usa un rango dedicado por debajo del efimero de Windows
+    /// (32768-49151): asi el driver puede consumir en el upstream
+    /// solo las respuestas dirigidas a ese rango sin tocar el
+    /// trafico propio del PC, cuyos puertos efimeros son >= 49152.
+    /// Con esto apagado, TODO puerto externo sale del rango.
+    /// </summary>
+    public bool PreserveExternalPort { get; init; } = true;
+
+    /// <summary>
+    /// MSS TCP maximo a anunciar (clamp en SYN y SYN-ACK). Null = no
+    /// tocar. Quien integra lo fija a MTU_upstream - 40 si el
+    /// upstream tiene MTU menor que 1500 (p. ej. PPPoE 1492), para
+    /// que el servidor no mande segmentos que haya que fragmentar.
+    /// </summary>
+    public ushort? MaxTcpMss { get; init; }
+
     /// <summary>Maximo de mapeos vivos simultaneos.</summary>
     public int MaxMappings { get; init; } = 16384;
 
@@ -313,9 +332,11 @@ public sealed class NatEngine
             if (_byInternal.Count >= _options.MaxMappings) return null;
         }
 
-        // Preservar puerto interno si esta libre (y no es 0).
+        // Preservar puerto interno si esta libre (y no es 0) y la
+        // configuracion lo permite (ver PreserveExternalPort).
         ushort externalPort;
-        if (p.SrcPort != 0 && !_byExternal.ContainsKey((p.Proto, p.SrcPort)))
+        if (_options.PreserveExternalPort && p.SrcPort != 0
+            && !_byExternal.ContainsKey((p.Proto, p.SrcPort)))
         {
             externalPort = p.SrcPort;
         }
@@ -428,6 +449,7 @@ public sealed class NatEngine
         public required int TotalLength;
         public required int Ttl;
         public required byte TcpFlags;
+        public required int TcpDataOffset; // 0 si no es TCP
     }
 
     private static bool TryParse(ReadOnlySpan<byte> packet, out Parsed parsed, out NatDropReason drop)
@@ -456,6 +478,7 @@ public sealed class NatEngine
         var l4 = packet[ihl..totalLength];
         ushort srcPort, dstPort;
         byte tcpFlags = 0;
+        int tcpDataOffset = 0;
         switch (proto)
         {
             case ProtoUdp:
@@ -472,6 +495,7 @@ public sealed class NatEngine
                 srcPort = ReadU16(l4, 0);
                 dstPort = ReadU16(l4, 2);
                 tcpFlags = l4[13];
+                tcpDataOffset = dataOffset;
                 break;
             default: // ICMP echo: el identificador hace de puerto.
                 if (l4.Length < 8) return false;
@@ -494,6 +518,7 @@ public sealed class NatEngine
             TotalLength = totalLength,
             Ttl = packet[8],
             TcpFlags = tcpFlags,
+            TcpDataOffset = tcpDataOffset,
         };
         drop = NatDropReason.None;
         return true;
@@ -501,7 +526,7 @@ public sealed class NatEngine
 
     // ---- reescritura + checksums ----
 
-    private static void FinishPacket(byte[] packet, Parsed p)
+    private void FinishPacket(byte[] packet, Parsed p)
     {
         packet[8] = (byte)(p.Ttl - 1);
         packet[10] = packet[11] = 0;
@@ -519,6 +544,7 @@ public sealed class NatEngine
         }
         else if (p.Proto == ProtoTcp)
         {
+            ClampTcpMss(packet, p);
             packet[l4Offset + 16] = packet[l4Offset + 17] = 0;
             WriteU16(packet, l4Offset + 16,
                 TransportChecksum(packet, l4Offset, l4Length, p.Proto));
@@ -528,6 +554,40 @@ public sealed class NatEngine
             packet[l4Offset + 2] = packet[l4Offset + 3] = 0;
             WriteU16(packet, l4Offset + 2,
                 Checksum(packet.AsSpan(l4Offset, l4Length)));
+        }
+    }
+
+    // Clamp de MSS: solo en SYN (con o sin ACK) y solo si la opcion
+    // MSS existe y anuncia mas que el maximo configurado. Recorre las
+    // opciones TCP de forma defensiva: cualquier incoherencia deja el
+    // paquete como estaba (el checksum se recalcula despues igual).
+    private void ClampTcpMss(byte[] packet, Parsed p)
+    {
+        if (_options.MaxTcpMss is not { } maxMss) return;
+        if ((p.TcpFlags & 0x02) == 0) return; // sin SYN no hay MSS
+        int optionsStart = p.Ihl + 20;
+        int optionsEnd = p.Ihl + p.TcpDataOffset;
+        if (optionsEnd > p.TotalLength) return;
+        int i = optionsStart;
+        while (i < optionsEnd)
+        {
+            byte kind = packet[i];
+            if (kind == 0) break;          // fin de opciones
+            if (kind == 1) { i++; continue; } // NOP
+            if (i + 1 >= optionsEnd) break;
+            int length = packet[i + 1];
+            if (length < 2 || i + length > optionsEnd) break;
+            if (kind == 2 && length == 4)  // MSS
+            {
+                int announced = (packet[i + 2] << 8) | packet[i + 3];
+                if (announced > maxMss)
+                {
+                    packet[i + 2] = (byte)(maxMss >> 8);
+                    packet[i + 3] = (byte)maxMss;
+                }
+                return;
+            }
+            i += length;
         }
     }
 

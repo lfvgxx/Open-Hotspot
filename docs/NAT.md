@@ -6,10 +6,12 @@ descartado con motivo (`NatDropReason`). Sin sockets, sin driver, sin
 NuGet y con reloj inyectable, así se prueba con tráfico sintético en
 cualquier sistema antes de conectarlo a captura/inyección.
 
-**Estado**: implementado y probado el 2026-12-28 (68 tests sintéticos
-en verde). **No está conectado todavía** ni al servicio ni al driver:
-ICS sigue siendo el modo por defecto y el único que da internet. La
-integración captura → NAT → inyección es el siguiente escalón.
+**Estado**: implementado el 2026-12-28 e integrado captura → NAT →
+inyección el mismo día (router de tramas `NatFrameRouter` en esta
+misma biblioteca, puerta en el servicio, consumo en el driver 0.4;
+90 tests sintéticos en verde). Pendiente de la prueba en la PC de
+Leo con la escalera A (en seco) → B (red propia) de
+`docs/INTEGRACION-NAT.md`. ICS sigue siendo el modo por defecto.
 
 ## API
 
@@ -95,10 +97,13 @@ de tabla.
 
 ## Qué no hace todavía
 
-- No está conectado a captura/inyección ni al servicio (siguiente
-  escalón, con su escalera de prueba en la PC de Leo y rollback a ICS).
+- La integración está hecha pero sin validar aún en hardware
+  (escalera en `docs/INTEGRACION-NAT.md`); hasta entonces ICS es el
+  modo que da internet por defecto.
 - Sin mapeos estáticos/UPnP (T012–T014), sin IPv6, sin ALG
   (FTP/SIP no se reescriben), sin reensamblado de fragmentos, sin
   traducción de errores ICMP con paquete embebido.
-- La IP externa es fija por configuración; quien integra la tomará
-  del adaptador upstream y recreará el motor si cambia.
+- La IP externa es fija por configuración; quien integra la toma
+  del adaptador upstream al arrancar. Si cambia a mitad de sesión,
+  los mapeos mueren y hay que reiniciar el hotspot (detección y
+  recreación automática: trabajo posterior).

@@ -60,15 +60,24 @@ extern "C" {
 /* Versión del driver (informativa, devuelta por GET_VERSION).
  * 0.2 = v0 pass-through + captura opcional (apagada por defecto).
  * 0.3 = 0.2 + inyección de una trama por IOCTL (solo a petición
- * explícita de un administrador/SYSTEM; nada se inyecta solo). */
+ * explícita de un administrador/SYSTEM; nada se inyecta solo).
+ * 0.4 = 0.3 + consumo NAT opcional (apagado por defecto): con una
+ * configuración explícita del servicio, el driver deja de indicar
+ * hacia la pila local los originales que el NAT va a traducir
+ * (salidas de cliente en el AP y respuestas al rango NAT en el
+ * upstream), para que la pila no responda RST/ICMP unreachable a
+ * paquetes que no son suyos. La copia de captura se hace igual.
+ * Sin configuración, o al cerrarse el último handle, pass-through
+ * exacto como en 0.3 (fail-open). */
 #define OHFILTER_DRIVER_MAJOR       0u
-#define OHFILTER_DRIVER_MINOR       3u
+#define OHFILTER_DRIVER_MINOR       4u
 
 /* Capacidades (OHFILTER_VERSION_INFO.Features). Aditivas dentro del
  * protocolo v1: un cliente viejo ignora el campo y un driver viejo
  * responde STATUS_INVALID_DEVICE_REQUEST a los IOCTL nuevos. */
 #define OHFILTER_FEATURE_CAPTURE    0x00000001u
 #define OHFILTER_FEATURE_INJECT     0x00000002u
+#define OHFILTER_FEATURE_CONSUME    0x00000004u
 
 /* Máximo de adaptadores devueltos en una sola llamada GET_COUNTERS.
  * Si hay más módulos adjuntos, AdapterCount vale este máximo,
@@ -131,6 +140,11 @@ extern "C" {
  * llamada, hacia la red (abajo) o hacia la pila local (arriba). */
 #define OHFILTER_IOCTL_INJECT \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+/* Consumo NAT (integración T010/T011): configuración explícita de
+ * qué originales no se indican a la pila local. Apagado por defecto
+ * y con apagado automático al cerrarse el último handle. */
+#define OHFILTER_IOCTL_SET_CONSUME \
+    CTL_CODE(FILE_DEVICE_NETWORK, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 /* ------------------------------------------------------------------ */
 /* Estados de un módulo de filtro (reflejan la máquina de estados     */
@@ -232,7 +246,11 @@ typedef struct _OHFILTER_COUNTERS {
 /*    nunca parte un registro entre dos llamadas.                     */
 /* ------------------------------------------------------------------ */
 
-#define OHFILTER_CAPTURE_CAPACITY   128u
+/* 512 huecos (0.4; eran 128): con el NAT consumiendo originales, un
+ * descarte de captura es un paquete perdido, así que la cola absorbe
+ * ráfagas mayores mientras user-mode drena. ~1 MiB de pool no
+ * paginado asignado solo al encender la captura. */
+#define OHFILTER_CAPTURE_CAPACITY   512u
 #define OHFILTER_CAPTURE_MAX_FRAME  2048u
 /* Buffer de salida máximo aceptado por READ_CAPTURE (1 MiB). El
  * llamante típico usa 256 KiB; el límite evita que un llamante pida
@@ -362,6 +380,84 @@ typedef struct _OHFILTER_INJECT_STATUS {
     UINT32 Reserved1;       /* debe ser 0 */
 } OHFILTER_INJECT_STATUS;
 
+
+/* ------------------------------------------------------------------ */
+/* Consumo NAT (driver 0.4, integración captura -> NAT -> inyección)  */
+/*                                                                    */
+/* Diseño completo en docs/INTEGRACION-NAT.md. Resumen normativo:     */
+/*  - Apagado por defecto. SET_CONSUME con Enabled=1 y una            */
+/*    configuración completa lo enciende; Enabled=0 lo apaga. Al      */
+/*    cerrarse el último handle del dispositivo se apaga solo         */
+/*    (fail-open: si el servicio muere, pass-through exacto).         */
+/*  - Encendido, en Receive el driver NO indica hacia la pila local    */
+/*    (devuelve los NBLs al miniport, o no los indica si venían con   */
+/*    RESOURCES) los paquetes que el NAT de user-mode va a traducir:  */
+/*      a) En el adaptador downstream (AP): IPv4 con origen en la     */
+/*         red interna (y no la gateway) y destino fuera de la red   */
+/*         interna, no multicast ni broadcast.                       */
+/*      b) En el adaptador upstream: IPv4 con destino = IP externa    */
+/*         y puerto TCP/UDP (o identificador ICMP echo reply) dentro */
+/*         de [PortRangeStart, PortRangeEnd], el rango NAT dedicado. */
+/*    Todo lo demás sigue pass-through intacto: ARP, DHCP/DNS hacia   */
+/*    la gateway, cliente a cliente, multicast local, tráfico        */
+/*    propio del PC (puertos efímeros >= 49152, fuera del rango) e    */
+/*    IPv6. La copia de captura se hace antes e igual que siempre:    */
+/*    el servicio traduce desde la copia e inyecta el resultado.      */
+/*  - Sin esto, la pila local respondería RST (TCP) o ICMP port       */
+/*    unreachable (UDP) a las respuestas NAT dirigidas a la IP        */
+/*    externa, porque no hay socket dueño de esos puertos: el NAT     */
+/*    no funcionaría. Es el mismo patrón capturar/pasar/descartar     */
+/*    de los LWF de NAT en user-mode.                                 */
+/*  - Un NBL solo se consume si TODOS sus NET_BUFFERs casan; si        */
+/*    alguno no casa, el NBL entero pasa (no se parten NBLs).         */
+/*  - Validación paranoica: adaptadores existentes y distintos,       */
+/*    máscara contigua, gateway dentro de la red interna, IP          */
+/*    externa fuera de ella, rango de puertos válido y de al menos    */
+/*    1024 puertos. Cualquier duda: STATUS_INVALID_PARAMETER y el     */
+/*    estado anterior no cambia.                                      */
+/* ------------------------------------------------------------------ */
+
+/* Entrada de OHFILTER_IOCTL_SET_CONSUME. Las direcciones IPv4 van en
+ * orden de red (primer octeto primero), como en la trama. Con
+ * Enabled=0 el resto de campos se ignora salvo Size/Version/Flags/
+ * Reserved, que deben ser exactos/cero igual. */
+typedef struct _OHFILTER_CONSUME_CONFIG {
+    UINT32 Size;            /* sizeof(OHFILTER_CONSUME_CONFIG) */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Enabled;         /* 0 = apagar, 1 = encender */
+    UINT32 Flags;           /* debe ser 0 */
+    UINT32 DownstreamIfIndex;
+    UINT32 UpstreamIfIndex;
+    UINT64 DownstreamNetLuid;
+    UINT64 UpstreamNetLuid;
+    UCHAR  InternalNetwork[4];
+    UCHAR  InternalMask[4];
+    UCHAR  GatewayIp[4];
+    UCHAR  ExternalIp[4];
+    UINT32 PortRangeStart;  /* inclusivo */
+    UINT32 PortRangeEnd;    /* inclusivo */
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Reserved1;       /* debe ser 0 */
+} OHFILTER_CONSUME_CONFIG;
+
+/* Salida de SET_CONSUME: estado resultante y contadores acumulativos
+ * de consumidos desde que cargó el driver (no se resetean al
+ * encender/apagar). Con Enabled=0, IfIndex/NetLuid valen 0. */
+typedef struct _OHFILTER_CONSUME_STATUS {
+    UINT32 Size;            /* sizeof(OHFILTER_CONSUME_STATUS) */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Enabled;
+    UINT32 Flags;           /* debe ser 0 */
+    UINT32 DownstreamIfIndex;
+    UINT32 UpstreamIfIndex;
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Reserved1;       /* debe ser 0 */
+    UINT64 DownstreamNetLuid;
+    UINT64 UpstreamNetLuid;
+    UINT64 ConsumedClient;  /* originales de cliente no indicados */
+    UINT64 ConsumedUpstream;/* respuestas NAT no indicadas */
+} OHFILTER_CONSUME_STATUS;
+
 /* ------------------------------------------------------------------ */
 /* Aserciones de tamaño en tiempo de compilación                       */
 /*                                                                     */
@@ -385,6 +481,8 @@ OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_STATUS) == 56, capture_status_siz
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_RECORD) == 48, capture_record_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_INJECT_REQUEST) == 40, inject_request_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_INJECT_STATUS) == 48, inject_status_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CONSUME_CONFIG) == 72, consume_config_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CONSUME_STATUS) == 64, consume_status_size);
 
 #ifdef __cplusplus
 }

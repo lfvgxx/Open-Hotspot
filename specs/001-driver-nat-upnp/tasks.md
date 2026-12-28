@@ -69,9 +69,18 @@ hechas esa fecha. Leo autorizó seguir con la captura.
   con T010/T011.
 - [ ] T010 Conectar DHCP/DNS propios al modo red propia sobre el NAT nuevo
   (sustituye la ruta WinNAT en MiniOS). *Aceptación*: cliente obtiene IP,
-  hostname visible, DNS resuelve.
+  hostname visible, DNS resuelve. Integración implementada 2026-12-28:
+  consumo NAT en el driver 0.4 (sin él la pila respondería RST/ICMP a
+  las respuestas NAT), router de tramas puro + puerta NAT en el
+  servicio, rango de puertos dedicado 32768–49151, RSC desactivado
+  durante la sesión, `ohfilterctl nat-dry-run` (escalón A en seco),
+  `ohctl nat` y `ohctl rollback-ics`; 90 tests sintéticos en verde.
+  Diseño y escalera en `docs/INTEGRACION-NAT.md`. Falta la prueba en
+  la PC de Leo para cerrarla.
 - [ ] T011 Prueba real en la PC de Leo: teléfono navegando en modo red
   propia + vuelta a ICS. *Aceptación*: SC-002 y SC-004 de la spec.
+  Escalera lista: A en seco con ICS (`nat-dry-run`) y solo si valida,
+  B red propia con el teléfono y vuelta con `ohctl rollback-ics`.
 
 **Checkpoint B**: NAT propio verificado. Revisar con Leo antes de UPnP.
 

@@ -10,10 +10,11 @@ namespace OpenHotspot.Core;
 /// <summary>
 /// Cómo se da internet a los clientes. <see cref="Ics"/> es el modo estable
 /// (NAT+DHCP+DNS de Windows). <see cref="OwnNetwork"/> es el modo
-/// experimental «red propia»: NAT WinNAT + DHCP/DNS de Open Hotspot, con
-/// reservas y bloqueo DNS; exige el proveedor NetNat (Hyper-V) y no puede
-/// coexistir con otro NAT en el host. Ver docs/FASE-RED-PROPIA.md y
-/// docs/SPIKE-D.md.
+/// experimental «red propia»: DHCP/DNS de Open Hotspot con reservas y
+/// bloqueo DNS, y NAT propio via driver ohfilter 0.4+ (captura ->
+/// NAT -> inyeccion, funciona en MiniOS sin Hyper-V/WinNAT) o, si el
+/// driver no esta, NAT WinNAT en Windows completos. Ver
+/// docs/INTEGRACION-NAT.md y docs/historico/FASE-RED-PROPIA.md.
 /// </summary>
 public enum NetworkMode
 {
@@ -350,7 +351,9 @@ public sealed record HotspotStatusSnapshot(
     NetworkMode NetworkMode = NetworkMode.Ics,
     string? GatewayAddress = null,
     bool DhcpServerRunning = false,
-    bool DnsServerRunning = false);
+    bool DnsServerRunning = false,
+    string? OwnNetworkBackend = null,
+    int NatActiveMappings = 0);
 
 /// <summary>
 /// Una concesión del DHCP propio, en formato serializable para IPC/UI/CLI
@@ -363,6 +366,35 @@ public sealed record DhcpLeaseSnapshot(
     DateTimeOffset GrantedAt,
     DateTimeOffset ExpiresAt,
     bool IsReservation);
+
+/// <summary>
+/// Estado del NAT propio (integracion captura -> NAT -> inyeccion con
+/// el driver ohfilter 0.4+) para IPC/CLI. Con el hotspot detenido o en
+/// modo ICS/WinNAT, <paramref name="Running"/> es false y el resto
+/// conserva la foto de la ultima sesion si la hubo en este proceso.
+/// </summary>
+public sealed record OwnNetworkNatStatus(
+    bool Running,
+    string Backend,
+    string? ExternalAddress,
+    string? UpstreamConnectionName,
+    string? DownstreamConnectionName,
+    DateTimeOffset? StartedAt,
+    int ActiveMappings,
+    long MappingsCreated,
+    long PacketsOutTranslated,
+    long PacketsInTranslated,
+    long HairpinPackets,
+    long NatDrops,
+    long InjectedUpstream,
+    long InjectedDownstream,
+    long InjectFailures,
+    long CaptureDropped,
+    long ConsumedClient,
+    long ConsumedUpstream,
+    long DroppedNeighborUnknown,
+    long DroppedMalformed,
+    string? LastError);
 
 /// <summary>
 /// Estado del DNS propio para IPC/UI/CLI. Con el hotspot detenido,

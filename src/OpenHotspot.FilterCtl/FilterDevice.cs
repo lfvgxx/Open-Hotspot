@@ -209,6 +209,7 @@ internal sealed class FilterDevice : IDisposable
             Contract.IoctlSetCapture => "SET_CAPTURE",
             Contract.IoctlReadCapture => "READ_CAPTURE",
             Contract.IoctlInject => "INJECT",
+            Contract.IoctlSetConsume => "SET_CONSUME",
             _ => $"0x{ioctl:X8}",
         };
 

@@ -2,14 +2,15 @@
 //  - ICS (defecto, estable): AP + ICS en el orden probado en la fase 0
 //    (primero el AP, después localizar el adaptador virtual, después
 //    activar ICS), revirtiendo en orden inverso si algo falla.
-//  - Red propia (experimental, docs/FASE-RED-PROPIA.md): AP + WinNAT +
-//    DNS/DHCP propios. Preflight completo antes de tocar nada (proveedor
-//    NetNat, NAT ajeno, ruta por defecto, conflicto de subred, puertos
-//    67/53); si el DHCP standalone de ICS aparece con el AP, se para
+//  - Red propia (experimental, docs/INTEGRACION-NAT.md): AP + DNS/DHCP
+//    propios y NAT propio via driver ohfilter 0.4+ (captura -> NAT ->
+//    inyeccion, sin ICS ni WinNAT, va en MiniOS) o, sin driver, NAT
+//    WinNAT en Windows completos. Preflight completo antes de tocar
+//    nada; si el DHCP standalone de ICS aparece con el AP, se para
 //    SharedAccess durante la sesión y se restaura siempre al salir.
-//    Orden: AP -> downstream -> IP gateway/forwarding -> WinNAT -> DNS
-//    -> DHCP anunciando la gateway como DNS. Parada/fallo: rollback
-//    inverso completo vía WinNatManager + estado persistente.
+//    Orden: AP -> downstream -> IP gateway/firewall (+RSC con driver,
+//    +forwarding/WinNAT sin el) -> DNS -> NAT -> DHCP. Parada/fallo:
+//    rollback inverso completo (consumo/captura apagados primero).
 //
 // Notas para quien consume (App/CLI):
 //  - StartAsync/StopAsync están serializados internamente; llamarlos a la
@@ -50,6 +51,8 @@ public sealed class HotspotEngine : IDisposable
     // Red propia (solo se tocan con _gate adquirido, salvo lecturas de
     // estado/estadísticas, que son seguras desde otros hilos).
     private OwnNetworkState? _ownNetworkState;
+    private DriverNatGateway? _driverNatGateway;
+    private string? _ownNetworkBackend;
     private DhcpServer? _dhcpServer;
     private DnsServer? _dnsServer;
     private OwnNetworkDnsStatus? _lastDnsStatus;
@@ -104,6 +107,23 @@ public sealed class HotspotEngine : IDisposable
 
     /// <summary>True si el DNS propio está en marcha (red propia activa).</summary>
     public bool DnsServerRunning => _dnsServer?.IsRunning ?? false;
+
+    /// <summary>"DriverNat"/"WinNat" en la sesion en marcha; null si no.</summary>
+    public string? OwnNetworkBackend => _ownNetworkBackend;
+
+    /// <summary>Estadisticas del NAT propio (foto de la ultima sesion si paro).</summary>
+    public OwnNetworkNatStatus GetNatStatus() =>
+        _driverNatGateway?.GetStatus()
+        ?? new OwnNetworkNatStatus(
+            Running: false,
+            Backend: _ownNetworkBackend ?? "Ninguno",
+            ExternalAddress: null, UpstreamConnectionName: null,
+            DownstreamConnectionName: null, StartedAt: null,
+            ActiveMappings: 0, MappingsCreated: 0, PacketsOutTranslated: 0,
+            PacketsInTranslated: 0, HairpinPackets: 0, NatDrops: 0,
+            InjectedUpstream: 0, InjectedDownstream: 0, InjectFailures: 0,
+            CaptureDropped: 0, ConsumedClient: 0, ConsumedUpstream: 0,
+            DroppedNeighborUnknown: 0, DroppedMalformed: 0, LastError: null);
 
     /// <summary>
     /// Concesiones vigentes del DHCP propio; vacío si la red propia no
@@ -538,11 +558,11 @@ public sealed class HotspotEngine : IDisposable
             StopWatcher();
             StopDhcpNameListener();
 
-            // Red propia: DHCP/DNS primero, después deshacer WinNAT en
-            // orden inverso (firewall, NAT, forwarding, IP gateway,
-            // SharedAccess) y por último el AP, que fue lo primero en
-            // arrancar.
+            // Red propia: NAT propio primero (consumo apagado =
+            // pass-through inmediato), DHCP/DNS despues y deshacer el
+            // montaje en orden inverso; por ultimo el AP.
             await StopOwnNetworkServersAsync().ConfigureAwait(false);
+            _ownNetworkBackend = null;
             if (_ownNetworkState is not null)
             {
                 OwnNetworkState ownState = _ownNetworkState;
@@ -731,7 +751,7 @@ public sealed class HotspotEngine : IDisposable
                     "NotAdministrator",
                     "El modo red propia necesita ejecutarse como administrador " +
                     "(o a través del servicio Open Hotspot) para crear el punto " +
-                    "de acceso, el NAT WinNAT y las reglas de firewall. Sin el " +
+                    "de acceso, el NAT propio y las reglas de firewall. Sin el " +
                     "servicio, cierra el programa, haz clic derecho sobre él y " +
                     "elige «Ejecutar como administrador».");
             }
@@ -772,10 +792,31 @@ public sealed class HotspotEngine : IDisposable
                 throw new HotspotException(
                     "SubnetConflict", preflight.SubnetConflict.Message);
 
-            // Preflight 2 (WinNAT): proveedor presente, sin NAT ajeno,
-            // ruta por defecto por el upstream elegido.
+            // Preflight 2: backend NAT. Con driver ohfilter 0.4+ se
+            // usa el NAT propio (sin WinNAT ni ruta por defecto
+            // obligada: inyectamos por el upstream elegido). Sin
+            // driver, la ruta WinNAT de siempre con sus puertas.
             (int? upstreamIndex, List<IPAddress> upstreamDns) =
                 ResolveNicInfo(preflight.Upstream.Guid);
+            FilterDriverClient? driverProbe =
+                FilterDriverClient.TryOpen(out string driverReason);
+            OwnNetworkNatBackend backend = driverProbe is not null
+                ? OwnNetworkNatBackend.DriverNat
+                : OwnNetworkNatBackend.WinNat;
+            if (driverProbe is not null)
+            {
+                _log.Info(
+                    $"Red propia: driver ohfilter {driverProbe.DriverMajor}." +
+                    $"{driverProbe.DriverMinor} con captura+inyeccion+consumo; " +
+                    "backend NAT propio (sin ICS ni WinNAT).");
+                driverProbe.Dispose();
+            }
+            else
+            {
+                _log.Warn(
+                    $"Red propia: sin driver NAT utilizable ({driverReason}); " +
+                    "se intentara la ruta WinNAT.");
+            }
             OwnNetworkPlan plan = OwnNetworkPlan.Resolve(settings, upstreamDns);
             _log.Info(
                 $"Red propia: pool DHCP {plan.PoolStart}–{plan.PoolEnd}, " +
@@ -800,7 +841,10 @@ public sealed class HotspotEngine : IDisposable
                 RaiseWarning(warning);
             }
 
-            WinNatQueryResult query = await _winNatManager.QueryAsync(
+            WinNatQueryResult? query = null;
+            if (backend == OwnNetworkNatBackend.WinNat)
+            {
+            query = await _winNatManager.QueryAsync(
                 preflight.Upstream.Name, gateway: gateway).ConfigureAwait(false);
             bool adoptNat = _winNatManager.ValidateNatPreflight(
                 query, plan.SubnetPrefix);
@@ -809,8 +853,9 @@ public sealed class HotspotEngine : IDisposable
                   $"({plan.SubnetPrefix}); se adoptará."
                 : "Red propia: proveedor WinNAT presente y sin NAT ajeno. " +
                   "Puertas 1 y 2 del spike D superadas.");
+            }
 
-            if (query.DefaultRoutes.Count > 0)
+            if (query is not null && query.DefaultRoutes.Count > 0)
             {
                 DefaultRouteInfo best = query.DefaultRoutes[0];
                 bool viaUpstream =
@@ -836,7 +881,7 @@ public sealed class HotspotEngine : IDisposable
                     $"Red propia: la ruta por defecto sale por " +
                     $"«{best.InterfaceAlias}» (puerta {best.NextHop}), como debe.");
             }
-            else
+            else if (query is not null)
             {
                 _log.Warn(
                     "Red propia: no se detectó ruta por defecto IPv4; se sigue, " +
@@ -908,7 +953,8 @@ public sealed class HotspotEngine : IDisposable
             await EnsureOwnNetworkPortsFreeAsync(gateway, downstream)
                 .ConfigureAwait(false);
 
-            // 4) IP gateway + forwarding + WinNAT + firewall.
+            // 4) IP gateway + firewall (+RSC con driver; +forwarding
+            // y WinNAT sin el).
             OwnNetworkState ownState = await _winNatManager.SetupAsync(
                 new OwnNetworkSetupRequest(
                     Gateway: gateway,
@@ -918,9 +964,11 @@ public sealed class HotspotEngine : IDisposable
                     UpstreamAlias: preflight.Upstream.Name,
                     UpstreamInterfaceIndex: upstreamIndex ?? 0,
                     SharedAccessWasRunning: sharedAccessWasRunning,
-                    StoppedSharedAccess: _stoppedSharedAccess))
+                    StoppedSharedAccess: _stoppedSharedAccess),
+                backend)
                 .ConfigureAwait(false);
             _ownNetworkState = ownState;
+            _ownNetworkBackend = backend.ToString();
 
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -964,6 +1012,16 @@ public sealed class HotspotEngine : IDisposable
             _log.Info(
                 $"Red propia: DNS propio en marcha ({dnsServer.BlockedDomainCount} " +
                 "dominio(s) bloqueado(s) cargado(s)).");
+
+            // 5D) NAT propio sobre el driver (antes del DHCP: el
+            // primer paquete del cliente ya se traduce).
+            if (backend == OwnNetworkNatBackend.DriverNat)
+            {
+                await StartDriverNatAsync(
+                    preflight.Upstream, downstream,
+                    upstreamIndex, downstreamIndex.Value, gateway)
+                    .ConfigureAwait(false);
+            }
 
             // 6) DHCP propio anunciando gateway como gateway y DNS.
             _log.Info(
@@ -1018,8 +1076,10 @@ public sealed class HotspotEngine : IDisposable
                 $"upstream «{_upstreamConnectionName}» -> downstream " +
                 $"«{_downstreamConnectionName}», clientes en " +
                 $"{plan.SubnetPrefix} (pool {plan.PoolStart}–{plan.PoolEnd}), " +
-                $"NAT WinNAT «{WinNatManager.NatName}», DHCP/DNS propios en " +
-                $"{gateway}.");
+                (backend == OwnNetworkNatBackend.DriverNat
+                    ? "NAT propio via driver ohfilter (captura/consumo/inyeccion), "
+                    : $"NAT WinNAT «{WinNatManager.NatName}», ") +
+                $"DHCP/DNS propios en {gateway}.");
         }
         catch (OperationCanceledException)
         {
@@ -1234,9 +1294,20 @@ public sealed class HotspotEngine : IDisposable
         "servidor DHCP/DNS local o un hotspot de otro programa), ciérralo " +
         "y reintenta; o usa el modo ICS.");
 
-    /// <summary>Para DHCP/DNS propios si están en marcha (idempotente).</summary>
+    /// <summary>
+    /// Para NAT propio, DHCP y DNS si estan en marcha (idempotente).
+    /// El NAT va primero: apagar el consumo devuelve el trafico a
+    /// pass-through al instante (fail-open).
+    /// </summary>
     private async Task StopOwnNetworkServersAsync()
     {
+        if (_driverNatGateway is not null)
+        {
+            DriverNatGateway gateway = _driverNatGateway;
+            // No se anula: GetNatStatus conserva la foto de la sesion.
+            gateway.Stop();
+        }
+
         if (_dhcpServer is not null)
         {
             DhcpServer dhcp = _dhcpServer;
@@ -1341,6 +1412,7 @@ public sealed class HotspotEngine : IDisposable
 
     private void OnDhcpLeaseGranted(object? sender, DhcpLeaseEventArgs e)
     {
+        LearnNatClient(e.Lease.IpAddress, e.Lease.MacAddress);
         _log.Info(
             $"Red propia: concesión DHCP {e.Lease.IpAddress} a {e.Lease.MacAddress}" +
             (e.Lease.Hostname is not null ? $" «{e.Lease.Hostname}»" : "") +
@@ -1353,15 +1425,179 @@ public sealed class HotspotEngine : IDisposable
         }
     }
 
-    private void OnDhcpLeaseRenewed(object? sender, DhcpLeaseEventArgs e) =>
+    private void OnDhcpLeaseRenewed(object? sender, DhcpLeaseEventArgs e)
+    {
+        LearnNatClient(e.Lease.IpAddress, e.Lease.MacAddress);
         _log.Info(
             $"Red propia: concesión DHCP renovada {e.Lease.IpAddress} a " +
             $"{e.Lease.MacAddress} hasta {e.Lease.ExpiresAt.ToLocalTime():HH:mm}.");
+    }
 
     private void OnDhcpLeaseEnded(object? sender, DhcpLeaseEventArgs e) =>
         _log.Info(
             $"Red propia: concesión DHCP terminada {e.Lease.IpAddress} de " +
             $"{e.Lease.MacAddress} ({e.EndReason}).");
+
+
+    /// <summary>Siembra la MAC de un cliente en el NAT propio (DHCP).</summary>
+    private void LearnNatClient(IPAddress ip, string macAddress)
+    {
+        if (_driverNatGateway is null) return;
+        string hex = macAddress.Replace(":", "").Replace("-", "");
+        if (hex.Length != 12) return;
+        try
+        {
+            byte[] mac = Convert.FromHexString(hex);
+            _driverNatGateway.LearnClient(ip, mac);
+        }
+        catch (FormatException) { /* MAC rara: el router la aprendera por captura */ }
+    }
+
+    /// <summary>
+    /// Arranca la puerta NAT sobre el driver: resuelve identidades de
+    /// adaptador en el driver (IfIndex/NetLuid/MAC), IP externa y red
+    /// upstream, y enciende captura+consumo+bucle. Cualquier fallo
+    /// lanza HotspotException accionable y el arranque revierte todo
+    /// (ICS sigue disponible); nunca queda un NAT a medias.
+    /// </summary>
+    private async Task StartDriverNatAsync(
+        ConnectionInfo upstream, ConnectionInfo downstream,
+        int? upstreamIndex, int downstreamIndex, IPAddress gateway)
+    {
+        FilterDriverClient driver = FilterDriverClient.TryOpen(
+            out string reason)
+            ?? throw new HotspotException(
+                "DriverNatUnavailable",
+                $"El driver NAT dejo de responder antes de arrancar ({reason}). " +
+                "Se revierte la red propia; el modo ICS sigue disponible.");
+        try
+        {
+            // La MAC del adaptador virtual puede tardar un poco tras
+            // el Restart (consulta OID en work item): reintentar ~5 s.
+            FilterAdapterInfo? down = null;
+            FilterAdapterInfo? up = null;
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                IReadOnlyList<FilterAdapterInfo> adapters = driver.GetAdapters();
+                down = MatchFilterAdapter(adapters, downstreamIndex, downstream.Name);
+                up = MatchFilterAdapter(adapters, upstreamIndex, upstream.Name);
+                if (down?.MacAddress is { Length: 6 }
+                    && up?.MacAddress is { Length: 6 })
+                    break;
+                await Task.Delay(500).ConfigureAwait(false);
+            }
+            if (down is null || up is null)
+            {
+                throw new HotspotException(
+                    "DriverNatAdapterNotFound",
+                    "El driver ohfilter no ve uno de los adaptadores " +
+                    $"(downstream «{downstream.Name}» IfIndex {downstreamIndex}, " +
+                    $"upstream «{upstream.Name}» IfIndex " +
+                    $"{upstreamIndex?.ToString() ?? "?"}). Sin identidad en el " +
+                    "driver no hay NAT propio; se revierte y el modo ICS " +
+                    "sigue disponible. Revisa con «ohfilterctl counters» " +
+                    "que el filtro esta enlazado a ambos.");
+            }
+
+            (IPAddress external, string upstreamCidr, IPAddress? upstreamGateway,
+             int mtu) = ResolveUpstreamNetwork(upstream);
+
+            var natGateway = new DriverNatGateway(_log, OnDriverNatFatal);
+            _driverNatGateway = natGateway;
+            natGateway.Start(driver, new DriverNatConfig(
+                Gateway: gateway,
+                ExternalAddress: external,
+                UpstreamNetworkCidr: upstreamCidr,
+                UpstreamGateway: upstreamGateway,
+                Downstream: down,
+                Upstream: up,
+                UpstreamMtu: mtu));
+            // El handle ya lo posee la puerta NAT.
+            driver = null!;
+        }
+        finally
+        {
+            driver?.Dispose();
+        }
+    }
+
+    private void OnDriverNatFatal(string message)
+    {
+        RaiseWarning(new DiagnosticWarning(
+            "DriverNatFailed",
+            $"El NAT propio se detuvo por un error ({message}). El hotspot " +
+            "se apaga limpio para no dejar la red a medias; vuelve a ICS " +
+            "con «ohctl rollback-ics» o desde la app.",
+            IsBlocking: true));
+        // Fuera del hilo del bucle NAT y sin bloquear el gate: la
+        // parada espera su turno si un arranque sigue en curso.
+        _ = Task.Run(async () =>
+        {
+            try { await StopAsync().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                _log.Error("No se pudo detener el hotspot tras el fallo del NAT.", ex);
+            }
+        });
+    }
+
+    private static FilterAdapterInfo? MatchFilterAdapter(
+        IReadOnlyList<FilterAdapterInfo> adapters, int? ifIndex, string name)
+    {
+        if (ifIndex is { } index)
+        {
+            FilterAdapterInfo? byIndex =
+                adapters.FirstOrDefault(a => a.IfIndex == (uint)index);
+            if (byIndex is not null) return byIndex;
+        }
+        return adapters.FirstOrDefault(a =>
+            string.Equals(a.InstanceName, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// IP externa, CIDR, puerta y MTU del upstream desde
+    /// NetworkInterface (por GUID de conexion). Lanza si no hay IPv4
+    /// utilizable: sin IP externa no hay NAT.
+    /// </summary>
+    private (IPAddress External, string Cidr, IPAddress? Gateway, int Mtu)
+        ResolveUpstreamNetwork(ConnectionInfo upstream)
+    {
+        string wanted = IcsManager.NormalizeGuid(upstream.Guid);
+        foreach (NetworkInterface nic in
+                 NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (IcsManager.NormalizeGuid(nic.Id) != wanted)
+                continue;
+            IPInterfaceProperties props = nic.GetIPProperties();
+            UnicastIPAddressInformation? unicast = props.UnicastAddresses
+                .FirstOrDefault(a =>
+                    a.Address.AddressFamily
+                        == System.Net.Sockets.AddressFamily.InterNetwork
+                    && !a.Address.ToString().StartsWith("169.254."));
+            if (unicast is null)
+                break;
+            IPAddress external = unicast.Address;
+            IPAddress mask = unicast.IPv4Mask;
+            byte[] ipBytes = external.GetAddressBytes();
+            byte[] maskBytes = mask.GetAddressBytes();
+            int bits = maskBytes.Sum(b =>
+                System.Numerics.BitOperations.PopCount((uint)b));
+            string network = string.Join(".", ipBytes.Zip(maskBytes,
+                (i, m) => (i & m).ToString()));
+            IPAddress? gateway = props.GatewayAddresses
+                .Select(g => g.Address)
+                .FirstOrDefault(a =>
+                    a.AddressFamily
+                        == System.Net.Sockets.AddressFamily.InterNetwork);
+            int mtu = props.GetIPv4Properties()?.Mtu ?? 1500;
+            return (external, $"{network}/{bits}", gateway, mtu);
+        }
+        throw new HotspotException(
+            "DriverNatNoExternalIp",
+            $"La conexion upstream «{upstream.Name}» no tiene una IPv4 " +
+            "utilizable para el NAT propio. Comprueba que tiene internet " +
+            "y reintenta; o usa el modo ICS.");
+    }
 
     /// <summary>
     /// Índice IPv4 y DNS IPv4 de la interfaz de una conexión ICS, por GUID.

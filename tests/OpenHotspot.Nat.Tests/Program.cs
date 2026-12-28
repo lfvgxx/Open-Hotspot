@@ -352,5 +352,190 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
     now = DateTimeOffset.UnixEpoch;
 }
 
+
+// ---------- integracion: rango dedicado sin preservacion + MSS ----------
+{
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+        MaxTcpMss = 1452,
+    });
+    var udp = nat.TranslateOutbound(Udp(ClientA, Server, 50000, 53, new byte[] { 1 }));
+    Check(udp.Translated && Get16(udp.Packet!, 20) is >= 32768 and <= 49151,
+        "rango dedicado: puerto externo dentro de 32768-49151 sin preservar");
+    // SYN con MSS 1460 -> clamp a 1452; SYN-ACK entrante tambien.
+    var synL4 = new byte[24];
+    Put16(synL4, 0, 40000); Put16(synL4, 2, 443);
+    synL4[12] = 0x60; synL4[13] = 0x02; Put16(synL4, 14, 65535);
+    synL4[20] = 2; synL4[21] = 4; Put16(synL4, 22, 1460);
+    Put16(synL4, 16, Sum16(Ip(ClientA).Concat(Ip(Server))
+        .Concat(new byte[] { 0, 6, 0, 24 }).Concat(synL4)));
+    var syn = nat.TranslateOutbound(Packet(ClientA, Server, 6, synL4));
+    Check(syn.Translated && Get16(syn.Packet!, 42) == 1452 && L4ChecksumOk(syn.Packet!),
+        "MSS clamp en SYN saliente con checksum valido");
+    int extPort = Get16(syn.Packet!, 20);
+    var ackL4 = new byte[24];
+    Put16(ackL4, 0, 443); Put16(ackL4, 2, extPort);
+    ackL4[12] = 0x60; ackL4[13] = 0x12; Put16(ackL4, 14, 65535);
+    ackL4[20] = 2; ackL4[21] = 4; Put16(ackL4, 22, 1460);
+    Put16(ackL4, 16, Sum16(Ip(Server).Concat(Ip(Ext))
+        .Concat(new byte[] { 0, 6, 0, 24 }).Concat(ackL4)));
+    var synAck = nat.TranslateInbound(Packet(Server, Ext, 6, ackL4));
+    Check(synAck.Translated && Get16(synAck.Packet!, 42) == 1452,
+        "MSS clamp en SYN-ACK entrante");
+}
+
+// ---------- router de tramas (clasificacion captura -> inyeccion) ----------
+{
+    byte[] Mac(string s) => s.Split(':').Select(x => Convert.ToByte(x, 16)).ToArray();
+    byte[] Frame(byte[] dst, byte[] src, ushort type, byte[] payload)
+    {
+        var f = new byte[14 + payload.Length];
+        dst.CopyTo(f, 0); src.CopyTo(f, 6); Put16(f, 12, type);
+        payload.CopyTo(f, 14);
+        return f;
+    }
+    var apMac = Mac("02:00:00:00:00:01");
+    var upMac = Mac("02:00:00:00:00:02");
+    var clientMac = Mac("02:00:00:00:00:0A");
+    var clientBMac = Mac("02:00:00:00:00:0B");
+    var gwMac = Mac("02:00:00:00:00:FE");
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    var router = new NatFrameRouter(new NatRouterConfig
+    {
+        GatewayAddress = IPAddress.Parse("192.168.138.1"),
+        InternalNetworkCidr = "192.168.138.0/24",
+        ExternalAddress = IPAddress.Parse(Ext),
+        UpstreamNetworkCidr = "192.168.1.0/24",
+        UpstreamGateway = IPAddress.Parse("192.168.1.1"),
+        DownstreamIfIndex = 10, DownstreamNetLuid = 100,
+        DownstreamMac = apMac,
+        UpstreamIfIndex = 20, UpstreamNetLuid = 200,
+        UpstreamMac = upMac,
+    }, nat, ip => ip.ToString() == "192.168.1.1" ? gwMac : null);
+    CapturedFrame RxDown(byte[] f) => new(CapturedDirection.Rx, 10, 100, f);
+    CapturedFrame RxUp(byte[] f) => new(CapturedDirection.Rx, 20, 200, f);
+
+    // Salida de cliente: inyectar por upstream, MAC destino = puerta
+    // upstream, origen = MAC upstream, IP origen traducida.
+    var outDecision = router.Process(RxDown(Frame(apMac, clientMac, 0x0800,
+        Udp(ClientA, Server, 50000, 53, new byte[] { 9 }))));
+    Eq(RouteDecisionKind.InjectUpstream, outDecision.Kind,
+        "router: salida de cliente -> inyectar upstream");
+    Check(outDecision.FrameToInject![..6].SequenceEqual(gwMac)
+        && outDecision.FrameToInject[6..12].SequenceEqual(upMac)
+        && GetIp(outDecision.FrameToInject, 14 + 12) == Ext,
+        "router: trama saliente con MACs e IP traducida correctas");
+    int mappedPort = Get16(outDecision.FrameToInject!, 14 + 20);
+    Check(mappedPort is >= 32768 and <= 49151,
+        "router: puerto mapeado en rango dedicado");
+
+    // Respuesta upstream al puerto mapeado: inyectar por el AP al cliente.
+    var inDecision = router.Process(RxUp(Frame(upMac, gwMac, 0x0800,
+        Udp(Server, Ext, 53, mappedPort, new byte[] { 7 }))));
+    Eq(RouteDecisionKind.InjectDownstream, inDecision.Kind,
+        "router: respuesta NAT -> inyectar downstream");
+    Check(inDecision.FrameToInject![..6].SequenceEqual(clientMac)
+        && GetIp(inDecision.FrameToInject, 14 + 16) == ClientA,
+        "router: respuesta entregada a la MAC/IP del cliente");
+
+    // Trafico propio del PC en upstream (puerto efimero): ignorar.
+    Eq(RouteDecisionKind.IgnoreHostTraffic, router.Process(RxUp(
+        Frame(upMac, gwMac, 0x0800,
+            Udp(Server, Ext, 443, 52000, new byte[] { 1 })))).Kind,
+        "router: respuesta a puerto efimero del PC ignorada");
+    // Eco TX de lo inyectado: ignorar (sin bucle).
+    Eq(RouteDecisionKind.IgnoreHostTraffic, router.Process(
+        new CapturedFrame(CapturedDirection.Tx, 20, 200,
+            outDecision.FrameToInject!)).Kind,
+        "router: eco TX ignorado");
+    // DNS a la gateway y DHCP: local, lo atiende la pila.
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(RxDown(
+        Frame(apMac, clientMac, 0x0800,
+            Udp(ClientA, "192.168.138.1", 50001, 53, new byte[] { 1 })))).Kind,
+        "router: DNS a la gateway es local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(RxDown(
+        Frame(Mac("FF:FF:FF:FF:FF:FF"), clientMac, 0x0800,
+            Udp("0.0.0.0", "255.255.255.255", 68, 67, new byte[] { 1 })))).Kind,
+        "router: DHCP broadcast es local");
+    // Cliente a cliente y multicast local: local.
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(RxDown(
+        Frame(clientBMac, clientMac, 0x0800,
+            Udp(ClientA, ClientB, 50002, 50003, new byte[] { 1 })))).Kind,
+        "router: cliente a cliente es local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(RxDown(
+        Frame(Mac("01:00:5E:00:00:FB"), clientMac, 0x0800,
+            Udp(ClientA, "224.0.0.251", 5353, 5353, new byte[] { 1 })))).Kind,
+        "router: multicast mDNS es local");
+    // ARP de cliente: local y aprende la MAC.
+    var arp = new byte[28];
+    Put16(arp, 0, 1); Put16(arp, 2, 0x0800); arp[4] = 6; arp[5] = 4;
+    Put16(arp, 6, 1); clientBMac.CopyTo(arp, 8);
+    Ip(ClientB).CopyTo(arp, 14); Ip("192.168.138.1").CopyTo(arp, 24);
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(RxDown(
+        Frame(Mac("FF:FF:FF:FF:FF:FF"), clientBMac, 0x0806, arp))).Kind,
+        "router: ARP es local");
+    // Otro adaptador: ajeno.
+    Eq(RouteDecisionKind.IgnoreForeign, router.Process(
+        new CapturedFrame(CapturedDirection.Rx, 99, 900,
+            Frame(apMac, clientMac, 0x0800,
+                Udp(ClientA, Server, 50000, 53, new byte[] { 1 })))).Kind,
+        "router: otro adaptador ignorado");
+    // Entrante al rango NAT sin mapeo: descarte del motor.
+    var noMapping = router.Process(RxUp(Frame(upMac, gwMac, 0x0800,
+        Udp(Server, Ext, 53, 40000, new byte[] { 1 }))));
+    Check(noMapping.Kind == RouteDecisionKind.DropByNat
+        && noMapping.DropReason == NatDropReason.NoMapping,
+        "router: entrante sin mapeo descartado por el NAT");
+    // Trama truncada de cliente: descarte contado, no inyeccion.
+    Eq(RouteDecisionKind.DropMalformed, router.Process(
+        new CapturedFrame(CapturedDirection.Rx, 10, 100,
+            Frame(apMac, clientMac, 0x0800,
+                Udp(ClientA, Server, 50004, 53, new byte[100])),
+            Truncated: true)).Kind,
+        "router: trama truncada descartada");
+    // Destino en la subred upstream: siguiente salto = el destino;
+    // sin MAC conocida se descarta contado.
+    Eq(RouteDecisionKind.DropNeighborUnknown, router.Process(RxDown(
+        Frame(apMac, clientMac, 0x0800,
+            Udp(ClientA, "192.168.1.50", 50005, 80, new byte[] { 1 })))).Kind,
+        "router: vecino upstream sin MAC descartado contado");
+    // Hairpinning: A envia a la IP externa:puerto mapeado de B.
+    var bOut = router.Process(RxDown(Frame(apMac, clientBMac, 0x0800,
+        Udp(ClientB, Server, 51000, 53, new byte[] { 1 }))));
+    int bPort = Get16(bOut.FrameToInject!, 14 + 20);
+    var hairpin = router.Process(RxDown(Frame(apMac, clientMac, 0x0800,
+        Udp(ClientA, Ext, 52000, bPort, new byte[] { 3 }))));
+    Check(hairpin.Kind == RouteDecisionKind.InjectDownstream && hairpin.Hairpin
+        && hairpin.FrameToInject![..6].SequenceEqual(clientBMac),
+        "router: hairpinning vuelve por el AP al otro cliente");
+    // VLAN en la trama capturada: se clasifica igual, inyeccion sin VLAN.
+    var vlanPayload = Udp(ClientA, Server, 50006, 53, new byte[] { 1 });
+    var vlanFrame = new byte[18 + vlanPayload.Length];
+    apMac.CopyTo(vlanFrame, 0); clientMac.CopyTo(vlanFrame, 6);
+    Put16(vlanFrame, 12, 0x8100); Put16(vlanFrame, 14, 7);
+    Put16(vlanFrame, 16, 0x0800); vlanPayload.CopyTo(vlanFrame, 18);
+    var vlanDecision = router.Process(RxDown(vlanFrame));
+    Check(vlanDecision.Kind == RouteDecisionKind.InjectUpstream
+        && Get16(vlanDecision.FrameToInject!, 12) == 0x0800,
+        "router: trama con VLAN clasificada, inyeccion sin VLAN");
+    // Estadisticas coherentes con lo procesado.
+    var stats = router.Statistics;
+    Check(stats.InjectedUpstream == 3 && stats.InjectedDownstream == 2
+        && stats.Hairpin == 1 && stats.LearnedClients == 2,
+        "router: estadisticas coherentes");
+}
+
 Console.WriteLine($"NAT tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

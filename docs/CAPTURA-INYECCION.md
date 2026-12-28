@@ -1,10 +1,11 @@
 # Captura e inyección driver ↔ user-mode — contrato (T007) y escalones 1–2 (T008)
 
-**Estado**: captura implementada en el driver 0.2 (apagada por
-defecto) y **validada en la PC de Leo el 2026-12-28** (200 paquetes
-TX/RX reales, 0 descartados, 1 truncado con bandera correcta, sin
-BSOD). Inyección implementada en el driver 0.3 según el diseño de
-este documento, pendiente de prueba en la PC de Leo.
+**Estado**: captura (0.2) e inyección (0.3) **validadas en la PC de
+Leo el 2026-12-28** (captura: 200 paquetes reales, 0 descartados;
+inyección: «Inyección verificada», inyectados 2, fallidos 0; sin
+BSOD en ninguna). Consumo NAT implementado en el driver 0.4 para la
+integración captura → NAT → inyección, pendiente de prueba con la
+escalera de `docs/INTEGRACION-NAT.md`.
 
 **Contexto**: `specs/001-driver-nat-upnp/` (fase B). El diseño sigue
 el patrón tipo Connectify ya decidido (ADR-0002): driver LWF pequeño
@@ -56,12 +57,14 @@ driver 0.3 y uno nuevo detecta capacidades por
 | `OHFILTER_IOCTL_SET_CAPTURE` | `0x803`, write | `OHFILTER_CAPTURE_CONFIG` (24 B) | `OHFILTER_CAPTURE_STATUS` (56 B) |
 | `OHFILTER_IOCTL_READ_CAPTURE` | `0x804`, read | `OHFILTER_REQUEST` (8 B) | `OHFILTER_CAPTURE_STATUS` + registros completos |
 | `OHFILTER_IOCTL_INJECT` | `0x805`, write | `OHFILTER_INJECT_REQUEST` (40 B) + trama | `OHFILTER_INJECT_STATUS` (48 B) |
+| `OHFILTER_IOCTL_SET_CONSUME` | `0x806`, write | `OHFILTER_CONSUME_CONFIG` (72 B) | `OHFILTER_CONSUME_STATUS` (64 B) |
 
 ### SET_CAPTURE
 
 `Enabled` debe ser 0 o 1; `Flags`/`Reserved` deben ser 0 (reservados
 para filtros futuros por adaptador/MAC). Encender asigna la cola
-(128 huecos × 2048 B de trama ≈ 268 KiB de pool no paginado);
+(512 huecos × 2048 B de trama ≈ 1 MiB de pool no paginado desde el
+0.4; eran 128 huecos ≈ 268 KiB);
 encender dos veces conserva la cola y su contenido. Apagar libera la
 cola y **descarta lo que quedara en ella**: quien captura drena
 antes de apagar (`ohfilterctl capture` lo hace). Si la asignación
@@ -235,3 +238,19 @@ escalón de inyección: `version` anuncia inyección,
 `inject-test` verifica en captura el ARP saliente y la trama
 0x88B5 entrante con totales inyectados subiendo y fallidos a cero,
 red e ICS intactos durante y después, y desinstalación limpia.
+
+
+## Consumo NAT (driver 0.4)
+
+`OHFILTER_IOCTL_SET_CONSUME` (`0x806`, write, `METHOD_BUFFERED`),
+apagado por defecto y con apagado automático al cerrarse el último
+handle. Con la configuración explícita del servicio (adaptadores
+downstream/upstream por IfIndex+NetLuid, red interna, gateway, IP
+externa y rango de puertos NAT dedicado), en Receive el driver no
+indica a la pila local los originales que el NAT va a traducir:
+salidas de cliente en el AP y respuestas al rango NAT en el
+upstream. Sin esto la pila respondería RST/ICMP unreachable a las
+respuestas NAT. Todo lo demás sigue pass-through y la copia de
+captura se hace antes e igual. Diseño completo, reglas exactas y
+escalera de prueba en `docs/INTEGRACION-NAT.md`; el contrato
+normativo sigue siendo `ohfilter_ioctl.h` y sus espejos C#.

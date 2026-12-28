@@ -68,6 +68,8 @@ internal static class Program
                 "rename" => await RenameAsync(rest),
                 "mode" => await ModeAsync(rest),
                 "dns" => await DnsAsync(rest),
+                "nat" => await NatAsync(rest),
+                "rollback-ics" => await RollbackIcsAsync(rest),
                 "leases" => await LeasesAsync(rest),
                 "reserve" => await ReserveAsync(rest),
                 "unreserve" => await UnreserveAsync(rest),
@@ -950,7 +952,9 @@ internal static class Program
         {
             Console.WriteLine(
                 "Activa la red propia experimental con «ohctl mode own» " +
-                "(requiere Hyper-V/WinNAT; guía en docs\\FASE-RED-PROPIA.md).");
+                "(NAT propio con el driver ohfilter 0.4+, o WinNAT; guía en " +
+                "docs\\INTEGRACION-NAT.md). Vuelta a ICS en un comando: " +
+                "«ohctl rollback-ics».");
             return;
         }
         Console.WriteLine($"  Gateway/subred:     {settings.OwnNetworkGatewayAddress} " +
@@ -965,6 +969,122 @@ internal static class Program
                               ? $", lista «{settings.DnsBlocklistPath}»"
                               : ", sin archivo de lista"));
         Console.WriteLine($"  Dominio local:      {settings.LocalDomain ?? "(ninguno)"}");
+    }
+
+
+    /// <summary>
+    /// ohctl nat: estadisticas del NAT propio via driver (red propia).
+    /// Solo con servicio: en directo viven en el proceso dueno.
+    /// </summary>
+    private static async Task<int> NatAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        if (!mode.UseService)
+        {
+            Console.WriteLine(
+                "En modo directo las estadísticas NAT viven en el proceso dueño " +
+                "del hotspot y ohctl no puede leerlas desde fuera. Con el " +
+                "servicio en marcha, «ohctl nat» las muestra en vivo; el " +
+                "registro del servicio también las resume cada 15 s.");
+            return 1;
+        }
+
+        OwnNetworkNatStatus status = await mode.Client!.GetNatStatsAsync();
+        PrintNatStatus(status);
+        return status.Running ? 0 : 1;
+    }
+
+    private static void PrintNatStatus(OwnNetworkNatStatus s)
+    {
+        Console.WriteLine(s.Running
+            ? $"NAT propio EN MARCHA (backend {s.Backend}) desde " +
+              $"{s.StartedAt?.ToLocalTime():HH:mm:ss}."
+            : $"NAT propio detenido (backend {s.Backend}; foto de la última sesión).");
+        if (s.ExternalAddress is not null)
+            Console.WriteLine(
+                $"  Clientes -> {s.ExternalAddress} por «{s.UpstreamConnectionName}» " +
+                $"(AP «{s.DownstreamConnectionName}»)");
+        Console.WriteLine($"  Mapeos activos:        {s.ActiveMappings} (creados {s.MappingsCreated})");
+        Console.WriteLine($"  Traducidos:            salida {s.PacketsOutTranslated}, entrada {s.PacketsInTranslated}, hairpin {s.HairpinPackets}");
+        Console.WriteLine($"  Inyectados:            upstream {s.InjectedUpstream}, downstream {s.InjectedDownstream}, fallos {s.InjectFailures}");
+        Console.WriteLine($"  Consumidos por driver: cliente {s.ConsumedClient}, upstream {s.ConsumedUpstream}");
+        Console.WriteLine($"  Descartes:             NAT {s.NatDrops}, captura perdida {s.CaptureDropped}, vecino desconocido {s.DroppedNeighborUnknown}, malformados {s.DroppedMalformed}");
+        if (s.LastError is not null)
+            Console.WriteLine($"  Último error:          {s.LastError}");
+        if (s.CaptureDropped > 0)
+            Console.WriteLine(
+                "  Aviso: la cola de captura se llenó alguna vez; esos paquetes " +
+                "consumidos se perdieron (TCP reintenta). Si crece mucho, el " +
+                "bucle no drena bastante rápido para esta carga.");
+    }
+
+    /// <summary>
+    /// ohctl rollback-ics: vuelta a ICS en un comando. Para el hotspot
+    /// en marcha (sea red propia o lo que sea), fija el modo ICS en
+    /// los ajustes y arranca de nuevo en ICS. Con servicio es
+    /// inmediato; en directo pide la parada al proceso dueno y arranca
+    /// en primer plano (como «ohctl start»).
+    /// </summary>
+    private static async Task<int> RollbackIcsAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        if (mode.UseService)
+        {
+            HotspotStatusSnapshot before = await mode.Client!.GetStatusAsync();
+            if (before.State != HotspotState.Detenido)
+            {
+                Console.WriteLine(
+                    $"Deteniendo el hotspot «{before.Ssid}» ({before.NetworkMode})…");
+                await mode.Client.StopAsync();
+            }
+            Console.WriteLine("Arrancando en modo ICS (estable)…");
+            HotspotStatusSnapshot snapshot = await mode.Client.StartAsync(
+                new IpcStartParams { NetworkMode = NetworkMode.Ics });
+            PrintSnapshot(snapshot);
+            Console.WriteLine(
+                "Rollback completado: hotspot en ICS y modo fijado a ICS " +
+                "para los próximos arranques.");
+            return 0;
+        }
+
+        // Directo: parar el dueno si lo hay y arrancar en ICS aqui.
+        if (LiveRuntimeState() is { } runtime)
+        {
+            Console.WriteLine(
+                $"Pidiendo la parada del hotspot «{runtime.Ssid}» " +
+                $"(proceso {runtime.ProcessId})…");
+            RuntimeStateStore.RequestStop();
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            while (DateTimeOffset.UtcNow < deadline
+                   && RuntimeStateStore.TryRead() is not null)
+                await Task.Delay(500);
+            if (RuntimeStateStore.TryRead() is not null)
+            {
+                Console.Error.WriteLine(
+                    "El hotspot no se detuvo en 20 segundos; no se arranca " +
+                    "ICS encima. Deténlo desde su aplicación/consola y " +
+                    "repite «ohctl rollback-ics».");
+                return 1;
+            }
+        }
+        Console.WriteLine("Arrancando en modo ICS (estable, primer plano)…");
+        return await StartDirectAsync(
+            preference, ssid: null, password: null, upstream: null,
+            force: false, networkMode: NetworkMode.Ics);
     }
 
     /// <summary>ohctl dns [stats|reload]: estadísticas del DNS propio.</summary>
@@ -1358,6 +1478,12 @@ internal static class Program
                                 $"{(snapshot.DhcpServerRunning ? "propio en marcha" : "propio detenido")}, " +
                                 $"DNS {(snapshot.DnsServerRunning ? "propio en marcha" : "propio detenido")})"
                               : ""));
+        if (snapshot.OwnNetworkBackend is not null)
+            Console.WriteLine(
+                $"  Backend NAT:           {snapshot.OwnNetworkBackend}" +
+                (snapshot.OwnNetworkBackend == "DriverNat"
+                    ? $" (mapeos activos {snapshot.NatActiveMappings}; detalle con «ohctl nat»)"
+                    : ""));
         Console.WriteLine($"  Conexión a compartir:  {snapshot.UpstreamConnectionName ?? "—"}");
         if (snapshot.DownstreamConnectionName is not null)
             Console.WriteLine($"  Adaptador del hotspot: {snapshot.DownstreamConnectionName}");
@@ -1541,6 +1667,8 @@ internal static class Program
               ohctl rename [--direct|--service] MAC [NOMBRE... | --clear]
               ohctl mode [ics|own]
               ohctl dns [stats|reload]
+              ohctl nat
+              ohctl rollback-ics
               ohctl leases
               ohctl reserve MAC [IP] [--name Nombre]
               ohctl unreserve MAC

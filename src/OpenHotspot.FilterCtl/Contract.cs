@@ -53,6 +53,15 @@
 //   OHFILTER_IOCTL_INJECT (driver 0.3+, inyección)
 //     = CTL_CODE(0x12, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 //     = 0x0012A014
+//
+//   OHFILTER_IOCTL_SET_CONSUME (driver 0.4+, consumo NAT)
+//     = CTL_CODE(0x12, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+//     = 0x0012A018
+//     Entrada: OHFILTER_CONSUME_CONFIG (72 bytes).
+//     Salida : OHFILTER_CONSUME_STATUS (64 bytes).
+//     Apagado por defecto; ohfilterctl NO lo enciende (eso es del
+//     servicio en modo red propia). Solo se espeja el contrato y se
+//     anuncia la capacidad en «version».
 //     Entrada: OHFILTER_INJECT_REQUEST (40 bytes) + una trama
 //              Ethernet completa (14..2048 bytes). Size de la
 //              cabecera = tamaño total de la entrada.
@@ -138,6 +147,7 @@ internal static class Contract
     public const uint IoctlSetCapture = 0x0012A00C;
     public const uint IoctlReadCapture = 0x00126010;
     public const uint IoctlInject = 0x0012A014;
+    public const uint IoctlSetConsume = 0x0012A018;
 
     /// <summary>OHFILTER_PROTOCOL_VERSION: coincidencia exacta.</summary>
     public const uint ProtocolVersion = 1;
@@ -161,11 +171,14 @@ internal static class Contract
     /// <summary>OHFILTER_FEATURE_INJECT en GET_VERSION.Features.</summary>
     public const uint FeatureInject = 0x00000002;
 
+    /// <summary>OHFILTER_FEATURE_CONSUME en GET_VERSION.Features.</summary>
+    public const uint FeatureConsume = 0x00000004;
+
     public const int CaptureConfigStructSize = 24;
     public const int CaptureStatusStructSize = 56;
     public const int CaptureRecordHeaderSize = 48;
     public const int CaptureMaxFrame = 2048;
-    public const int CaptureCapacity = 128;
+    public const int CaptureCapacity = 512; // driver 0.4+ (antes 128)
     public const uint CaptureFlagTruncated = 0x00000001;
 
     /// <summary>Buffer de salida de READ_CAPTURE que usa la herramienta.</summary>
@@ -248,6 +261,10 @@ internal sealed record FilterVersion(
     /// <summary>El driver soporta inyección (0.3+).</summary>
     public bool InjectSupported =>
         (Features & Contract.FeatureInject) != 0;
+
+    /// <summary>El driver soporta consumo NAT (0.4+).</summary>
+    public bool ConsumeSupported =>
+        (Features & Contract.FeatureConsume) != 0;
 
     public static FilterVersion Parse(ReadOnlySpan<byte> buffer, int bytesReturned)
     {

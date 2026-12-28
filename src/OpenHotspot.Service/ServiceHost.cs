@@ -287,6 +287,9 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 return UnreserveClient(unreserveParams.MacAddress);
             }
 
+            case "natStats":
+                return _engine.GetNatStatus();
+
             case "reloadDnsBlocklist":
                 _engine.ReloadDnsBlocklist();
                 return _engine.GetDnsStatus();
@@ -422,7 +425,9 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             NetworkMode: active ? _engine.CurrentNetworkMode : settings.NetworkMode,
             GatewayAddress: _engine.GatewayAddress,
             DhcpServerRunning: _engine.DhcpServerRunning,
-            DnsServerRunning: _engine.DnsServerRunning);
+            DnsServerRunning: _engine.DnsServerRunning,
+            OwnNetworkBackend: _engine.OwnNetworkBackend,
+            NatActiveMappings: _engine.GetNatStatus().ActiveMappings);
     }
 
     private static T DeserializeParams<T>(JsonElement? parameters, string method)

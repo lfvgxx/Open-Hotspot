@@ -55,11 +55,11 @@ public static class HotspotDiagnostics
                 "OwnNetworkMode",
                 "Modo red propia (experimental)",
                 DiagnosticSeverity.Informativo,
-                "Está seleccionado el modo red propia: NAT WinNAT y DHCP/DNS " +
-                "de Open Hotspot en vez de ICS. Exige el proveedor NetNat " +
-                "(Hyper-V), no admite otro NAT en el PC y el upstream sale " +
-                "por la ruta por defecto. Guía y riesgos en " +
-                "docs\\FASE-RED-PROPIA.md."));
+                "Está seleccionado el modo red propia: DHCP/DNS de Open " +
+                "Hotspot en vez de ICS, con NAT propio vía driver " +
+                "ohfilter 0.4+ (sin Hyper-V/WinNAT) o, si el driver no " +
+                "está, NAT WinNAT. Guía y riesgos en " +
+                "docs\\INTEGRACION-NAT.md."));
             HotspotValidation.NormalizeOwnNetwork(settings!);
             if (HotspotValidation.ValidateOwnNetwork(settings!) is { } ownError)
             {
@@ -293,6 +293,32 @@ public static class HotspotDiagnostics
     {
         var checks = new List<DiagnosticCheck>();
         string prefix = HotspotValidation.SubnetPrefix(gateway);
+
+        // Backend preferido: NAT propio con el driver 0.4+. Si esta,
+        // WinNAT ni se consulta (en MiniOS no existe y no hace falta).
+        using (FilterDriverClient? driver = FilterDriverClient.TryOpen(
+                   out string driverReason))
+        {
+            if (driver is not null)
+            {
+                checks.Add(new DiagnosticCheck(
+                    "DriverNat",
+                    "NAT propio (driver ohfilter)",
+                    DiagnosticSeverity.Correcto,
+                    $"Driver ohfilter {driver.DriverMajor}.{driver.DriverMinor} " +
+                    "con captura+inyeccion+consumo: la red propia usara el " +
+                    "NAT propio de Open Hotspot, sin ICS ni WinNAT."));
+                checks.AddRange(CheckOwnNetworkPortsAndDns(settings, gateway));
+                return checks;
+            }
+            checks.Add(new DiagnosticCheck(
+                "DriverNat",
+                "NAT propio (driver ohfilter)",
+                DiagnosticSeverity.Aviso,
+                $"Sin driver NAT utilizable ({driverReason}); la red propia " +
+                "caera a WinNAT si este Windows lo ofrece."));
+        }
+
         var manager = new WinNatManager(log);
         WinNatQueryResult query;
         try
@@ -394,6 +420,14 @@ public static class HotspotDiagnostics
             }
         }
 
+        checks.AddRange(CheckOwnNetworkPortsAndDns(settings, gateway));
+        return checks;
+    }
+
+    private static List<DiagnosticCheck> CheckOwnNetworkPortsAndDns(
+        HotspotSettings settings, IPAddress gateway)
+    {
+        var checks = new List<DiagnosticCheck>();
         IReadOnlyList<string> conflicts =
             OwnNetworkPortProbe.FindConflicts(gateway);
         checks.Add(conflicts.Count == 0

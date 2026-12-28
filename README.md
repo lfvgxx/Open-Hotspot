@@ -22,9 +22,13 @@ copia exacta del boilerplate oficial ndislwf. Guía y riesgos en
 [docs/FASE3-DRIVER-V0.md](docs/FASE3-DRIVER-V0.md); paquetes firmados de
 prueba (test-signing) en [driver/packages/](driver/packages/README.md).
 
-**Siguiente:** captura/inyección de paquetes entre el driver y el
-servicio, motor NAT propio en modo usuario, UPnP IGD (meta: NAT abierta
-en Xbox) e integración del DHCP/DNS propios. Spec en
+**Captura/inyección validadas** en la PC de Leo (2026-12-28) y
+**motor NAT propio + integración captura → NAT → inyección
+implementados** (driver 0.4 con consumo NAT, puerta NAT en el
+servicio, escalera de prueba A en seco → B red propia), pendientes de
+la prueba en hardware. Siguiente tras validar: UPnP IGD (meta: NAT
+abierta en Xbox). Diseño en
+[docs/INTEGRACION-NAT.md](docs/INTEGRACION-NAT.md); spec en
 [specs/001-driver-nat-upnp/](specs/001-driver-nat-upnp/spec.md).
 
 **Fases 1–2 completas — servicio Windows + app sin administrador.** El
@@ -39,12 +43,11 @@ por IPC con fallback directo. Guías históricas en
 [docs/historico/FASE2-BLOQUE1.md](docs/historico/FASE2-BLOQUE1.md).
 
 **Modo «red propia» experimental**: DHCP/DNS propios (nombre de
-dispositivo, reservas, bloqueo DNS) con WinNAT como NAT interino,
-detrás de un selector de modo; ICS sigue siendo el modo estable por
-defecto. Requiere Hyper-V (proveedor NetNat), ausente en MiniOS, así que
-en ese PC la red propia espera al NAT del driver. Guía en
-[docs/historico/FASE-RED-PROPIA.md](docs/historico/FASE-RED-PROPIA.md);
-investigación en [docs/historico/SPIKE-D.md](docs/historico/SPIKE-D.md).
+dispositivo, reservas, bloqueo DNS) con NAT propio vía driver
+ohfilter 0.4+ (sin Hyper-V/WinNAT, funciona en MiniOS) o WinNAT como
+respaldo, detrás de un selector de modo; ICS sigue siendo el modo
+estable por defecto y el rollback es un comando (`ohctl
+rollback-ics`). Guía en [docs/INTEGRACION-NAT.md](docs/INTEGRACION-NAT.md).
 
 - [x] Plan completo por fases: [docs/PLAN.md](docs/PLAN.md)
 - [x] Fase 0: spikes de viabilidad — ver
@@ -55,8 +58,8 @@ investigación en [docs/historico/SPIKE-D.md](docs/historico/SPIKE-D.md).
 - [x] DHCP/DNS propios (modo «red propia» experimental sobre WinNAT)
 - [x] Fase 3 v0: driver NDIS propio pass-through estable (full RUNNING
       el 2026-12-28)
-- [ ] Fase 3 completa: captura/inyección, NAT propio, UPnP IGD,
-      integración DHCP/DNS
+- [ ] Fase 3 completa: captura/inyección ✓, NAT propio integrado
+      (pendiente prueba en PC), UPnP IGD
 - [ ] Fases 4–5: control por cliente, firewall/límites, instalador y
       firma oficial
 

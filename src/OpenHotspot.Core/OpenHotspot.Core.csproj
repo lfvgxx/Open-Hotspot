@@ -17,4 +17,9 @@
     <RootNamespace>OpenHotspot.Core</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Motor NAT puro + router de tramas (integracion driver). -->
+    <ProjectReference Include="..\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+  </ItemGroup>
+
 </Project>

@@ -91,6 +91,19 @@ internal sealed class OwnNetworkState
     public List<string> FirewallRules { get; set; } = new();
     public bool SharedAccessWasRunning { get; set; }
     public bool StoppedSharedAccess { get; set; }
+    /// <summary>"WinNat" (defecto, sesiones anteriores) o "DriverNat".</summary>
+    public string Backend { get; set; } = "WinNat";
+    /// <summary>Alias donde desactivamos RSC IPv4 (solo DriverNat).</summary>
+    public List<string> RscDisabledAliases { get; set; } = new();
+}
+
+/// <summary>Como se da NAT en la red propia.</summary>
+internal enum OwnNetworkNatBackend
+{
+    /// <summary>WinNAT de Windows (exige Hyper-V; no va en MiniOS).</summary>
+    WinNat,
+    /// <summary>NAT propio via driver ohfilter 0.4+ (captura/consumo/inyeccion).</summary>
+    DriverNat,
 }
 
 /// <summary>Datos para montar la red propia (ya validados por el motor).</summary>
@@ -265,7 +278,9 @@ internal sealed class WinNatManager
     /// en orden inverso y relanza; el archivo de estado solo queda si el
     /// deshacer también falló (para reconciliar en el próximo arranque).
     /// </summary>
-    public async Task<OwnNetworkState> SetupAsync(OwnNetworkSetupRequest request)
+    public async Task<OwnNetworkState> SetupAsync(
+        OwnNetworkSetupRequest request,
+        OwnNetworkNatBackend backend = OwnNetworkNatBackend.WinNat)
     {
         // Valores previos, antes de tocar nada. Si no se puede leer el
         // forwarding de alguna interfaz, mejor no empezar: no sabríamos
@@ -277,7 +292,11 @@ internal sealed class WinNatManager
             before.ForwardingByAlias.GetValueOrDefault(request.DownstreamAlias);
         bool? upstreamForwarding =
             before.ForwardingByAlias.GetValueOrDefault(request.UpstreamAlias);
-        if (downstreamForwarding is null || upstreamForwarding is null)
+        // Con DriverNat no se toca el forwarding (debe seguir apagado:
+        // la pila no debe rutear, el NAT es nuestro), asi que no hace
+        // falta conocer su valor previo para restaurarlo.
+        if (backend == OwnNetworkNatBackend.WinNat
+            && (downstreamForwarding is null || upstreamForwarding is null))
         {
             string which = downstreamForwarding is null
                 ? $"«{request.DownstreamAlias}»"
@@ -306,16 +325,21 @@ internal sealed class WinNatManager
             DownstreamInterfaceIndex = request.DownstreamInterfaceIndex,
             UpstreamAlias = request.UpstreamAlias,
             UpstreamInterfaceIndex = request.UpstreamInterfaceIndex,
-            DownstreamForwardingBefore = downstreamForwarding,
-            UpstreamForwardingBefore = upstreamForwarding,
+            DownstreamForwardingBefore =
+                backend == OwnNetworkNatBackend.WinNat ? downstreamForwarding : null,
+            UpstreamForwardingBefore =
+                backend == OwnNetworkNatBackend.WinNat ? upstreamForwarding : null,
+            Backend = backend.ToString(),
             SharedAccessWasRunning = request.SharedAccessWasRunning,
             StoppedSharedAccess = request.StoppedSharedAccess,
         };
         SaveState(state);
-        _log.Info(
-            $"Red propia: estado previo guardado en {AppPaths.OwnNetworkStatePath} " +
-            $"(forwarding downstream {(downstreamForwarding.Value ? "activado" : "desactivado")}, " +
-            $"upstream {(upstreamForwarding.Value ? "activado" : "desactivado")}).");
+        _log.Info(backend == OwnNetworkNatBackend.WinNat
+            ? $"Red propia: estado previo guardado en {AppPaths.OwnNetworkStatePath} " +
+              $"(forwarding downstream {(downstreamForwarding!.Value ? "activado" : "desactivado")}, " +
+              $"upstream {(upstreamForwarding!.Value ? "activado" : "desactivado")})."
+            : $"Red propia: estado previo guardado en {AppPaths.OwnNetworkStatePath} " +
+              "(backend DriverNat: sin WinNAT ni forwarding).");
 
         try
         {
@@ -342,6 +366,16 @@ internal sealed class WinNatManager
                   $"«{request.DownstreamAlias}»; se reutiliza y no se retirará al parar."
                 : $"Red propia: IP gateway {request.Gateway}/24 asignada.");
 
+            if (backend == OwnNetworkNatBackend.DriverNat)
+            {
+                // 2D) RSC IPv4 fuera en ambos adaptadores: si el
+                // miniport coalesce segmentos TCP recibidos en NBLs
+                // grandes, la captura (2048 B) los truncaria y el
+                // consumo los perderia. Se restaura al parar.
+                await DisableRscAsync(state, request).ConfigureAwait(false);
+            }
+            else
+            {
             // 2) Forwarding IPv4 en downstream y upstream.
             await SetForwardingAsync(
                 request.DownstreamAlias, request.DownstreamInterfaceIndex,
@@ -371,6 +405,7 @@ internal sealed class WinNatManager
             _log.Info(natCreated
                 ? $"Red propia: NAT «{NatName}» ({request.NatPrefix}) creado."
                 : $"Red propia: NAT «{NatName}» ({request.NatPrefix}) ya existía; se adopta.");
+            }
 
             // 4) Firewall: solo DHCP/DNS, solo desde el downstream/subred.
             _log.Info(
@@ -470,8 +505,10 @@ internal sealed class WinNatManager
                 }).ConfigureAwait(false);
         }
 
-        // 2) NAT (solo el nuestro, jamás otro nombre).
-        if (string.Equals(state.NatName, NatName, StringComparison.OrdinalIgnoreCase)
+        // 2) NAT WinNAT (solo el nuestro, jamás otro nombre; con
+        // DriverNat no se creo ninguno).
+        if (!string.Equals(state.Backend, "DriverNat", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(state.NatName, NatName, StringComparison.OrdinalIgnoreCase)
             && state.NatPrefix.Length > 0)
         {
             _log.Info($"Red propia: retirando el NAT WinNAT «{NatName}»...");
@@ -545,6 +582,18 @@ internal sealed class WinNatManager
                 }).ConfigureAwait(false);
         }
 
+        // 4D) RSC IPv4 de vuelta donde lo desactivamos (DriverNat).
+        if (state.RscDisabledAliases.Count > 0)
+        {
+            await StepAsync("restaurar RSC IPv4 en los adaptadores",
+                async () =>
+                {
+                    await SetRscAsync(state.RscDisabledAliases, enabled: true)
+                        .ConfigureAwait(false);
+                    state.RscDisabledAliases = new List<string>();
+                }).ConfigureAwait(false);
+        }
+
         // 5) SharedAccess, si lo paramos para la sesión.
         if (restoreSharedAccess && state.StoppedSharedAccess)
         {
@@ -570,6 +619,83 @@ internal sealed class WinNatManager
         }
 
         return warnings;
+    }
+
+
+    /// <summary>
+    /// Desactiva RSC IPv4 en downstream/upstream si estaba activado,
+    /// anotando en el estado (antes de tocar) donde hay que
+    /// restaurarlo. Best-effort: si el cmdlet no existe (MiniOS
+    /// recortado) o falla, se avisa y se sigue; el sintoma seria
+    /// descartes por trama truncada en las estadisticas NAT.
+    /// </summary>
+    private async Task DisableRscAsync(
+        OwnNetworkState state, OwnNetworkSetupRequest request)
+    {
+        try
+        {
+            string output = await RunPowerShellAsync(
+                QueryRscScript,
+                new Dictionary<string, string>
+                {
+                    ["OH_ALIAS_1"] = request.DownstreamAlias,
+                    ["OH_ALIAS_2"] = request.UpstreamAlias,
+                },
+                TimeSpan.FromSeconds(45),
+                "consultar RSC (Get-NetAdapterRsc)", "OwnNetworkSetupFailed")
+                .ConfigureAwait(false);
+            JsonObject result = ParseJsonObject(output, "OwnNetworkSetupFailed");
+            var toDisable = new List<string>();
+            if (GetBool(result, "alias1")) toDisable.Add(request.DownstreamAlias);
+            if (GetBool(result, "alias2")) toDisable.Add(request.UpstreamAlias);
+            if (toDisable.Count == 0)
+            {
+                _log.Info("Red propia: RSC IPv4 ya estaba desactivado en " +
+                          "downstream/upstream; nada que tocar.");
+                return;
+            }
+            state.RscDisabledAliases = toDisable;
+            SaveState(state);
+            await SetRscAsync(toDisable, enabled: false).ConfigureAwait(false);
+            _log.Info(
+                "Red propia: RSC IPv4 desactivado en " +
+                string.Join(", ", toDisable.Select(a => $"«{a}»")) +
+                " durante la sesion (se restaura al parar) para que la " +
+                "captura del driver no trunque segmentos coalescidos.");
+        }
+        catch (Exception ex) when (ex is HotspotException)
+        {
+            _log.Warn(
+                $"Red propia: no se pudo desactivar RSC ({ex.Message}). Se " +
+                "sigue igualmente; si las estadisticas NAT muestran muchos " +
+                "descartes por trama truncada, desactivalo a mano con " +
+                "«Disable-NetAdapterRsc -Name <adaptador> -IPv4» como " +
+                "administrador.");
+            state.RscDisabledAliases = new List<string>();
+            SaveState(state);
+        }
+    }
+
+    private async Task SetRscAsync(IReadOnlyList<string> aliases, bool enabled)
+    {
+        var env = new Dictionary<string, string>
+        {
+            ["OH_RSC_ENABLED"] = enabled ? "true" : "false",
+            ["OH_ALIAS_1"] = aliases.Count > 0 ? aliases[0] : "",
+            ["OH_ALIAS_2"] = aliases.Count > 1 ? aliases[1] : "",
+        };
+        string output = await RunPowerShellAsync(
+            SetRscScript, env, TimeSpan.FromSeconds(45),
+            enabled ? "restaurar RSC (Enable-NetAdapterRsc)"
+                    : "desactivar RSC (Disable-NetAdapterRsc)",
+            "OwnNetworkSetupFailed").ConfigureAwait(false);
+        JsonObject result = ParseJsonObject(output, "OwnNetworkSetupFailed");
+        var errors = AsArray(result["errors"])
+            .Select(SafeText).Where(t => !string.IsNullOrWhiteSpace(t)).ToList();
+        if (errors.Count > 0)
+            throw new HotspotException(
+                "OwnNetworkSetupFailed",
+                "RSC: " + string.Join("; ", errors));
     }
 
     private async Task SetForwardingAsync(
@@ -1051,6 +1177,36 @@ internal sealed class WinNatManager
             -InterfaceAlias ([System.Management.Automation.WildcardPattern]::Escape($env:OH_ALIAS)) -Profile Any -Enabled True | Out-Null
         }
         [ordered]@{ created = @($rules | ForEach-Object { $_.Name }) } | ConvertTo-Json -Compress
+        """;
+
+
+    private const string QueryRscScript = Preamble + """
+        $result = [ordered]@{ alias1 = $false; alias2 = $false }
+        foreach ($pair in @(@('alias1', $env:OH_ALIAS_1), @('alias2', $env:OH_ALIAS_2))) {
+          if ([string]::IsNullOrWhiteSpace($pair[1])) { continue }
+          try {
+            $escaped = [System.Management.Automation.WildcardPattern]::Escape($pair[1])
+            $rsc = Get-NetAdapterRsc -Name $escaped -ErrorAction Stop
+            $result[$pair[0]] = [bool]$rsc.IPv4Enabled
+          } catch { $result[$pair[0]] = $false }
+        }
+        $result | ConvertTo-Json -Compress
+        """;
+
+    private const string SetRscScript = Preamble + """
+        $errors = @()
+        foreach ($alias in @($env:OH_ALIAS_1, $env:OH_ALIAS_2)) {
+          if ([string]::IsNullOrWhiteSpace($alias)) { continue }
+          try {
+            $escaped = [System.Management.Automation.WildcardPattern]::Escape($alias)
+            if ($env:OH_RSC_ENABLED -eq 'true') {
+              Enable-NetAdapterRsc -Name $escaped -IPv4 -ErrorAction Stop | Out-Null
+            } else {
+              Disable-NetAdapterRsc -Name $escaped -IPv4 -ErrorAction Stop | Out-Null
+            }
+          } catch { $errors += ($alias + ': ' + $_.Exception.Message) }
+        }
+        [ordered]@{ errors = @($errors) } | ConvertTo-Json -Compress
         """;
 
     private const string RemoveFirewallScript = Preamble + """

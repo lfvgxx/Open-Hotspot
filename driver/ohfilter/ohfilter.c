@@ -1,8 +1,9 @@
 /*
  * ohfilter.c - ohfilter.sys: filtro ligero NDIS 6.30 (LWF) de
- * Open Hotspot, versión 0.3 (pass-through con contadores, captura
- * opcional apagada por defecto e inyección de una trama por IOCTL
- * solo a petición explícita de un administrador/SYSTEM).
+ * Open Hotspot, versión 0.4 (pass-through con contadores, captura
+ * opcional apagada por defecto, inyección de una trama por IOCTL
+ * solo a petición explícita de un administrador/SYSTEM y consumo
+ * NAT opcional apagado por defecto, ver más abajo).
  *
  * Licencia: MIT. Copyright (c) 2026 Proyecto Open Hotspot.
  *
@@ -36,11 +37,18 @@
  *  - Expone un dispositivo de control con IOCTLs versionados para
  *    que el servicio lea contadores, drene la cola de captura e
  *    inyecte tramas.
- *  - NO hace NAT, NO modifica paquetes ajenos, NO descarta nada en
- *    estado Running. La v0 validó attach/detach/pause, firma de
- *    prueba e instalación sin riesgo para la red (en particular,
- *    sin interferir con ICS); captura e inyección son los pasos
- *    hacia el NAT propio en user-mode.
+ *  - Consumo NAT (integración T010/T011): apagado por defecto y
+ *    solo con configuración explícita del servicio por IOCTL. Al
+ *    encenderlo, en Receive deja de indicar a la pila local los
+ *    originales que el NAT de user-mode va a traducir (salidas de
+ *    cliente en el AP y respuestas al rango NAT dedicado en el
+ *    upstream); la copia de captura se hace igual y el servicio
+ *    inyecta el resultado. Sin consumo, la pila respondería RST /
+ *    ICMP unreachable a las respuestas NAT y el NAT no funcionaría.
+ *    Al cerrarse el último handle se apaga solo (fail-open).
+ *  - NO hace NAT ni modifica paquetes ajenos. Sin consumo activado
+ *    no descarta nada en estado Running: pass-through exacto, sin
+ *    interferir con ICS. La lógica NAT vive en user-mode.
  *
  * Decisiones de diseño que conviene conocer antes de tocar esto:
  *
@@ -240,6 +248,16 @@ typedef struct _OHF_GLOBALS {
     UINT64 CaptureDropped;              /* solo bajo CaptureLock */
     UINT64 CaptureTruncated;            /* solo bajo CaptureLock */
     UINT64 CaptureNextSequence;         /* solo bajo CaptureLock */
+    /* Consumo NAT: apagado por defecto. ConsumeConfig solo se toca
+     * bajo ConsumeLock; la ruta de datos lee ConsumeEnabled
+     * atomicamente y, si esta encendido y el adaptador casa, copia
+     * una foto de la configuracion bajo el lock y clasifica con la
+     * foto (sin retener el lock durante el parseo). */
+    KSPIN_LOCK ConsumeLock;
+    volatile LONG ConsumeEnabled;
+    OHFILTER_CONSUME_CONFIG ConsumeConfig; /* solo bajo ConsumeLock */
+    volatile LONG64 ConsumedClient;
+    volatile LONG64 ConsumedUpstream;
     /* Copia de RegistryPath para registrar la etapa de init. */
     WCHAR RegistryPathBuffer[256];
     UNICODE_STRING RegistryPath;
@@ -317,6 +335,7 @@ static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
 static VOID OhfCaptureChain(OHF_ADAPTER *Adapter,
                             PNET_BUFFER_LIST Chain, UINT32 Direction);
 static VOID OhfCaptureDisableAndFree(VOID);
+static VOID OhfConsumeDisable(VOID);
 static BOOLEAN OhfIsInjectedNbl(OHF_ADAPTER *Adapter,
                                 PNET_BUFFER_LIST Nbl);
 static VOID OhfFreeInjectedNbl(PNET_BUFFER_LIST Nbl);
@@ -583,6 +602,218 @@ static VOID OhfCaptureDisableAndFree(VOID)
     if (Queue != NULL) {
         ExFreePoolWithTag(Queue, OHF_POOL_TAG);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Consumo NAT (driver 0.4)                                            */
+/*                                                                     */
+/* Invariantes de seguridad:                                           */
+/*  - Apagado por defecto; solo lo enciende un IOCTL explicito tras    */
+/*    la ACL SYSTEM/administradores, con validacion completa y         */
+/*    adaptadores existentes. Al cerrarse el ultimo handle (servicio   */
+/*    muerto incluido) se apaga solo: fail-open a pass-through.         */
+/*  - Solo afecta a Receive en los dos adaptadores configurados y     */
+/*    solo a los paquetes que casan con las reglas del contrato        */
+/*    (ohfilter_ioctl.h / docs/INTEGRACION-NAT.md), que son las        */
+/*    mismas que clasifica el router de user-mode. Todo lo demas       */
+/*    sigue pass-through intacto, incluida la copia de captura, que    */
+/*    se hace antes de consumir.                                       */
+/*  - No se retienen NBLs: los consumidos se devuelven al miniport     */
+/*    en el mismo handler (o no se indican, si venian con RESOURCES,   */
+/*    caso en el que la propiedad vuelve sola al retornar). Un NBL     */
+/*    solo se consume si TODOS sus NET_BUFFERs casan.                  */
+/*  - Parseo defensivo de cabeceras con NdisGetDataBuffer sobre un     */
+/*    buffer de pila acotado; cualquier duda = no consumir (pass).     */
+/*    Sin asignaciones ni locks retenidos durante el parseo: foto de   */
+/*    la configuracion bajo spinlock y clasificacion con la foto.      */
+/* ------------------------------------------------------------------ */
+
+typedef struct _OHF_CONSUME_SNAPSHOT {
+    BOOLEAN IsDownstream;
+    UINT32 InternalNetwork; /* IPv4 en orden de host (a<<24|b<<16|..) */
+    UINT32 InternalMask;
+    UINT32 GatewayIp;
+    UINT32 ExternalIp;
+    UINT32 PortRangeStart;
+    UINT32 PortRangeEnd;
+} OHF_CONSUME_SNAPSHOT;
+
+static UINT32 OhfIpv4FromBytes(const UCHAR *Bytes)
+{
+    return ((UINT32)Bytes[0] << 24) | ((UINT32)Bytes[1] << 16) |
+           ((UINT32)Bytes[2] << 8) | (UINT32)Bytes[3];
+}
+
+/* Apaga el consumo y olvida la configuracion. Solo PASSIVE_LEVEL
+ * (IOCTL, cierre del ultimo handle, Unload). La ruta de datos que
+ * ya hubiera tomado una foto clasifica con ella una ultima cadena:
+ * es inocuo (el servicio que la pidio ya no esta o la apago). */
+static VOID OhfConsumeDisable(VOID)
+{
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
+    InterlockedExchange(&g_Ohf.ConsumeEnabled, 0);
+    RtlZeroMemory(&g_Ohf.ConsumeConfig, sizeof(g_Ohf.ConsumeConfig));
+    KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
+}
+
+/* Si el consumo esta encendido y este adaptador es uno de los dos
+ * configurados, rellena la foto y devuelve TRUE. */
+static BOOLEAN OhfConsumeSnapshotFor(OHF_ADAPTER *Adapter,
+                                     OHF_CONSUME_SNAPSHOT *Snapshot)
+{
+    OHFILTER_CONSUME_CONFIG *Config;
+    BOOLEAN Matches = FALSE;
+    KIRQL OldIrql;
+
+    if (OhfAtomicRead(&g_Ohf.ConsumeEnabled) == 0) {
+        return FALSE; /* camino normal: coste cero */
+    }
+    KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
+    Config = &g_Ohf.ConsumeConfig;
+    if (OhfAtomicRead(&g_Ohf.ConsumeEnabled) != 0) {
+        if (Adapter->IfIndex == Config->DownstreamIfIndex &&
+            Adapter->NetLuid == Config->DownstreamNetLuid) {
+            Snapshot->IsDownstream = TRUE;
+            Matches = TRUE;
+        } else if (Adapter->IfIndex == Config->UpstreamIfIndex &&
+                   Adapter->NetLuid == Config->UpstreamNetLuid) {
+            Snapshot->IsDownstream = FALSE;
+            Matches = TRUE;
+        }
+        if (Matches) {
+            Snapshot->InternalNetwork =
+                OhfIpv4FromBytes(Config->InternalNetwork);
+            Snapshot->InternalMask =
+                OhfIpv4FromBytes(Config->InternalMask);
+            Snapshot->GatewayIp = OhfIpv4FromBytes(Config->GatewayIp);
+            Snapshot->ExternalIp = OhfIpv4FromBytes(Config->ExternalIp);
+            Snapshot->PortRangeStart = Config->PortRangeStart;
+            Snapshot->PortRangeEnd = Config->PortRangeEnd;
+        }
+    }
+    KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
+    return Matches;
+}
+
+/* TRUE si este NET_BUFFER es trafico NAT que no debe indicarse a la
+ * pila local segun la foto. Ante cualquier duda, FALSE (pass). */
+static BOOLEAN OhfNetBufferShouldConsume(PNET_BUFFER Nb,
+                                         const OHF_CONSUME_SNAPSHOT *Snap)
+{
+    /* Ethernet (14) + 2 VLAN (8) + IPv4 con opciones (60) + puerto
+     * destino/id ICMP (6) = 88; 96 deja margen. */
+    UCHAR Head[96];
+    ULONG Length = NET_BUFFER_DATA_LENGTH(Nb);
+    ULONG Wanted;
+    PVOID Source;
+    ULONG Offset;
+    UINT32 EtherType;
+    ULONG Ihl;
+    UINT32 SrcIp;
+    UINT32 DstIp;
+    UINT32 Frag;
+    UCHAR Protocol;
+
+    if (Length < 14) {
+        return FALSE;
+    }
+    Wanted = (Length < sizeof(Head)) ? Length : (ULONG)sizeof(Head);
+    Source = NdisGetDataBuffer(Nb, Wanted, Head, 1, 0);
+    if (Source == NULL) {
+        return FALSE;
+    }
+    if (Source != (PVOID)Head) {
+        RtlCopyMemory(Head, Source, Wanted);
+    }
+
+    Offset = 12;
+    EtherType = ((UINT32)Head[Offset] << 8) | Head[Offset + 1];
+    while ((EtherType == 0x8100 || EtherType == 0x88A8) &&
+           Offset + 6 <= Wanted) {
+        Offset += 4;
+        EtherType = ((UINT32)Head[Offset] << 8) | Head[Offset + 1];
+    }
+    if (EtherType != 0x0800) {
+        return FALSE; /* ARP y demas: la pila local lo atiende */
+    }
+    Offset += 2; /* inicio de la cabecera IPv4 */
+    if (Wanted < Offset + 20 || (Head[Offset] >> 4) != 4) {
+        return FALSE;
+    }
+    Ihl = (ULONG)(Head[Offset] & 0x0F) * 4;
+    if (Ihl < 20 || Wanted < Offset + Ihl) {
+        return FALSE;
+    }
+    SrcIp = OhfIpv4FromBytes(&Head[Offset + 12]);
+    DstIp = OhfIpv4FromBytes(&Head[Offset + 16]);
+    Protocol = Head[Offset + 9];
+
+    if (Snap->IsDownstream) {
+        /* Salida de cliente: origen interno (no la gateway) y
+         * destino fuera de la red interna, no multicast/broadcast.
+         * DHCP, DNS a la gateway, cliente a cliente y mDNS/SSDP
+         * local pasan a la pila, que los atiende. */
+        if ((SrcIp & Snap->InternalMask) != Snap->InternalNetwork ||
+            SrcIp == Snap->GatewayIp) {
+            return FALSE;
+        }
+        if ((DstIp & Snap->InternalMask) == Snap->InternalNetwork ||
+            (DstIp >> 28) == 0xE || DstIp == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    /* Upstream: respuesta NAT si va a la IP externa y al rango de
+     * puertos dedicado. El trafico propio del PC usa puertos
+     * efimeros >= 49152, fuera del rango: pasa intacto. */
+    if (DstIp != Snap->ExternalIp) {
+        return FALSE;
+    }
+    Frag = ((UINT32)Head[Offset + 6] << 8) | Head[Offset + 7];
+    if ((Frag & 0x2000) != 0 || (Frag & 0x1FFF) != 0) {
+        return FALSE; /* fragmento: sin puerto visible, no consumir */
+    }
+    if (Protocol == 6 || Protocol == 17) { /* TCP / UDP */
+        UINT32 DstPort;
+        if (Wanted < Offset + Ihl + 4) {
+            return FALSE;
+        }
+        DstPort = ((UINT32)Head[Offset + Ihl + 2] << 8) |
+                  Head[Offset + Ihl + 3];
+        return DstPort >= Snap->PortRangeStart &&
+               DstPort <= Snap->PortRangeEnd;
+    }
+    if (Protocol == 1) { /* ICMP echo reply: el id hace de puerto */
+        UINT32 Id;
+        if (Wanted < Offset + Ihl + 6 || Head[Offset + Ihl] != 0) {
+            return FALSE;
+        }
+        Id = ((UINT32)Head[Offset + Ihl + 4] << 8) |
+             Head[Offset + Ihl + 5];
+        return Id >= Snap->PortRangeStart && Id <= Snap->PortRangeEnd;
+    }
+    return FALSE;
+}
+
+/* TRUE si todos los NET_BUFFERs del NBL casan (y hay al menos uno).
+ * No partimos NBLs: si alguno no casa, el NBL entero pasa. */
+static BOOLEAN OhfNblShouldConsume(PNET_BUFFER_LIST Nbl,
+                                   const OHF_CONSUME_SNAPSHOT *Snap)
+{
+    PNET_BUFFER Nb;
+    BOOLEAN Any = FALSE;
+
+    for (Nb = NET_BUFFER_LIST_FIRST_NB(Nbl); Nb != NULL;
+         Nb = NET_BUFFER_NEXT_NB(Nb)) {
+        Any = TRUE;
+        if (!OhfNetBufferShouldConsume(Nb, Snap)) {
+            return FALSE;
+        }
+    }
+    return Any;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1050,25 +1281,100 @@ static VOID OhfReceiveNetBufferLists(NDIS_HANDLE FilterModuleContext,
     InterlockedAdd(&Adapter->OutstandingReceives, (LONG)ChainCount);
 
     if (OhfAtomicRead(&Adapter->State) == OHFILTER_STATE_RUNNING) {
+        OHF_CONSUME_SNAPSHOT Snap;
+
         InterlockedAdd64(&Adapter->RxPackets, (LONG64)Packets);
         InterlockedAdd64(&Adapter->RxBytes, (LONG64)Bytes);
+        /* La copia de captura va primero e igual que siempre: el
+         * servicio traduce desde la copia, tambien de lo consumido. */
         OhfCaptureChain(Adapter, NetBufferLists,
                         OHFILTER_CAPTURE_DIR_RX);
-        NdisFIndicateReceiveNetBufferLists(Adapter->FilterHandle,
-                                           NetBufferLists, PortNumber,
-                                           NumberOfNetBufferLists,
-                                           ReceiveFlags);
-        /* RESOURCES (NDIS_TEST_RECEIVE_CANNOT_PEND): NDIS NO llamará
-         * a nuestro FilterReturnNetBufferLists; la propiedad de los
-         * NBLs volvió al retornar la indicación. Hay que descontar
-         * aquí los pendientes, o el contador se fuga y el siguiente
-         * Pause nunca drena (causa probable del BSOD al enlazar:
-         * Pause colgado + RX en Pausing). Patrón TrackReceives del
-         * sample de Microsoft. Sin RESOURCES, descuenta Return. */
-        if (NDIS_TEST_RECEIVE_CANNOT_PEND(ReceiveFlags)) {
-            InterlockedAdd(&Adapter->OutstandingReceives,
-                           -(LONG)ChainCount);
-            OhfMaybeCompletePause(Adapter);
+
+        if (!OhfConsumeSnapshotFor(Adapter, &Snap)) {
+            /* Sin consumo (defecto): pass-through exacto de la 0.3. */
+            NdisFIndicateReceiveNetBufferLists(Adapter->FilterHandle,
+                                               NetBufferLists, PortNumber,
+                                               NumberOfNetBufferLists,
+                                               ReceiveFlags);
+            /* RESOURCES (NDIS_TEST_RECEIVE_CANNOT_PEND): NDIS NO
+             * llamara a nuestro FilterReturnNetBufferLists; la
+             * propiedad de los NBLs volvio al retornar la indicacion.
+             * Hay que descontar aqui los pendientes, o el contador se
+             * fuga y el siguiente Pause nunca drena. Patron
+             * TrackReceives del sample de Microsoft. Sin RESOURCES,
+             * descuenta Return. */
+            if (NDIS_TEST_RECEIVE_CANNOT_PEND(ReceiveFlags)) {
+                InterlockedAdd(&Adapter->OutstandingReceives,
+                               -(LONG)ChainCount);
+                OhfMaybeCompletePause(Adapter);
+            }
+        } else {
+            /* Consumo NAT: separar la cadena en los que pasan a la
+             * pila y los que el NAT va a traducir (no se indican).
+             * Contabilidad de pendientes: se sumo ChainCount al
+             * entrar; los consumidos se descuentan aqui tras
+             * devolverlos (o no indicarlos con RESOURCES), los que
+             * pasan con RESOURCES tambien aqui, y los que pasan sin
+             * RESOURCES los descuenta Return cuando vuelvan. */
+            PNET_BUFFER_LIST PassHead = NULL;
+            PNET_BUFFER_LIST *PassTail = &PassHead;
+            PNET_BUFFER_LIST ConsumeHead = NULL;
+            PNET_BUFFER_LIST *ConsumeTail = &ConsumeHead;
+            ULONG PassCount = 0;
+            ULONG ConsumeCount = 0;
+            LONG HandledHere;
+
+            while (NetBufferLists != NULL) {
+                PNET_BUFFER_LIST Nbl = NetBufferLists;
+                NetBufferLists = NET_BUFFER_LIST_NEXT_NBL(Nbl);
+                NET_BUFFER_LIST_NEXT_NBL(Nbl) = NULL;
+                if (OhfNblShouldConsume(Nbl, &Snap)) {
+                    *ConsumeTail = Nbl;
+                    ConsumeTail = &NET_BUFFER_LIST_NEXT_NBL(Nbl);
+                    ConsumeCount++;
+                } else {
+                    *PassTail = Nbl;
+                    PassTail = &NET_BUFFER_LIST_NEXT_NBL(Nbl);
+                    PassCount++;
+                }
+            }
+
+            if (ConsumeCount != 0) {
+                if (Snap.IsDownstream) {
+                    InterlockedAdd64(&g_Ohf.ConsumedClient,
+                                     (LONG64)ConsumeCount);
+                } else {
+                    InterlockedAdd64(&g_Ohf.ConsumedUpstream,
+                                     (LONG64)ConsumeCount);
+                }
+                /* Con RESOURCES esta prohibido devolver: la
+                 * propiedad vuelve sola al retornar este handler y
+                 * simplemente no indicarlos es el descarte correcto.
+                 * Sin RESOURCES hay que devolverlos al miniport. */
+                if (NDIS_TEST_RECEIVE_CAN_PEND(ReceiveFlags)) {
+                    ULONG ReturnFlags = 0;
+                    if ((ReceiveFlags &
+                         NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
+                        ReturnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+                    }
+                    NdisFReturnNetBufferLists(Adapter->FilterHandle,
+                                              ConsumeHead, ReturnFlags);
+                }
+            }
+            if (PassHead != NULL) {
+                NdisFIndicateReceiveNetBufferLists(
+                    Adapter->FilterHandle, PassHead, PortNumber,
+                    PassCount, ReceiveFlags);
+            }
+            HandledHere = (LONG)ConsumeCount;
+            if (NDIS_TEST_RECEIVE_CANNOT_PEND(ReceiveFlags)) {
+                HandledHere += (LONG)PassCount;
+            }
+            if (HandledHere != 0) {
+                InterlockedAdd(&Adapter->OutstandingReceives,
+                               -HandledHere);
+                OhfMaybeCompletePause(Adapter);
+            }
         }
     } else {
         /* No Running (Pausing/Paused): descartamos devolviendo los
@@ -1586,10 +1892,12 @@ static NTSTATUS OhfDispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         InterlockedIncrement(&g_Ohf.OpenHandleCount);
     } else if (Stack->MajorFunction == IRP_MJ_CLOSE) {
         if (InterlockedDecrement(&g_Ohf.OpenHandleCount) == 0) {
-            /* Fail-open: si el proceso que capturaba muere (o
-             * ohfilterctl se cierra sin apagar), la captura se apaga
-             * sola y el trafico vuelve a pass-through sin copias.
+            /* Fail-open: si el proceso que capturaba/consumia muere
+             * (o ohfilterctl se cierra sin apagar), el consumo se
+             * apaga primero y la captura despues: el trafico vuelve
+             * a pass-through exacto sin copias ni descartes.
              * IRP_MJ_CLOSE llega a PASSIVE_LEVEL: liberar es legal. */
+            OhfConsumeDisable();
             OhfCaptureDisableAndFree();
         }
     }
@@ -1636,7 +1944,8 @@ static NTSTATUS OhfIoctlGetVersion(PVOID SystemBuffer,
     Info->DriverMajor = OHFILTER_DRIVER_MAJOR;
     Info->DriverMinor = OHFILTER_DRIVER_MINOR;
     Info->MaxAdapters = OHFILTER_MAX_ADAPTERS;
-    Info->Features = OHFILTER_FEATURE_CAPTURE | OHFILTER_FEATURE_INJECT;
+    Info->Features = OHFILTER_FEATURE_CAPTURE | OHFILTER_FEATURE_INJECT |
+                     OHFILTER_FEATURE_CONSUME;
     *Information = sizeof(OHFILTER_VERSION_INFO);
     return STATUS_SUCCESS;
 }
@@ -2102,6 +2411,127 @@ FailResources:
     return STATUS_INSUFFICIENT_RESOURCES;
 }
 
+
+/* Rellena el estado de consumo. Llamar con ConsumeLock tomado. */
+static VOID OhfConsumeFillStatus(OHFILTER_CONSUME_STATUS *Status)
+{
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->Size = sizeof(OHFILTER_CONSUME_STATUS);
+    Status->Version = OHFILTER_PROTOCOL_VERSION;
+    Status->Enabled =
+        (OhfAtomicRead(&g_Ohf.ConsumeEnabled) != 0) ? 1u : 0u;
+    if (Status->Enabled != 0) {
+        Status->DownstreamIfIndex = g_Ohf.ConsumeConfig.DownstreamIfIndex;
+        Status->UpstreamIfIndex = g_Ohf.ConsumeConfig.UpstreamIfIndex;
+        Status->DownstreamNetLuid = g_Ohf.ConsumeConfig.DownstreamNetLuid;
+        Status->UpstreamNetLuid = g_Ohf.ConsumeConfig.UpstreamNetLuid;
+    }
+    Status->ConsumedClient = OhfAtomicRead64(&g_Ohf.ConsumedClient);
+    Status->ConsumedUpstream = OhfAtomicRead64(&g_Ohf.ConsumedUpstream);
+}
+
+/* IOCTL SET_CONSUME: encender/apagar el consumo NAT. Validacion
+ * completa antes de tocar el estado: cualquier duda devuelve
+ * STATUS_INVALID_PARAMETER y el estado anterior no cambia. Los
+ * adaptadores deben existir (IfIndex y NetLuid casando) y ser
+ * distintos; la mascara debe ser contigua /8../30, la gateway estar
+ * dentro de la red interna, la IP externa fuera de ella y el rango
+ * de puertos ser valido con al menos 1024 puertos. */
+static NTSTATUS OhfIoctlSetConsume(PVOID SystemBuffer,
+                                   ULONG InputLength,
+                                   ULONG OutputLength,
+                                   ULONG_PTR *Information)
+{
+    OHFILTER_CONSUME_CONFIG Config;
+    OHFILTER_CONSUME_STATUS *Status =
+        (OHFILTER_CONSUME_STATUS *)SystemBuffer;
+    KIRQL OldIrql;
+
+    if (SystemBuffer == NULL ||
+        InputLength != sizeof(OHFILTER_CONSUME_CONFIG) ||
+        OutputLength != sizeof(OHFILTER_CONSUME_STATUS)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&Config, SystemBuffer, sizeof(Config));
+    if (Config.Size != sizeof(OHFILTER_CONSUME_CONFIG) ||
+        Config.Version != OHFILTER_PROTOCOL_VERSION ||
+        Config.Enabled > 1 || Config.Flags != 0 ||
+        Config.Reserved != 0 || Config.Reserved1 != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Config.Enabled == 0) {
+        OhfConsumeDisable();
+        KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
+        OhfConsumeFillStatus(Status);
+        KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
+        OHF_TRACE("consumo NAT apagado\n");
+        *Information = sizeof(OHFILTER_CONSUME_STATUS);
+        return STATUS_SUCCESS;
+    }
+
+    {
+        UINT32 Network = OhfIpv4FromBytes(Config.InternalNetwork);
+        UINT32 Mask = OhfIpv4FromBytes(Config.InternalMask);
+        UINT32 Gateway = OhfIpv4FromBytes(Config.GatewayIp);
+        UINT32 External = OhfIpv4FromBytes(Config.ExternalIp);
+        UINT32 Inverted = ~Mask;
+        OHF_ADAPTER *Downstream;
+        OHF_ADAPTER *Upstream;
+
+        /* Mascara contigua: ~Mask debe ser de la forma 2^n - 1. */
+        if (Mask == 0 || (Inverted & (Inverted + 1)) != 0 ||
+            Mask < 0xFF000000u || Mask > 0xFFFFFFFCu ||
+            (Network & Inverted) != 0 ||
+            (Gateway & Mask) != Network || Gateway == Network ||
+            Gateway == (Network | Inverted) ||
+            (External & Mask) == Network || External == 0 ||
+            External == 0xFFFFFFFFu || (External >> 28) == 0xE ||
+            Config.DownstreamIfIndex == 0 ||
+            Config.UpstreamIfIndex == 0 ||
+            Config.DownstreamNetLuid == 0 ||
+            Config.UpstreamNetLuid == 0 ||
+            (Config.DownstreamIfIndex == Config.UpstreamIfIndex &&
+             Config.DownstreamNetLuid == Config.UpstreamNetLuid) ||
+            Config.PortRangeStart < 1024 ||
+            Config.PortRangeEnd > 65535 ||
+            Config.PortRangeEnd < Config.PortRangeStart + 1023) {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        Downstream = OhfFindAdapter(Config.DownstreamIfIndex,
+                                    Config.DownstreamNetLuid);
+        if (Downstream == NULL) {
+            return STATUS_NOT_FOUND;
+        }
+        Upstream = OhfFindAdapter(Config.UpstreamIfIndex,
+                                  Config.UpstreamNetLuid);
+        if (Upstream == NULL) {
+            OhfDereferenceAdapter(Downstream);
+            return STATUS_NOT_FOUND;
+        }
+        if (Downstream == Upstream) {
+            OhfDereferenceAdapter(Downstream);
+            OhfDereferenceAdapter(Upstream);
+            return STATUS_INVALID_PARAMETER;
+        }
+        OhfDereferenceAdapter(Downstream);
+        OhfDereferenceAdapter(Upstream);
+    }
+
+    KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
+    RtlCopyMemory(&g_Ohf.ConsumeConfig, &Config, sizeof(Config));
+    InterlockedExchange(&g_Ohf.ConsumeEnabled, 1);
+    OhfConsumeFillStatus(Status);
+    KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
+    OHF_TRACE("consumo NAT encendido (downstream IfIndex %u, "
+              "upstream IfIndex %u, puertos %u-%u)\n",
+              Config.DownstreamIfIndex, Config.UpstreamIfIndex,
+              Config.PortRangeStart, Config.PortRangeEnd);
+    *Information = sizeof(OHFILTER_CONSUME_STATUS);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
                                          PIRP Irp)
 {
@@ -2142,6 +2572,10 @@ static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
     case OHFILTER_IOCTL_INJECT:
         Status = OhfIoctlInject(SystemBuffer, InputLength,
                                 OutputLength, &Information);
+        break;
+    case OHFILTER_IOCTL_SET_CONSUME:
+        Status = OhfIoctlSetConsume(SystemBuffer, InputLength,
+                                    OutputLength, &Information);
         break;
     default:
         Status = STATUS_INVALID_DEVICE_REQUEST;
@@ -2283,6 +2717,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     InitializeListHead(&g_Ohf.AdapterList);
     KeInitializeSpinLock(&g_Ohf.AdapterListLock);
     KeInitializeSpinLock(&g_Ohf.CaptureLock);
+    KeInitializeSpinLock(&g_Ohf.ConsumeLock);
 
     DriverObject->DriverUnload = OhfUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = OhfDispatchCreateClose;
@@ -2427,8 +2862,9 @@ static VOID OhfUnload(PDRIVER_OBJECT DriverObject)
         g_Ohf.FilterDriverHandle = NULL;
     }
 
-    /* Ya no hay handlers de datos: apagar la captura y liberar su
-     * cola antes de retirar el dispositivo. */
+    /* Ya no hay handlers de datos: apagar consumo y captura antes
+     * de retirar el dispositivo. */
+    OhfConsumeDisable();
     OhfCaptureDisableAndFree();
 
     if (g_Ohf.SymbolicLinkCreated) {

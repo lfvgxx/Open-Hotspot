@@ -19,6 +19,12 @@
 //                                    verifica a sí mismo con capture
 //   ohfilterctl inject-test --if N --arp-target A.B.C.D
 //                                    adaptador e IP ARP concretos
+//   ohfilterctl nat-dry-run [--seconds N] [--downstream-if N]
+//                           [--upstream-if N]
+//                                    escalon A de la integracion NAT:
+//                                    captura, clasifica y traduce en
+//                                    seco SIN inyectar ni consumir
+//                                    (ICS sigue dando internet)
 //
 // El dispositivo \\.\OpenHotspotFilter exige administrador (ACL del
 // driver): ejecuta esto desde PowerShell como administrador.
@@ -63,6 +69,7 @@ internal static class Program
                 "reset" => Reset(rest),
                 "capture" => Capture(rest),
                 "inject-test" => InjectTest(rest),
+                "nat-dry-run" => NatDryRun.Run(rest),
                 "help" or "--help" or "-h" or "/?" => Help(),
                 _ => UnknownCommand(args[0]),
             };
@@ -105,6 +112,12 @@ internal static class Program
                 ? "soportada (solo a petición explícita; " +
                   "ohfilterctl inject-test)"
                 : "no soportada por este driver (hace falta 0.3+)"));
+        Console.WriteLine(
+            "  Consumo NAT        : " +
+            (version.ConsumeSupported
+                ? "soportado (apagado por defecto; lo enciende el " +
+                  "servicio en modo red propia)"
+                : "no soportado por este driver (hace falta 0.4+)"));
         Console.WriteLine(
             $"  Adaptadores máx.   : {version.MaxAdapters} por respuesta");
 
@@ -911,6 +924,12 @@ internal static class Program
             "la captura del driver");
         Console.WriteLine(
             "  ohfilterctl inject-test --if N --arp-target A.B.C.D");
+        Console.WriteLine(
+            "  ohfilterctl nat-dry-run [--seconds N] [--downstream-if N] " +
+            "[--upstream-if N]");
+        Console.WriteLine(
+            "                                   clasifica/traduce NAT en " +
+            "seco, sin inyectar");
         Console.WriteLine();
         Console.WriteLine(
             "El driver cuenta paquetes/bytes por adaptador y, solo si " +

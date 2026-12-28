@@ -23,8 +23,13 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ohfilterctl</AssemblyName>
     <RootNamespace>OpenHotspot.FilterCtl</RootNamespace>
-    <Version>0.3.0</Version>
-    <InformationalVersion>0.3.0-fase3-inyeccion</InformationalVersion>
+    <Version>0.4.0</Version>
+    <InformationalVersion>0.4.0-fase3-nat-dry-run</InformationalVersion>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Motor NAT + router para nat-dry-run (escalon A, sin inyectar). -->
+    <ProjectReference Include="..\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+  </ItemGroup>
 
 </Project>
