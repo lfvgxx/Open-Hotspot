@@ -6,7 +6,7 @@ botón Iniciar/Detener, estado, código QR de unión, clientes con historial
 y renombrar, diagnóstico por severidades y tema claro/oscuro/sistema.
 Incluye el selector de modo de red (ICS estable / red propia experimental
 con ajustes DHCP/DNS, estadísticas y reserva de IP por cliente; ver
-`docs/FASE-RED-PROPIA.md`).
+`docs/historico/FASE-RED-PROPIA.md`).
 
 Code-behind directo contra una interfaz propia `IHotspotBackend`
 (`HotspotBackend.cs`), sin frameworks MVVM ni paquetes NuGet.
@@ -24,7 +24,7 @@ La app ya **no pide administrador al abrirse** (`app.manifest` =
 - **Sin servicio**: si el servicio no está instalado, está detenido o no
   responde y la app no está elevada, se muestra un aviso con el motivo y
   dos caminos: instrucciones para instalar/iniciar el servicio (con los
-  comandos `sc.exe` copiables y referencia a `docs/FASE2.md`) y botón
+  comandos `sc.exe` copiables y referencia a `docs/historico/FASE2.md`) y botón
   **«Usar modo directo (administrador)»**, que relanza la propia app
   elevada (`runas` + `--direct`) y opera con el motor local como en la
   fase 1. El botón «Volver a comprobar» reintenta la detección sin
@@ -88,7 +88,7 @@ app ya corre elevada (es el que usa el relanzamiento con `runas`).
 
 - Sin instalador gráfico todavía: el servicio se instala con
   `scripts/instalar-servicio.ps1` o a mano con `sc.exe` (la propia app
-  muestra los comandos; guía completa en `docs/FASE2.md`).
+  muestra los comandos; guía completa en `docs/historico/FASE2.md`).
 - Clientes por ARP (vía servicio o motor local): presencia y tiempos
   aproximados, sin estadísticas de datos, hasta el driver propio.
 - En tema oscuro, las barras de desplazamiento y algunos desplegables

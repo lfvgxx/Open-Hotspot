@@ -10,7 +10,7 @@ Código de la aplicación (fase 1 en adelante), según la arquitectura de
   codificador QR propio y log a archivo.
 - `OpenHotspot.Service/` — servicio Windows (LocalSystem) que aloja el
   motor elevado y atiende el pipe IPC; modo `--console` para depurar.
-  Ver [../docs/FASE2-BLOQUE1.md](../docs/FASE2-BLOQUE1.md).
+  Ver [../docs/historico/FASE2-BLOQUE1.md](../docs/historico/FASE2-BLOQUE1.md).
 - `OpenHotspot.App/` — ventana WPF sin administrador (`asInvoker`):
   controla el servicio por IPC (QR, clientes con historial/renombrar,
   diagnóstico, tema claro/oscuro/sistema) y cae al modo directo elevado
@@ -24,8 +24,8 @@ Código de la aplicación (fase 1 en adelante), según la arquitectura de
   [../docs/FASE3-DRIVER-V0.md](../docs/FASE3-DRIVER-V0.md).
 
 Modo «red propia» experimental (WinNAT + DHCP/DNS propios):
-[../docs/FASE-RED-PROPIA.md](../docs/FASE-RED-PROPIA.md). Guía de
+[../docs/historico/FASE-RED-PROPIA.md](../docs/historico/FASE-RED-PROPIA.md). Guía de
 instalación del servicio y prueba de la fase 2:
-[../docs/FASE2.md](../docs/FASE2.md) (detalle técnico del servicio/IPC
-en [../docs/FASE2-BLOQUE1.md](../docs/FASE2-BLOQUE1.md)). Guía de
-prueba del MVP: [../docs/FASE1.md](../docs/FASE1.md).
+[../docs/historico/FASE2.md](../docs/historico/FASE2.md) (detalle técnico del servicio/IPC
+en [../docs/historico/FASE2-BLOQUE1.md](../docs/historico/FASE2-BLOQUE1.md)). Guía de
+prueba del MVP: [../docs/historico/FASE1.md](../docs/historico/FASE1.md).

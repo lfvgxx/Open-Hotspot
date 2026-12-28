@@ -39,3 +39,6 @@ graphify-out/
 
 # Paquetes del driver desempaquetados localmente (desempaquetar.ps1)
 driver/packages/listos/
+
+# Grafo Graphify generado (regenerable, ver docs/graphify/README.md)
+docs/graphify/graph.json

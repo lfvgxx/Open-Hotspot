@@ -6,7 +6,7 @@ que la interfaz no necesite permisos de administrador y el hotspot sobreviva
 a cerrar la app.
 
 - Protocolo IPC, seguridad del pipe, DPAPI y contrato para App/CLI:
-  [../../docs/FASE2-BLOQUE1.md](../../docs/FASE2-BLOQUE1.md).
+  [../../docs/historico/FASE2-BLOQUE1.md](../../docs/historico/FASE2-BLOQUE1.md).
 - Sin paquetes NuGet: el protocolo SCM va a mano por P/Invoke a
   `advapi32.dll` (`ServiceBase` no está en el ref pack de .NET 10).
 - Autoarranque del hotspot al iniciar el servicio solo si el ajuste
@@ -27,7 +27,7 @@ administrador; el IPC responde sin elevar.
 ## Instalar
 
 Con el script idempotente (PowerShell de administrador, desde la raíz;
-guía completa en [../../docs/FASE2.md](../../docs/FASE2.md)):
+guía completa en [../../docs/historico/FASE2.md](../../docs/historico/FASE2.md)):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\instalar-servicio.ps1

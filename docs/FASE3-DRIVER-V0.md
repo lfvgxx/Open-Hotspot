@@ -14,7 +14,7 @@ comerciales de hotspot con su propio driver de filtro. Las vías sin
 driver quedaron descartadas para el PC de Leo:
 
 - **ICS** funciona y es el modo estable, pero su DHCP/DNS no se
-  pueden apagar conservando su NAT (spike D, [SPIKE-D.md](SPIKE-D.md)):
+  pueden apagar conservando su NAT (spike D, [SPIKE-D.md](historico/SPIKE-D.md)):
   no hay nombres de dispositivo fiables, reservas ni bloqueo DNS.
 - **WinNAT** (modo «red propia» experimental) exige el proveedor
   NetNat de Hyper-V, y el PC de Leo corre MiniOS (Windows 10 Pro

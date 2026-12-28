@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Compila ohfilter.sys y ohfilter-min.sys con MSVC (cl/link) real + WDK.
+  Compila ohfilter.sys (full) y ohfilter-min-oid2.sys (referencia) con MSVC (cl/link) real + WDK.
 .DESCRIPTION
   Ruta principal desde 2026-12-24: las imagenes del cross clang/lld de la
   VM dan ERROR 487 al cargar en el MiniOS 19045 de Leo (matriz min1..min6,
@@ -69,22 +69,12 @@ $libpath = "$Wdk\Lib\$KV\km\x64"
 
 $ohlibs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib wdmsec.lib"
 $targets = @(
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";     Libs = $ohlibs; Defs = "" },
-    # Variantes de biseccion BSOD KMODE en ndis.sys (correccion 11):
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-nomac.sys";   Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID" },
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-minimal.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS" },
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-attach.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_ATTACH_ONLY" },
-    # Biseccion de un solo grupo sobre minimal (correccion 12):
-    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-oid.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" },
-    # min-oid2 (2026-12-28): mismos defines que min-oid; el handler OID
-    # comun ahora es copia exacta del boilerplate ndislwf (RequestHandle
-    # preservado, sin lista de pendientes ni CancelOidRequest). Nombre
-    # nuevo para no confundir el artefacto con el min-oid que dio BSOD.
-    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-oid2.sys";       Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" },
-    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-pnp.sys";        Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_PNP_STATUS" },
-    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-cancelsend.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_CANCELSEND" },
-    @{ Src = "driver\ohfilter\ohfilter.c"; Out = "ohfilter-min-directoid.sys";  Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_DIRECTOID" },
-    @{ Src = "driver\ohfilter-min\ohfilter-min.c"; Out = "ohfilter-min.sys"; Libs = "ntoskrnl.lib hal.lib BufferOverflowK.lib"; Defs = "" }
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";        Libs = $ohlibs; Defs = "" },
+    # min-oid2: referencia historica de la escalera de biseccion superada
+    # el 2026-12-28 (handler OID igual al sample ndislwf). Las demas
+    # variantes min-*/nomac/attach/minimal se retiraron tras cargar el
+    # full estable; los defines OHF_BISECT_* quedan en ohfilter.c.
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-min-oid2.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" }
 )
 foreach ($t in $targets) {
     $obj = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($t.Out) + ".obj")

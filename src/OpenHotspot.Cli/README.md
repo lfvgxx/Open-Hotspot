@@ -75,7 +75,7 @@ Cada comando indica qué modo usó en su primera línea (`Modo: ...`):
   de datos, hasta el driver propio.
 - Sin instalador gráfico todavía: el servicio se instala con
   `scripts/instalar-servicio.ps1` o a mano con `sc.exe` (guía en
-  `docs/FASE2.md`).
+  `docs/historico/FASE2.md`).
 
 ## Red propia (experimental)
 
@@ -86,4 +86,4 @@ Cada comando indica qué modo usó en su primera línea (`Modo: ...`):
 - `ohctl reserve MAC [IP] [--name Nombre]` / `ohctl unreserve MAC` —
   reservas de IP fija (se aplican en el próximo arranque en red propia).
 
-Guía completa: `docs/FASE-RED-PROPIA.md`.
+Guía completa: `docs/historico/FASE-RED-PROPIA.md`.
