@@ -1,12 +1,16 @@
-# Driver `ohfilter.sys` — fase 3, v0 pass-through
+# Driver `ohfilter.sys` — fase 3, pass-through + captura (0.2)
 
-Filtro ligero NDIS 6.30 (LWF) propio de Open Hotspot. La v0 **solo se
-adjunta y cuenta**: no hace NAT, no modifica paquetes, no inyecta
-tráfico y no descarta nada en estado Running. Existe para validar la
-cadena completa (compilar → firmar de prueba → instalar → adjuntarse
-a los adaptadores, incluido el virtual Wi-Fi Direct del AP → leer
-contadores desde el servicio → desinstalar sin dejar la red tocada)
-antes de meter lógica de NAT en kernel.
+Filtro ligero NDIS 6.30 (LWF) propio de Open Hotspot. Se adjunta,
+cuenta paquetes/bytes por adaptador y, **solo si user-mode lo activa
+por IOCTL**, copia cada paquete a una cola acotada para que el
+servicio lo lea (captura, apagada por defecto, fail-open). No hace
+NAT todavía, no modifica paquetes, no inyecta tráfico y no descarta
+nada en estado Running. La v0 validó la cadena completa (compilar →
+firmar de prueba → instalar → adjuntarse a los adaptadores, incluido
+el virtual Wi-Fi Direct del AP → leer contadores → desinstalar sin
+dejar la red tocada; escalera completa RUNNING el 2026-12-28) y la
+captura es el primer escalón hacia el NAT propio en user-mode.
+Contrato completo: `docs/CAPTURA-INYECCION.md`.
 
 Clean-room: código e INF originales, escritos desde la documentación
 pública de Microsoft sobre drivers de filtro NDIS 6.x. Licencia MIT,
@@ -116,6 +120,8 @@ contadores en `ohfilter/ohfilter_ioctl.h`.
 | `OHFILTER_IOCTL_GET_VERSION` | `OHFILTER_REQUEST` | `OHFILTER_VERSION_INFO` | Versión driver/protocolo y máximo de adaptadores. |
 | `OHFILTER_IOCTL_GET_COUNTERS` | `OHFILTER_REQUEST` | `OHFILTER_COUNTERS` (tamaño fijo, 32 adaptadores) | Foto por adaptador: nombre, instancia, LUID, IfIndex, media, estado, enlace, MAC si se conoce, paquetes/bytes TX/RX. Bandera `TRUNCATED` si hay más de 32. |
 | `OHFILTER_IOCTL_RESET_COUNTERS` | `OHFILTER_REQUEST` | — (0 bytes) | Pone a cero todos los contadores. Requiere acceso de escritura. |
+| `OHFILTER_IOCTL_SET_CAPTURE` | `OHFILTER_CAPTURE_CONFIG` | `OHFILTER_CAPTURE_STATUS` | Enciende/apaga la captura (apagada por defecto; se apaga sola al cerrarse el último handle). |
+| `OHFILTER_IOCTL_READ_CAPTURE` | `OHFILTER_REQUEST` | `OHFILTER_CAPTURE_STATUS` + registros | Drena la cola de captura (128 huecos, descarte contado, trama ≤ 2048 B). |
 
 Semántica de conteo: paquetes = `NET_BUFFER`s que atravesaron el
 filtro; bytes = suma de `NET_BUFFER_DATA_LENGTH` (incluye cabecera L2
@@ -131,12 +137,13 @@ CharSet = Unicode)`, arrays fijos con `ByValArray` y los tamaños de
 las aserciones de la cabecera (petición 8, versión 24, adaptador 328,
 contadores 10520 bytes).
 
-## Qué NO hace la v0
+## Qué NO hace todavía
 
 - No NAT, no firewall, no límites por cliente, no DHCP/DNS (siguen en
   user-mode como hasta ahora).
-- No modifica, copia, retiene ni inyecta paquetes; no origina
-  tráfico. El único OID que origina es la lectura de MAC.
+- No modifica, retiene ni inyecta paquetes; no origina tráfico. La
+  única copia es la de captura cuando está encendida. El único OID
+  que origina es la lectura de MAC.
 - No se adjunta a miniports `wan`/`ppip`/`bluetooth`.
 - No persiste contadores: se pierden al desadjuntar/reiniciar. El
   historial es trabajo del servicio, muestreando `GET_COUNTERS`.

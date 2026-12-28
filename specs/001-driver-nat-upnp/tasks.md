@@ -12,36 +12,46 @@ Cada tarea deja el sistema funcionando (ICS siempre disponible).
 
 **Meta**: driver completo pass-through instalado sin BSOD en la PC de Leo.
 
-- [ ] T001 Descargar el artefacto de GitHub Actions (commit 5b26393),
+- [x] T001 Descargar el artefacto de GitHub Actions (commit 5b26393),
   firmar/empaquetar `ohfilter-min-oid` en la VM y verificar firma con
   `osslsigncode verify`. *Aceptación*: paquete listo + bloque único de
   comandos para Leo. *Depende de*: regreso de Leo a casa.
-- [ ] T002 Probar `min-oid` en la PC de Leo. *Aceptación*: servicio
+- [x] T002 Probar `min-oid` en la PC de Leo. *Aceptación*: servicio
   RUNNING, `ohfilterctl version` responde, sin BSOD.
-- [ ] T003 Subir la escalera: `min-pnp` → `min-cancelsend` →
+- [x] T003 Subir la escalera: `min-pnp` → `min-cancelsend` →
   `min-directoid`, una variante por ciclo. *Aceptación*: cada una RUNNING
   sin BSOD antes de la siguiente.
-- [ ] T004 Probar `nomac` y luego el driver completo con contadores.
+- [x] T004 Probar `nomac` y luego el driver completo con contadores.
   *Aceptación*: RUNNING, contadores TX/RX avanzan con tráfico real, ICS
   sigue funcionando con el driver instalado.
-- [ ] T005 Verificar desinstalación limpia y reinstalación.
+- [x] T005 Verificar desinstalación limpia y reinstalación.
   *Aceptación*: sin residuos que bloqueen; documentar pasos exactos.
-- [ ] T006 Limpiar el comentario obsoleto (~línea 766 de ohfilter.c) y
+- [x] T006 Limpiar el comentario obsoleto (~línea 766 de ohfilter.c) y
   revisar el drenaje de OIDs pendientes en Detach. *Aceptación*: revisión
   offline registrada; sin cambio de comportamiento.
 
-**Checkpoint A**: driver v0 cerrado. Revisar con Leo antes de captura.
+**Checkpoint A**: driver v0 cerrado el 2026-12-28 (escalera completa:
+min-oid2 → min-pnp → min-cancelsend → min-directoid → nomac → full,
+todos RUNNING sin BSOD en el MiniOS de Leo; handler OID corregido
+al boilerplate ndislwf, RequestHandle preservado). T001–T006
+hechas esa fecha. Leo autorizó seguir con la captura.
 
 ## Fase B: Historia 2 — Captura/inyección + NAT propio (P1)
 
 **Meta**: clientes navegando por NAT propio en MiniOS, rollback a ICS.
 
-- [ ] T007 Diseñar el contrato captura/inyección (IOCTLs, formato de
+- [x] T007 Diseñar el contrato captura/inyección (IOCTLs, formato de
   paquete, colas acotadas, fail-open sin servicio). *Aceptación*:
   contrato en `driver/ohfilter/` + espejo C#; revisión de seguridad.
+  Hecha 2026-12-28: `docs/CAPTURA-INYECCION.md` + IOCTLs 0x803/0x804
+  en `ohfilter_ioctl.h` y espejo en `OpenHotspot.FilterCtl`
+  (inyección diseñada, función 0x805 reservada, sin implementar).
 - [ ] T008 Implementar captura/inyección en el driver como variante nueva
   de la escalera. *Aceptación*: paquetes llegan al servicio y vuelven sin
   alterar el tráfico cuando el servicio no procesa (pass-through).
+  Escalón 1 (captura) implementado 2026-12-28 en el driver 0.2:
+  cola acotada apagada por defecto, fail-open, `ohfilterctl capture`;
+  pendiente de prueba en la PC de Leo. Inyección = siguiente escalón.
 - [ ] T009 Motor NAT en el servicio: tablas TCP/UDP/ICMP, puertos,
   checksums, timeouts RFC 4787. *Aceptación*: tests sintéticos en VM
   (como los 157 de DHCP/DNS) en verde.

@@ -34,6 +34,23 @@
 //     Pone a cero los contadores de TODOS los adaptadores (v0 no
 //     tiene reset por adaptador).
 //
+//   OHFILTER_IOCTL_SET_CAPTURE (driver 0.2+, captura apagada por
+//     defecto)
+//     = CTL_CODE(0x12, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+//     = 0x0012A00C
+//     Entrada: OHFILTER_CAPTURE_CONFIG (24 bytes).
+//     Salida : OHFILTER_CAPTURE_STATUS (56 bytes).
+//
+//   OHFILTER_IOCTL_READ_CAPTURE
+//     = CTL_CODE(0x12, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
+//     = 0x00126010
+//     Entrada: OHFILTER_REQUEST (8 bytes).
+//     Salida : OHFILTER_CAPTURE_STATUS (56) + registros completos
+//              OHFILTER_CAPTURE_RECORD (48 + CapturedLength cada uno),
+//              sin partir registros entre llamadas. Buffer máximo
+//              1 MiB; esta herramienta usa 256 KiB.
+//     Contrato completo: docs/CAPTURA-INYECCION.md.
+//
 // OHFILTER_VERSION_INFO (24 bytes):
 //   +0  UINT32 Size          sizeof de la estructura
 //   +4  UINT32 Version       OHFILTER_PROTOCOL_VERSION (= 1)
@@ -93,6 +110,8 @@ internal static class Contract
     public const uint IoctlGetVersion = 0x00126000;
     public const uint IoctlGetCounters = 0x00126004;
     public const uint IoctlResetCounters = 0x0012A008;
+    public const uint IoctlSetCapture = 0x0012A00C;
+    public const uint IoctlReadCapture = 0x00126010;
 
     /// <summary>OHFILTER_PROTOCOL_VERSION: coincidencia exacta.</summary>
     public const uint ProtocolVersion = 1;
@@ -109,6 +128,33 @@ internal static class Contract
 
     /// <summary>OHFILTER_COUNTERS_FLAG_TRUNCATED.</summary>
     public const uint CountersFlagTruncated = 0x00000001;
+
+    /// <summary>OHFILTER_FEATURE_CAPTURE en GET_VERSION.Features.</summary>
+    public const uint FeatureCapture = 0x00000001;
+
+    public const int CaptureConfigStructSize = 24;
+    public const int CaptureStatusStructSize = 56;
+    public const int CaptureRecordHeaderSize = 48;
+    public const int CaptureMaxFrame = 2048;
+    public const int CaptureCapacity = 128;
+    public const uint CaptureFlagTruncated = 0x00000001;
+
+    /// <summary>Buffer de salida de READ_CAPTURE que usa la herramienta.</summary>
+    public const int CaptureReadBufferSize = 256 * 1024;
+
+    /// <summary>Entrada de SET_CAPTURE: OHFILTER_CAPTURE_CONFIG.</summary>
+    public static byte[] NewCaptureConfigBuffer(bool enabled)
+    {
+        var buffer = new byte[CaptureConfigStructSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(0), (uint)CaptureConfigStructSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(4), ProtocolVersion);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            buffer.AsSpan(8), enabled ? 1u : 0u);
+        // Flags y Reserved quedan a 0, como exige el contrato.
+        return buffer;
+    }
 
     /// <summary>Entrada común a los tres IOCTL: OHFILTER_REQUEST.</summary>
     public static byte[] NewRequestBuffer()
@@ -128,10 +174,15 @@ internal sealed record FilterVersion(
     uint ProtocolVersion,
     uint DriverMajor,
     uint DriverMinor,
-    uint MaxAdapters)
+    uint MaxAdapters,
+    uint Features)
 {
     public bool ProtocolCompatible =>
         ProtocolVersion == Contract.ProtocolVersion;
+
+    /// <summary>El driver soporta captura (0.2+; en 0.1 Features=0).</summary>
+    public bool CaptureSupported =>
+        (Features & Contract.FeatureCapture) != 0;
 
     public static FilterVersion Parse(ReadOnlySpan<byte> buffer, int bytesReturned)
     {
@@ -157,7 +208,8 @@ internal sealed record FilterVersion(
             ProtocolVersion: BinaryPrimitives.ReadUInt32LittleEndian(buffer[4..]),
             DriverMajor: BinaryPrimitives.ReadUInt32LittleEndian(buffer[8..]),
             DriverMinor: BinaryPrimitives.ReadUInt32LittleEndian(buffer[12..]),
-            MaxAdapters: BinaryPrimitives.ReadUInt32LittleEndian(buffer[16..]));
+            MaxAdapters: BinaryPrimitives.ReadUInt32LittleEndian(buffer[16..]),
+            Features: BinaryPrimitives.ReadUInt32LittleEndian(buffer[20..]));
     }
 }
 
@@ -296,4 +348,134 @@ internal static class CountersParser
             name = name[..nul];
         return name.Trim();
     }
+}
+
+/// <summary>OHFILTER_CAPTURE_STATUS ya interpretada.</summary>
+internal sealed record CaptureStatus(
+    bool Enabled,
+    uint Queued,
+    uint Capacity,
+    uint PacketCount,
+    uint BytesUsed,
+    ulong Captured,
+    ulong Dropped,
+    ulong Truncated)
+{
+    public static CaptureStatus ParseHeader(
+        ReadOnlySpan<byte> buffer, int bytesReturned, string ioctl)
+    {
+        if (bytesReturned < Contract.CaptureStatusStructSize ||
+            buffer.Length < Contract.CaptureStatusStructSize)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"el driver devolvió {bytesReturned} bytes para {ioctl} " +
+                $"y el contrato exige al menos " +
+                $"{Contract.CaptureStatusStructSize}.");
+        }
+        uint size = BinaryPrimitives.ReadUInt32LittleEndian(buffer[0..]);
+        uint protocol = BinaryPrimitives.ReadUInt32LittleEndian(buffer[4..]);
+        if (size != Contract.CaptureStatusStructSize ||
+            protocol != Contract.ProtocolVersion)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"cabecera de captura incompatible en {ioctl} " +
+                $"(Size={size}, protocolo {protocol}).");
+        }
+        return new CaptureStatus(
+            Enabled: BinaryPrimitives.ReadUInt32LittleEndian(buffer[8..]) != 0,
+            Queued: BinaryPrimitives.ReadUInt32LittleEndian(buffer[12..]),
+            Capacity: BinaryPrimitives.ReadUInt32LittleEndian(buffer[16..]),
+            PacketCount: BinaryPrimitives.ReadUInt32LittleEndian(buffer[20..]),
+            BytesUsed: BinaryPrimitives.ReadUInt32LittleEndian(buffer[24..]),
+            Captured: BinaryPrimitives.ReadUInt64LittleEndian(buffer[32..]),
+            Dropped: BinaryPrimitives.ReadUInt64LittleEndian(buffer[40..]),
+            Truncated: BinaryPrimitives.ReadUInt64LittleEndian(buffer[48..]));
+    }
+}
+
+/// <summary>Un paquete capturado: cabecera del registro + trama.</summary>
+internal sealed record CapturedPacket(
+    uint Direction,
+    uint IfIndex,
+    uint OriginalLength,
+    uint Flags,
+    ulong Sequence,
+    ulong Timestamp100ns,
+    ulong NetLuid,
+    byte[] Data)
+{
+    public bool IsTx => Direction == 0;
+    public bool Truncated =>
+        (Flags & Contract.CaptureFlagTruncated) != 0;
+}
+
+/// <summary>Respuesta completa de READ_CAPTURE ya interpretada.</summary>
+internal sealed record CaptureBatch(
+    CaptureStatus Status,
+    IReadOnlyList<CapturedPacket> Packets);
+
+internal static class CaptureParser
+{
+    public static CaptureBatch Parse(
+        ReadOnlySpan<byte> buffer, int bytesReturned)
+    {
+        CaptureStatus status = CaptureStatus.ParseHeader(
+            buffer, bytesReturned, "READ_CAPTURE");
+        if (status.BytesUsed != (uint)bytesReturned ||
+            status.BytesUsed > (uint)buffer.Length)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"READ_CAPTURE declara BytesUsed={status.BytesUsed} y " +
+                $"devolvió {bytesReturned} bytes.");
+        }
+
+        var packets = new List<CapturedPacket>();
+        int offset = Contract.CaptureStatusStructSize;
+        for (uint i = 0; i < status.PacketCount; i++)
+        {
+            if (offset + Contract.CaptureRecordHeaderSize > bytesReturned)
+                throw BadRecord(i, "cabecera fuera de la respuesta");
+            ReadOnlySpan<byte> header = buffer.Slice(
+                offset, Contract.CaptureRecordHeaderSize);
+            uint recordSize =
+                BinaryPrimitives.ReadUInt32LittleEndian(header[0..]);
+            uint capturedLength =
+                BinaryPrimitives.ReadUInt32LittleEndian(header[16..]);
+            if (capturedLength > Contract.CaptureMaxFrame ||
+                recordSize != (uint)(Contract.CaptureRecordHeaderSize +
+                                     capturedLength) ||
+                offset + recordSize > (uint)bytesReturned)
+            {
+                throw BadRecord(i,
+                    $"RecordSize={recordSize}, " +
+                    $"CapturedLength={capturedLength}");
+            }
+            packets.Add(new CapturedPacket(
+                Direction: BinaryPrimitives.ReadUInt32LittleEndian(header[4..]),
+                IfIndex: BinaryPrimitives.ReadUInt32LittleEndian(header[8..]),
+                OriginalLength:
+                    BinaryPrimitives.ReadUInt32LittleEndian(header[12..]),
+                Flags: BinaryPrimitives.ReadUInt32LittleEndian(header[20..]),
+                Sequence: BinaryPrimitives.ReadUInt64LittleEndian(header[24..]),
+                Timestamp100ns:
+                    BinaryPrimitives.ReadUInt64LittleEndian(header[32..]),
+                NetLuid: BinaryPrimitives.ReadUInt64LittleEndian(header[40..]),
+                Data: buffer.Slice(
+                    offset + Contract.CaptureRecordHeaderSize,
+                    (int)capturedLength).ToArray()));
+            offset += (int)recordSize;
+        }
+        if (offset != bytesReturned)
+        {
+            throw new FilterException(FilterErrorKind.Incompatible,
+                $"READ_CAPTURE: los registros ocupan {offset} bytes y " +
+                $"la respuesta trae {bytesReturned}.");
+        }
+        return new CaptureBatch(status, packets);
+    }
+
+    private static FilterException BadRecord(uint index, string detail) =>
+        new(FilterErrorKind.Incompatible,
+            $"registro de captura {index} inválido ({detail}); " +
+            "driver y herramienta no son de la misma versión.");
 }

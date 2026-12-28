@@ -4,7 +4,8 @@
 
 **Creada**: 2026-12-26
 
-**Estado**: En curso (driver v0 en depuración, pausado en la prueba min-oid)
+**Estado**: En curso (Fase A cerrada 2026-12-28, full RUNNING;
+Fase B escalón captura implementado, pendiente de prueba en la PC)
 
 **Entrada**: Plan por fases de Leo (docs/PLAN.md) + análisis de paridad
 (docs/CONNECTIFY-DEEP-DIVE.md). Esta spec formaliza la fase 3 con Spec Kit;
@@ -162,8 +163,8 @@ funcionando.
 
 ## Supuestos
 
-- Leo sigue fuera de casa; la escalera de variantes se retoma a su regreso
-  con la lista de retorno ya preparada.
+- Leo volvió a casa el 2026-12-27 y la escalera se completó el
+  2026-12-28; la captura se implementó con su autorización expresa.
 - El build oficial del driver sigue siendo MSVC/WDK en GitHub Actions con
   firma de prueba en la VM (ADR-0003).
 - IPv6 queda fuera de esta fase (NAT64/PD es trabajo posterior).

@@ -9,6 +9,10 @@
 //                                    (N opcional, por defecto 2; Ctrl+C para salir)
 //   ohfilterctl reset                pone a cero todos los contadores
 //                                    (v0 no tiene reset por adaptador)
+//   ohfilterctl capture              captura paquetes 10 s (máx. 200)
+//   ohfilterctl capture --seconds N --max M
+//                                    captura N segundos / M paquetes;
+//                                    resumen por paquete, Ctrl+C para
 //
 // El dispositivo \\.\OpenHotspotFilter exige administrador (ACL del
 // driver): ejecuta esto desde PowerShell como administrador.
@@ -51,6 +55,7 @@ internal static class Program
                 "version" => Version(rest),
                 "counters" => Counters(rest),
                 "reset" => Reset(rest),
+                "capture" => Capture(rest),
                 "help" or "--help" or "-h" or "/?" => Help(),
                 _ => UnknownCommand(args[0]),
             };
@@ -80,8 +85,13 @@ internal static class Program
             $"  Protocolo IOCTL    : {version.ProtocolVersion} " +
             $"(esta herramienta habla el {Contract.ProtocolVersion})");
         Console.WriteLine(
-            "  Modo (v0)          : pass-through (solo cuenta paquetes/" +
+            "  Modo               : pass-through (cuenta paquetes/" +
             "bytes; no modifica el tráfico, sin NAT todavía)");
+        Console.WriteLine(
+            "  Captura            : " +
+            (version.CaptureSupported
+                ? "soportada (apagada por defecto; ohfilterctl capture)"
+                : "no soportada por este driver (hace falta 0.2+)"));
         Console.WriteLine(
             $"  Adaptadores máx.   : {version.MaxAdapters} por respuesta");
 
@@ -212,6 +222,176 @@ internal static class Program
         Console.WriteLine();
         PrintCounters(device.GetCounters(), previous: null,
             elapsedSeconds: 0);
+        return 0;
+    }
+
+    // --- Captura ------------------------------------------------------------
+    //
+    // Enciende la captura, drena la cola cada 100 ms imprimiendo un
+    // resumen por paquete y apaga al salir (tiempo, máximo o Ctrl+C).
+    // Si el proceso muere sin apagar, el driver apaga solo al
+    // cerrarse el último handle (fail-open). El tráfico nunca se
+    // modifica: la captura copia y el original sigue su camino.
+
+    private static int Capture(string[] args)
+    {
+        int seconds = 10;
+        int maxPackets = 200;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i].ToLowerInvariant();
+            if (arg is "--seconds" or "-s" or "--max" or "-n")
+            {
+                if (i + 1 >= args.Length ||
+                    !int.TryParse(args[i + 1], out int value))
+                {
+                    Console.WriteLine(
+                        $"ERROR: {arg} espera un número " +
+                        "(ejemplo: capture --seconds 15 --max 100).");
+                    return 2;
+                }
+                if (arg is "--seconds" or "-s")
+                    seconds = value;
+                else
+                    maxPackets = value;
+                i++;
+            }
+            else
+            {
+                return UnknownOption(args[i], "capture");
+            }
+        }
+        if (seconds < 1 || seconds > 3600 ||
+            maxPackets < 1 || maxPackets > 100000)
+        {
+            Console.WriteLine(
+                "ERROR: --seconds entre 1 y 3600 y --max entre 1 y " +
+                "100000 (ejemplo: capture --seconds 15 --max 100).");
+            return 2;
+        }
+
+        using FilterDevice device = FilterDevice.Open();
+        FilterVersion version = device.EnsureCompatible();
+        if (!version.CaptureSupported)
+        {
+            Console.WriteLine(
+                $"ERROR: el driver instalado ({version.DriverMajor}." +
+                $"{version.DriverMinor}) no soporta captura; hace " +
+                "falta el 0.2 o superior. Instala el paquete nuevo " +
+                "(driver\\packages\\listos\\package-full) y repite.");
+            return 1;
+        }
+
+        using var cancel = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cancel.Cancel();
+        };
+
+        CaptureStatus status = device.SetCapture(enabled: true);
+        Console.WriteLine(
+            $"Captura encendida {seconds} s (máx. {maxPackets} " +
+            $"paquetes, cola de {status.Capacity}). Genera tráfico " +
+            "(navega, ping, conecta el teléfono al hotspot). " +
+            "Ctrl+C para parar.");
+        Console.WriteLine(
+            "El tráfico no se modifica: solo se copia a la cola.");
+
+        int shown = 0;
+        ulong firstTimestamp = 0;
+        DateTimeOffset deadline =
+            DateTimeOffset.Now.AddSeconds(seconds);
+        try
+        {
+            while (!cancel.IsCancellationRequested &&
+                   DateTimeOffset.Now < deadline &&
+                   shown < maxPackets)
+            {
+                CaptureBatch batch = device.ReadCapture();
+                status = batch.Status;
+                foreach (CapturedPacket packet in batch.Packets)
+                {
+                    if (shown == 0)
+                        firstTimestamp = packet.Timestamp100ns;
+                    double ms = (packet.Timestamp100ns >= firstTimestamp
+                        ? packet.Timestamp100ns - firstTimestamp
+                        : 0) / 10000.0;
+                    string truncated = packet.Truncated
+                        ? $" truncado a {packet.Data.Length}"
+                        : "";
+                    Console.WriteLine(
+                        $"#{packet.Sequence} +{ms.ToString("F1", Es)} ms " +
+                        $"{(packet.IsTx ? "TX" : "RX")} if{packet.IfIndex} " +
+                        $"{packet.OriginalLength} B{truncated}  " +
+                        CaptureSummary.Describe(packet));
+                    shown++;
+                    if (shown >= maxPackets)
+                        break;
+                }
+                if (batch.Packets.Count == 0)
+                {
+                    try
+                    {
+                        Task.Delay(100, cancel.Token).Wait(cancel.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+            // Último drenaje antes de apagar: apagar descarta la cola.
+            if (shown < maxPackets)
+            {
+                CaptureBatch batch = device.ReadCapture();
+                status = batch.Status;
+                foreach (CapturedPacket packet in batch.Packets)
+                {
+                    if (shown >= maxPackets)
+                        break;
+                    if (shown == 0)
+                        firstTimestamp = packet.Timestamp100ns;
+                    double ms = (packet.Timestamp100ns >= firstTimestamp
+                        ? packet.Timestamp100ns - firstTimestamp
+                        : 0) / 10000.0;
+                    Console.WriteLine(
+                        $"#{packet.Sequence} +{ms.ToString("F1", Es)} ms " +
+                        $"{(packet.IsTx ? "TX" : "RX")} if{packet.IfIndex} " +
+                        $"{packet.OriginalLength} B  " +
+                        CaptureSummary.Describe(packet));
+                    shown++;
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                status = device.SetCapture(enabled: false);
+            }
+            catch (FilterException ex)
+            {
+                Console.WriteLine(
+                    $"AVISO: no se pudo apagar la captura ({ex.Message}). " +
+                    "Se apagará sola al cerrarse este proceso.");
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine(
+            $"Captura apagada. Mostrados {shown}; totales del driver " +
+            $"desde que cargó: capturados {Num(status.Captured)}, " +
+            $"descartados por cola llena/copia imposible " +
+            $"{Num(status.Dropped)}, truncados {Num(status.Truncated)}.");
+        if (shown == 0)
+        {
+            Console.WriteLine(
+                "No se vio ningún paquete: genera tráfico durante la " +
+                "captura (abre una web, haz ping) y comprueba con " +
+                "«counters» que los adaptadores cuentan. Si counters " +
+                "avanza y capture no ve nada, guarda esta salida.");
+        }
         return 0;
     }
 
@@ -442,10 +622,18 @@ internal static class Program
         Console.WriteLine(
             "  ohfilterctl reset                pone a cero todos los " +
             "contadores");
+        Console.WriteLine(
+            "  ohfilterctl capture              captura paquetes " +
+            "10 s (máx. 200, resumen por paquete)");
+        Console.WriteLine(
+            "  ohfilterctl capture --seconds N --max M");
         Console.WriteLine();
         Console.WriteLine(
-            "El driver v0 solo cuenta paquetes/bytes por adaptador: no " +
-            "modifica el tráfico");
+            "El driver cuenta paquetes/bytes por adaptador y, solo si " +
+            "se lo pides con capture,");
+        Console.WriteLine(
+            "copia paquetes a una cola para verlos: nunca modifica " +
+            "el tráfico");
         Console.WriteLine(
             "y todavía no hace NAT. Guía: docs\\FASE3-DRIVER-V0.md.");
     }

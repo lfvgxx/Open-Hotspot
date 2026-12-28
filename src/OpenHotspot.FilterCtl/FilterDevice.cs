@@ -106,6 +106,28 @@ internal sealed class FilterDevice : IDisposable
     }
 
     /// <summary>
+    /// Enciende o apaga la captura. Al apagar, el driver descarta lo
+    /// que quede en cola: drena con ReadCapture antes de apagar.
+    /// </summary>
+    public CaptureStatus SetCapture(bool enabled)
+    {
+        var buffer = new byte[Contract.CaptureStatusStructSize];
+        int returned = IoControl(
+            Contract.IoctlSetCapture,
+            Contract.NewCaptureConfigBuffer(enabled), buffer);
+        return CaptureStatus.ParseHeader(buffer, returned, "SET_CAPTURE");
+    }
+
+    /// <summary>Drena la cola de captura (registros completos).</summary>
+    public CaptureBatch ReadCapture()
+    {
+        var buffer = new byte[Contract.CaptureReadBufferSize];
+        int returned = IoControl(
+            Contract.IoctlReadCapture, Contract.NewRequestBuffer(), buffer);
+        return CaptureParser.Parse(buffer, returned);
+    }
+
+    /// <summary>
     /// Comprueba que el protocolo del driver es compatible con esta
     /// herramienta. Se llama antes de counters/reset para dar un error
     /// claro en vez de interpretar basura.
@@ -165,6 +187,8 @@ internal sealed class FilterDevice : IDisposable
             Contract.IoctlGetVersion => "GET_VERSION",
             Contract.IoctlGetCounters => "GET_COUNTERS",
             Contract.IoctlResetCounters => "RESET_COUNTERS",
+            Contract.IoctlSetCapture => "SET_CAPTURE",
+            Contract.IoctlReadCapture => "READ_CAPTURE",
             _ => $"0x{ioctl:X8}",
         };
 

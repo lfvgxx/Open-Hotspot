@@ -13,9 +13,10 @@
  * de forma paranoica y para que C# P/Invoke pueda espejarlo sin
  * sorpresas):
  *
- *  - Todas las estructuras tienen tamaño fijo, sin punteros y sin
- *    campos de tamaño variable. Los tamaños se comprueban con
- *    aserciones en tiempo de compilación al final de la cabecera.
+ *  - Las estructuras de control tienen tamaño fijo, sin punteros.
+ *    La única respuesta de tamaño variable es READ_CAPTURE (cabecera
+ *    fija + registros completos, acotada a OHFILTER_CAPTURE_MAX_READ).
+ *    Los tamaños se comprueban con aserciones al final de la cabecera.
  *  - Toda petición lleva Size (tamaño exacto de la estructura de
  *    entrada) y Version (versión del protocolo). El driver rechaza
  *    cualquier tamaño distinto del exacto y cualquier versión que no
@@ -53,9 +54,15 @@ extern "C" {
 /* Versión del protocolo IOCTL. Sube solo con cambios incompatibles. */
 #define OHFILTER_PROTOCOL_VERSION   1u
 
-/* Versión del driver v0 (informativa, devuelta por GET_VERSION). */
+/* Versión del driver (informativa, devuelta por GET_VERSION).
+ * 0.2 = v0 pass-through + captura opcional (apagada por defecto). */
 #define OHFILTER_DRIVER_MAJOR       0u
-#define OHFILTER_DRIVER_MINOR       1u
+#define OHFILTER_DRIVER_MINOR       2u
+
+/* Capacidades (OHFILTER_VERSION_INFO.Features). Aditivas dentro del
+ * protocolo v1: un cliente viejo ignora el campo y un driver viejo
+ * responde STATUS_INVALID_DEVICE_REQUEST a los IOCTL nuevos. */
+#define OHFILTER_FEATURE_CAPTURE    0x00000001u
 
 /* Máximo de adaptadores devueltos en una sola llamada GET_COUNTERS.
  * Si hay más módulos adjuntos, AdapterCount vale este máximo,
@@ -109,6 +116,13 @@ extern "C" {
     CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define OHFILTER_IOCTL_RESET_COUNTERS \
     CTL_CODE(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+/* Captura (fase B, escalón 1): activar/desactivar y leer la cola.
+ * La inyección es el escalón siguiente; su función 0x805 queda
+ * reservada en docs/CAPTURA-INYECCION.md y aún no se define aquí. */
+#define OHFILTER_IOCTL_SET_CAPTURE \
+    CTL_CODE(FILE_DEVICE_NETWORK, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define OHFILTER_IOCTL_READ_CAPTURE \
+    CTL_CODE(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 /* ------------------------------------------------------------------ */
 /* Estados de un módulo de filtro (reflejan la máquina de estados     */
@@ -153,7 +167,7 @@ typedef struct _OHFILTER_VERSION_INFO {
     UINT32 DriverMajor;     /* OHFILTER_DRIVER_MAJOR */
     UINT32 DriverMinor;     /* OHFILTER_DRIVER_MINOR */
     UINT32 MaxAdapters;     /* OHFILTER_MAX_ADAPTERS */
-    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Features;        /* OHFILTER_FEATURE_* (0 en driver 0.1) */
 } OHFILTER_VERSION_INFO;
 
 /* Contadores e identidad de un adaptador (un módulo de filtro). */
@@ -190,6 +204,91 @@ typedef struct _OHFILTER_COUNTERS {
     OHFILTER_ADAPTER_COUNTERS Adapters[OHFILTER_MAX_ADAPTERS];
 } OHFILTER_COUNTERS;
 
+
+/* ------------------------------------------------------------------ */
+/* Captura de paquetes (driver -> user-mode)                           */
+/*                                                                     */
+/* Diseño completo y contrato de la futura inyección en               */
+/* docs/CAPTURA-INYECCION.md. Resumen normativo:                       */
+/*  - Apagada por defecto. SET_CAPTURE la activa; al cerrarse el      */
+/*    último handle del dispositivo el driver la apaga solo           */
+/*    (fail-open: si el servicio muere, el tráfico sigue pass-        */
+/*    through sin copiar nada).                                       */
+/*  - Cola global acotada de OHFILTER_CAPTURE_CAPACITY registros.     */
+/*    Si se llena, el paquete nuevo NO se copia y Dropped sube; el    */
+/*    paquete original siempre sigue su camino sin tocar.            */
+/*  - Un registro por NET_BUFFER, con la trama tal como se presenta   */
+/*    al filtro (cabecera L2 incluida, sin FCS), truncada a           */
+/*    OHFILTER_CAPTURE_MAX_FRAME bytes (bandera TRUNCATED).            */
+/*  - READ_CAPTURE drena registros completos en orden de llegada;     */
+/*    nunca parte un registro entre dos llamadas.                     */
+/* ------------------------------------------------------------------ */
+
+#define OHFILTER_CAPTURE_CAPACITY   128u
+#define OHFILTER_CAPTURE_MAX_FRAME  2048u
+/* Buffer de salida máximo aceptado por READ_CAPTURE (1 MiB). El
+ * llamante típico usa 256 KiB; el límite evita que un llamante pida
+ * al I/O manager un SystemBuffer desproporcionado. */
+#define OHFILTER_CAPTURE_MAX_READ   (1024u * 1024u)
+
+#define OHFILTER_CAPTURE_DIR_TX     0u  /* hacia la red (Send) */
+#define OHFILTER_CAPTURE_DIR_RX     1u  /* desde la red (Receive) */
+
+#define OHFILTER_CAPTURE_FLAG_TRUNCATED 0x00000001u
+
+/* Entrada de OHFILTER_IOCTL_SET_CAPTURE. Enabled debe ser 0 o 1;
+ * Flags y Reserved deben ser 0 (reservados para filtros futuros). */
+typedef struct _OHFILTER_CAPTURE_CONFIG {
+    UINT32 Size;            /* sizeof(OHFILTER_CAPTURE_CONFIG) */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Enabled;         /* 0 = apagar, 1 = encender */
+    UINT32 Flags;           /* debe ser 0 */
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT32 Reserved1;       /* debe ser 0 */
+} OHFILTER_CAPTURE_CONFIG;
+
+/* Salida de SET_CAPTURE y cabecera de READ_CAPTURE. En READ_CAPTURE
+ * le siguen PacketCount registros OHFILTER_CAPTURE_RECORD pegados,
+ * cada uno de RecordSize bytes (cabecera + CapturedLength, sin
+ * relleno entre registros); BytesUsed es el total válido devuelto
+ * incluyendo esta cabecera. En SET_CAPTURE PacketCount y BytesUsed
+ * valen 0 y Queued refleja la cola tras aplicar el cambio.
+ * Captured/Dropped/Truncated son acumulativos desde que se cargó el
+ * driver (no se resetean al encender/apagar). */
+typedef struct _OHFILTER_CAPTURE_STATUS {
+    UINT32 Size;            /* sizeof(OHFILTER_CAPTURE_STATUS) */
+    UINT32 Version;         /* OHFILTER_PROTOCOL_VERSION */
+    UINT32 Enabled;         /* 1 si la captura está encendida */
+    UINT32 Queued;          /* registros esperando en la cola */
+    UINT32 Capacity;        /* OHFILTER_CAPTURE_CAPACITY */
+    UINT32 PacketCount;     /* registros en esta respuesta */
+    UINT32 BytesUsed;       /* bytes válidos en esta respuesta */
+    UINT32 Reserved;        /* debe ser 0 */
+    UINT64 Captured;        /* registros copiados a la cola */
+    UINT64 Dropped;         /* no copiados: cola llena o copia imposible */
+    UINT64 Truncated;       /* copiados truncados a MAX_FRAME */
+} OHFILTER_CAPTURE_STATUS;
+
+/* Cabecera de un paquete capturado; le siguen CapturedLength bytes
+ * de trama. RecordSize = sizeof(OHFILTER_CAPTURE_RECORD) +
+ * CapturedLength. Sequence es monótona por carga del driver y sirve
+ * para detectar huecos (descartes). Timestamp100ns es
+ * KeQueryInterruptTime (monótono, no hora de pared). IfIndex y
+ * NetLuid identifican el adaptador; la identidad completa (nombre,
+ * MAC) se cruza con GET_COUNTERS. */
+typedef struct _OHFILTER_CAPTURE_RECORD {
+    UINT32 RecordSize;
+    UINT32 Direction;       /* OHFILTER_CAPTURE_DIR_* */
+    UINT32 IfIndex;
+    UINT32 OriginalLength;  /* NET_BUFFER_DATA_LENGTH completo */
+    UINT32 CapturedLength;  /* bytes de trama que siguen */
+    UINT32 Flags;           /* OHFILTER_CAPTURE_FLAG_* */
+    UINT64 Sequence;
+    UINT64 Timestamp100ns;
+    UINT64 NetLuid;
+    /* UCHAR Data[CapturedLength]; */
+} OHFILTER_CAPTURE_RECORD;
+
 /* ------------------------------------------------------------------ */
 /* Aserciones de tamaño en tiempo de compilación                       */
 /*                                                                     */
@@ -208,6 +307,9 @@ OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_REQUEST) == 8, request_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_VERSION_INFO) == 24, version_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_ADAPTER_COUNTERS) == 328, adapter_size);
 OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_COUNTERS) == 10520, counters_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_CONFIG) == 24, capture_config_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_STATUS) == 56, capture_status_size);
+OHFILTER_STATIC_ASSERT(sizeof(OHFILTER_CAPTURE_RECORD) == 48, capture_record_size);
 
 #ifdef __cplusplus
 }

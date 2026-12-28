@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Compila ohfilter.sys (full) y ohfilter-min-oid2.sys (referencia) con MSVC (cl/link) real + WDK.
+  Compila ohfilter.sys (full, driver 0.2 con captura) con MSVC (cl/link) real + WDK.
 .DESCRIPTION
   Ruta principal desde 2026-12-24: las imagenes del cross clang/lld de la
   VM dan ERROR 487 al cargar en el MiniOS 19045 de Leo (matriz min1..min6,
@@ -69,12 +69,11 @@ $libpath = "$Wdk\Lib\$KV\km\x64"
 
 $ohlibs = "ntoskrnl.lib ndis.lib hal.lib BufferOverflowK.lib wdmsec.lib"
 $targets = @(
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";        Libs = $ohlibs; Defs = "" },
-    # min-oid2: referencia historica de la escalera de biseccion superada
-    # el 2026-12-28 (handler OID igual al sample ndislwf). Las demas
-    # variantes min-*/nomac/attach/minimal se retiraron tras cargar el
-    # full estable; los defines OHF_BISECT_* quedan en ohfilter.c.
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter-min-oid2.sys"; Libs = $ohlibs; Defs = "/DOHF_BISECT_NO_MAC_OID /DOHF_BISECT_MINIMAL_HANDLERS /DOHF_BISECT_WITH_OID" }
+    # Unico objetivo desde 2026-12-28: la escalera de biseccion se
+    # completo (full RUNNING) y los defines de biseccion se retiraron
+    # del codigo al entrar en la fase de captura, asi que la variante
+    # min-oid2 ya no existe como build distinto.
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";        Libs = $ohlibs; Defs = "" }
 )
 foreach ($t in $targets) {
     $obj = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($t.Out) + ".obj")

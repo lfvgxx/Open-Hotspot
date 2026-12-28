@@ -1,6 +1,7 @@
 /*
  * ohfilter.c - ohfilter.sys: filtro ligero NDIS 6.30 (LWF) de
- * Open Hotspot, versión 0 (pass-through con contadores).
+ * Open Hotspot, versión 0.2 (pass-through con contadores y captura
+ * opcional apagada por defecto).
  *
  * Licencia: MIT. Copyright (c) 2026 Proyecto Open Hotspot.
  *
@@ -17,22 +18,31 @@
  * Qué hace la v0, y qué NO hace:
  *  - Se adjunta a adaptadores Ethernet/Wi-Fi (incluido el adaptador
  *    virtual Wi-Fi Direct del AP) según el INF.
- *  - Cuenta paquetes/bytes TX y RX por adaptador sin tocar, copiar
- *    ni retener ningún NET_BUFFER_LIST: pass-through inmediato.
+ *  - Cuenta paquetes/bytes TX y RX por adaptador sin tocar ni
+ *    retener ningún NET_BUFFER_LIST: pass-through inmediato.
+ *  - Captura opcional (escalón 1 de la fase B): apagada por
+ *    defecto; si el servicio la activa por IOCTL, copia cada
+ *    NET_BUFFER a una cola global acotada (descarte contado si se
+ *    llena) y el original sigue su camino intacto. Contrato y
+ *    diseño de la futura inyección: docs/CAPTURA-INYECCION.md.
  *  - Expone un dispositivo de control con IOCTLs versionados para
- *    que el servicio lea contadores.
+ *    que el servicio lea contadores y drene la cola de captura.
  *  - NO hace NAT, NO modifica paquetes, NO inyecta tráfico, NO
- *    descarta nada en estado Running. Eso llegará en fases
- *    posteriores; la v0 existe para validar attach/detach/pause,
- *    firma de prueba e instalación sin riesgo para la red (en
- *    particular, sin interferir con ICS).
+ *    descarta nada en estado Running. La v0 validó attach/detach/
+ *    pause, firma de prueba e instalación sin riesgo para la red
+ *    (en particular, sin interferir con ICS); la captura es el
+ *    primer paso hacia el NAT propio en user-mode.
  *
  * Decisiones de diseño que conviene conocer antes de tocar esto:
  *
  *  1. Contadores con InterlockedAdd64 y lecturas atómicas con
- *     InterlockedCompareExchange64(...,0,0). Sin locks en la ruta de
- *     datos: el único spinlock protege la lista global de
- *     adaptadores y solo se toma en attach/detach/IOCTL.
+ *     InterlockedCompareExchange64(...,0,0). Con la captura apagada
+ *     (defecto) la ruta de datos no toma ningún lock: una lectura
+ *     atómica por cadena y pass-through. Con la captura encendida
+ *     se toma el spinlock de la cola por NET_BUFFER para copiar a
+ *     un hueco preasignado; es deliberadamente simple para este
+ *     escalón de prueba y se revisará antes del NAT (lotes /
+ *     lock-free) si las mediciones lo piden.
  *  2. Pause correcto de verdad: aunque no retenemos NBLs, los que
  *     pasamos hacia abajo/arriba siguen "en vuelo" hasta que llega
  *     SendComplete/Return. Contamos esos pendientes y Pause no se
@@ -167,10 +177,32 @@ typedef struct _OHF_ADAPTER {
     UINT32 PhysicalMediaType;
 } OHF_ADAPTER;
 
-/* Estado global del driver. La lista de adaptadores es la única
- * estructura compartida entre ruta de datos (no la toca), handlers
- * PnP e IOCTL; el spinlock solo protege la lista, nunca los
- * contadores. */
+/* Cola de captura: anillo de huecos de tamaño fijo asignado de una
+ * sola vez al encender la captura (PASSIVE_LEVEL, en el IOCTL) y
+ * liberado al apagarla. La ruta de datos nunca asigna memoria: si
+ * no hay hueco, descarta la copia y cuenta el descarte. Los
+ * registros guardan IfIndex/NetLuid copiados, nunca punteros al
+ * adaptador, así un Detach no invalida lo ya capturado. */
+typedef struct _OHF_CAPTURE_SLOT {
+    OHFILTER_CAPTURE_RECORD Header;
+    UCHAR Data[OHFILTER_CAPTURE_MAX_FRAME];
+} OHF_CAPTURE_SLOT;
+
+typedef struct _OHF_CAPTURE_QUEUE {
+    ULONG Head;             /* próximo registro a leer */
+    ULONG Tail;             /* próximo hueco a escribir */
+    ULONG Count;            /* registros en cola */
+    OHF_CAPTURE_SLOT Slots[OHFILTER_CAPTURE_CAPACITY];
+} OHF_CAPTURE_QUEUE;
+
+/* Estado global del driver. La lista de adaptadores la protege su
+ * spinlock (attach/detach/IOCTL). La captura tiene el suyo: protege
+ * la cola, el puntero a la cola y las estadísticas de captura.
+ * CaptureEnabled se lee atómicamente en la ruta de datos para no
+ * tomar el lock con la captura apagada, y se re-comprueba bajo el
+ * lock antes de tocar la cola (eso hace seguro liberar la cola al
+ * apagar: quien vio Enabled=1 pero aún no tomó el lock encontrará
+ * Enabled=0 y cola NULL al tomarlo). */
 typedef struct _OHF_GLOBALS {
     NDIS_HANDLE FilterDriverHandle;
     PDEVICE_OBJECT ControlDevice;
@@ -178,6 +210,13 @@ typedef struct _OHF_GLOBALS {
     LIST_ENTRY AdapterList;
     KSPIN_LOCK AdapterListLock;
     volatile LONG OpenHandleCount;
+    KSPIN_LOCK CaptureLock;
+    volatile LONG CaptureEnabled;
+    OHF_CAPTURE_QUEUE *CaptureQueue;    /* solo bajo CaptureLock */
+    UINT64 CaptureCaptured;             /* solo bajo CaptureLock */
+    UINT64 CaptureDropped;              /* solo bajo CaptureLock */
+    UINT64 CaptureTruncated;            /* solo bajo CaptureLock */
+    UINT64 CaptureNextSequence;         /* solo bajo CaptureLock */
     /* Copia de RegistryPath para registrar la etapa de init. */
     WCHAR RegistryPathBuffer[256];
     UNICODE_STRING RegistryPath;
@@ -252,6 +291,9 @@ static VOID OhfDirectOidRequestComplete(NDIS_HANDLE FilterModuleContext,
                                         PNDIS_OID_REQUEST OidRequest,
                                         NDIS_STATUS Status);
 
+static VOID OhfCaptureChain(OHF_ADAPTER *Adapter,
+                            PNET_BUFFER_LIST Chain, UINT32 Direction);
+static VOID OhfCaptureDisableAndFree(VOID);
 static VOID OhfQueueMacQuery(OHF_ADAPTER *Adapter);
 static VOID OhfMacWorkRoutine(PDEVICE_OBJECT DeviceObject, PVOID Context);
 static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter);
@@ -383,6 +425,138 @@ static VOID OhfCopyName(WCHAR *Dest, ULONG DestChars, PNDIS_STRING Src)
         RtlCopyMemory(Dest, Src->Buffer, Chars * sizeof(WCHAR));
     }
     Dest[Chars] = L'\0';
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Captura de paquetes (driver -> user-mode)                           */
+/*                                                                     */
+/* Invariantes de seguridad:                                           */
+/*  - Apagada por defecto; encenderla asigna la cola en el IOCTL      */
+/*    (PASSIVE_LEVEL). La ruta de datos nunca asigna ni libera.       */
+/*  - Copia síncrona dentro de Send/Receive, antes del pass-through   */
+/*    y con los pendientes ya incrementados: Pause drena igual que    */
+/*    en la v0 y no retenemos ningún NBL. Detach no puede liberar     */
+/*    el adaptador mientras un handler de datos lo usa (contrato      */
+/*    NDIS + drenaje de Pause), y la cola no guarda punteros a él.    */
+/*  - Fail-open total: cola llena, copia imposible (MDL no mapeable)  */
+/*    o captura apagada a mitad de cadena solo afectan a la copia;   */
+/*    el paquete original siempre se pasa intacto.                    */
+/*  - NdisGetDataBuffer maneja MDLs encadenados y DataOffset: si la   */
+/*    trama es contigua devuelve un puntero a los datos originales    */
+/*    (hay que copiarlos al hueco) y si no lo es, copia él mismo al   */
+/*    buffer que le pasamos (el hueco) y devuelve ese puntero.       */
+/*    Nunca caminamos MDLs a mano ni asumimos contigüidad.            */
+/*  - IRQL: Send/Receive pueden llegar a DISPATCH_LEVEL; todo lo      */
+/*    tocado es pool no paginado y el spinlock es el mecanismo        */
+/*    estándar a ese IRQL. KeQueryInterruptTime también es seguro.    */
+/*  - Coste con captura encendida: un spinlock + copia de hasta       */
+/*    2048 bytes por NET_BUFFER. Aceptable para este escalón de       */
+/*    prueba (ohfilterctl capture); antes del NAT habrá que medir     */
+/*    y probablemente pasar a lotes o a un anillo sin lock.           */
+/* ------------------------------------------------------------------ */
+
+static VOID OhfCaptureChain(OHF_ADAPTER *Adapter,
+                            PNET_BUFFER_LIST Chain, UINT32 Direction)
+{
+    PNET_BUFFER_LIST Nbl;
+    PNET_BUFFER Nb;
+
+    if (OhfAtomicRead(&g_Ohf.CaptureEnabled) == 0) {
+        return; /* camino normal: coste cero más allá de esta lectura */
+    }
+
+    for (Nbl = Chain; Nbl != NULL; Nbl = NET_BUFFER_LIST_NEXT_NBL(Nbl)) {
+        for (Nb = NET_BUFFER_LIST_FIRST_NB(Nbl); Nb != NULL;
+             Nb = NET_BUFFER_NEXT_NB(Nb)) {
+            ULONG OriginalLength = NET_BUFFER_DATA_LENGTH(Nb);
+            ULONG CapturedLength = OriginalLength;
+            OHF_CAPTURE_QUEUE *Queue;
+            OHF_CAPTURE_SLOT *Slot;
+            PVOID Source;
+            KIRQL OldIrql;
+
+            if (CapturedLength > OHFILTER_CAPTURE_MAX_FRAME) {
+                CapturedLength = OHFILTER_CAPTURE_MAX_FRAME;
+            }
+
+            KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+            Queue = g_Ohf.CaptureQueue;
+            if (OhfAtomicRead(&g_Ohf.CaptureEnabled) == 0 ||
+                Queue == NULL) {
+                /* Apagada (y quizá liberada) entre la lectura inicial
+                 * y el lock: no tocar nada. */
+                KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+                return;
+            }
+            if (Queue->Count >= OHFILTER_CAPTURE_CAPACITY) {
+                g_Ohf.CaptureDropped++;
+                KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+                continue;
+            }
+
+            Slot = &Queue->Slots[Queue->Tail];
+            Source = (CapturedLength == 0)
+                ? NULL
+                : NdisGetDataBuffer(Nb, CapturedLength, Slot->Data,
+                                    1, 0);
+            if (CapturedLength != 0 && Source == NULL) {
+                /* MDL no mapeable a este IRQL: se pierde la copia,
+                 * nunca el paquete. */
+                g_Ohf.CaptureDropped++;
+                KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+                continue;
+            }
+            if (Source != NULL && Source != (PVOID)Slot->Data) {
+                RtlCopyMemory(Slot->Data, Source, CapturedLength);
+            }
+
+            RtlZeroMemory(&Slot->Header, sizeof(Slot->Header));
+            Slot->Header.RecordSize =
+                (UINT32)(sizeof(OHFILTER_CAPTURE_RECORD) +
+                         CapturedLength);
+            Slot->Header.Direction = Direction;
+            Slot->Header.IfIndex = Adapter->IfIndex;
+            Slot->Header.OriginalLength = OriginalLength;
+            Slot->Header.CapturedLength = CapturedLength;
+            if (OriginalLength > CapturedLength) {
+                Slot->Header.Flags |= OHFILTER_CAPTURE_FLAG_TRUNCATED;
+                g_Ohf.CaptureTruncated++;
+            }
+            Slot->Header.Sequence = g_Ohf.CaptureNextSequence++;
+            Slot->Header.Timestamp100ns =
+                (UINT64)KeQueryInterruptTime();
+            Slot->Header.NetLuid = Adapter->NetLuid;
+
+            Queue->Tail =
+                (Queue->Tail + 1) % OHFILTER_CAPTURE_CAPACITY;
+            Queue->Count++;
+            g_Ohf.CaptureCaptured++;
+            KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+        }
+    }
+}
+
+/* Apaga la captura y libera la cola. Solo PASSIVE_LEVEL (IOCTL,
+ * cierre del último handle, Unload). Publica Enabled=0 y cola=NULL
+ * bajo el lock antes de liberar fuera de él: un handler de datos
+ * que hubiera leído Enabled=1 y esperara el lock verá el estado
+ * apagado y no tocará la memoria liberada. Lo que quedara en cola
+ * se descarta: quien captura debe drenar antes de apagar. */
+static VOID OhfCaptureDisableAndFree(VOID)
+{
+    OHF_CAPTURE_QUEUE *Queue;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+    InterlockedExchange(&g_Ohf.CaptureEnabled, 0);
+    Queue = g_Ohf.CaptureQueue;
+    g_Ohf.CaptureQueue = NULL;
+    KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+
+    if (Queue != NULL) {
+        ExFreePoolWithTag(Queue, OHF_POOL_TAG);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -525,11 +699,9 @@ static NDIS_STATUS OhfRestart(NDIS_HANDLE FilterModuleContext,
     InterlockedExchange(&Adapter->PausePending, 0);
     InterlockedExchange(&Adapter->State, OHFILTER_STATE_RUNNING);
 
-#if !defined(OHF_BISECT_NO_MAC_OID) && !defined(OHF_BISECT_ATTACH_ONLY)
     if (OhfAtomicRead(&Adapter->MacValid) == 0) {
         OhfQueueMacQuery(Adapter);
     }
-#endif
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -605,6 +777,8 @@ static VOID OhfSendNetBufferLists(NDIS_HANDLE FilterModuleContext,
          * ohfilter_ioctl.h y suficiente para estadísticas. */
         InterlockedAdd64(&Adapter->TxPackets, (LONG64)Packets);
         InterlockedAdd64(&Adapter->TxBytes, (LONG64)Bytes);
+        OhfCaptureChain(Adapter, NetBufferLists,
+                        OHFILTER_CAPTURE_DIR_TX);
         NdisFSendNetBufferLists(Adapter->FilterHandle, NetBufferLists,
                                 PortNumber, SendFlags);
     } else {
@@ -682,6 +856,8 @@ static VOID OhfReceiveNetBufferLists(NDIS_HANDLE FilterModuleContext,
     if (OhfAtomicRead(&Adapter->State) == OHFILTER_STATE_RUNNING) {
         InterlockedAdd64(&Adapter->RxPackets, (LONG64)Packets);
         InterlockedAdd64(&Adapter->RxBytes, (LONG64)Bytes);
+        OhfCaptureChain(Adapter, NetBufferLists,
+                        OHFILTER_CAPTURE_DIR_RX);
         NdisFIndicateReceiveNetBufferLists(Adapter->FilterHandle,
                                            NetBufferLists, PortNumber,
                                            NumberOfNetBufferLists,
@@ -1191,7 +1367,13 @@ static NTSTATUS OhfDispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     if (Stack->MajorFunction == IRP_MJ_CREATE) {
         InterlockedIncrement(&g_Ohf.OpenHandleCount);
     } else if (Stack->MajorFunction == IRP_MJ_CLOSE) {
-        InterlockedDecrement(&g_Ohf.OpenHandleCount);
+        if (InterlockedDecrement(&g_Ohf.OpenHandleCount) == 0) {
+            /* Fail-open: si el proceso que capturaba muere (o
+             * ohfilterctl se cierra sin apagar), la captura se apaga
+             * sola y el trafico vuelve a pass-through sin copias.
+             * IRP_MJ_CLOSE llega a PASSIVE_LEVEL: liberar es legal. */
+            OhfCaptureDisableAndFree();
+        }
     }
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -1236,6 +1418,7 @@ static NTSTATUS OhfIoctlGetVersion(PVOID SystemBuffer,
     Info->DriverMajor = OHFILTER_DRIVER_MAJOR;
     Info->DriverMinor = OHFILTER_DRIVER_MINOR;
     Info->MaxAdapters = OHFILTER_MAX_ADAPTERS;
+    Info->Features = OHFILTER_FEATURE_CAPTURE;
     *Information = sizeof(OHFILTER_VERSION_INFO);
     return STATUS_SUCCESS;
 }
@@ -1358,6 +1541,151 @@ static NTSTATUS OhfIoctlResetCounters(PVOID SystemBuffer,
     return STATUS_SUCCESS;
 }
 
+/* Rellena la cabecera de estado de captura. Llamar con CaptureLock
+ * tomado: estadísticas, cola y Enabled se leen de forma consistente. */
+static VOID OhfCaptureFillStatus(OHFILTER_CAPTURE_STATUS *Status)
+{
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->Size = sizeof(OHFILTER_CAPTURE_STATUS);
+    Status->Version = OHFILTER_PROTOCOL_VERSION;
+    Status->Enabled =
+        (OhfAtomicRead(&g_Ohf.CaptureEnabled) != 0) ? 1u : 0u;
+    Status->Queued = (g_Ohf.CaptureQueue != NULL)
+        ? g_Ohf.CaptureQueue->Count : 0u;
+    Status->Capacity = OHFILTER_CAPTURE_CAPACITY;
+    Status->Captured = g_Ohf.CaptureCaptured;
+    Status->Dropped = g_Ohf.CaptureDropped;
+    Status->Truncated = g_Ohf.CaptureTruncated;
+}
+
+static NTSTATUS OhfIoctlSetCapture(PVOID SystemBuffer,
+                                   ULONG InputLength,
+                                   ULONG OutputLength,
+                                   ULONG_PTR *Information)
+{
+    OHFILTER_CAPTURE_CONFIG Config;
+    OHFILTER_CAPTURE_STATUS *Status =
+        (OHFILTER_CAPTURE_STATUS *)SystemBuffer;
+    KIRQL OldIrql;
+
+    if (SystemBuffer == NULL ||
+        InputLength != sizeof(OHFILTER_CAPTURE_CONFIG) ||
+        OutputLength != sizeof(OHFILTER_CAPTURE_STATUS)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Copia local antes de pisar el SystemBuffer con la salida
+     * (METHOD_BUFFERED comparte buffer entrada/salida). */
+    RtlCopyMemory(&Config, SystemBuffer, sizeof(Config));
+    if (Config.Size != sizeof(OHFILTER_CAPTURE_CONFIG) ||
+        Config.Version != OHFILTER_PROTOCOL_VERSION ||
+        Config.Enabled > 1 || Config.Flags != 0 ||
+        Config.Reserved != 0 || Config.Reserved1 != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Config.Enabled != 0) {
+        /* Asignar fuera del lock a PASSIVE_LEVEL. Si ya estaba
+         * encendida, la cola nueva sobra y se libera; la existente
+         * (y su contenido) se conserva. Si la asignación falla, la
+         * captura sigue apagada: fail-open, nunca a medias. */
+        OHF_CAPTURE_QUEUE *Queue = (OHF_CAPTURE_QUEUE *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(OHF_CAPTURE_QUEUE),
+            OHF_POOL_TAG);
+        BOOLEAN AlreadyOn;
+
+        if (Queue == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+        AlreadyOn = (g_Ohf.CaptureQueue != NULL);
+        if (!AlreadyOn) {
+            g_Ohf.CaptureQueue = Queue;
+            InterlockedExchange(&g_Ohf.CaptureEnabled, 1);
+        }
+        OhfCaptureFillStatus(Status);
+        KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+        if (AlreadyOn) {
+            ExFreePoolWithTag(Queue, OHF_POOL_TAG);
+        }
+        OHF_TRACE("captura encendida (cola %u huecos de %u bytes)\n",
+                  OHFILTER_CAPTURE_CAPACITY,
+                  OHFILTER_CAPTURE_MAX_FRAME);
+    } else {
+        OhfCaptureDisableAndFree();
+        KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+        OhfCaptureFillStatus(Status);
+        KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+        OHF_TRACE("captura apagada\n");
+    }
+
+    *Information = sizeof(OHFILTER_CAPTURE_STATUS);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS OhfIoctlReadCapture(PVOID SystemBuffer,
+                                    ULONG InputLength,
+                                    ULONG OutputLength,
+                                    ULONG_PTR *Information)
+{
+    OHFILTER_CAPTURE_STATUS *Status =
+        (OHFILTER_CAPTURE_STATUS *)SystemBuffer;
+    UCHAR *Out;
+    ULONG Remaining;
+    KIRQL OldIrql;
+
+    if (!OhfValidateRequest(SystemBuffer, InputLength)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (OutputLength > OHFILTER_CAPTURE_MAX_READ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Exigir sitio para la cabecera y el registro más grande
+     * posible: así toda llamada con cola no vacía progresa y ningún
+     * registro se parte entre llamadas. */
+    if (OutputLength < sizeof(OHFILTER_CAPTURE_STATUS) +
+                           sizeof(OHFILTER_CAPTURE_RECORD) +
+                           OHFILTER_CAPTURE_MAX_FRAME) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    /* Drenar bajo el lock copiando al SystemBuffer (memoria del
+     * I/O manager, no de user-mode). La copia está acotada por
+     * OutputLength (<= 1 MiB) y en la práctica ohfilterctl usa
+     * 256 KiB; mientras dura, la ruta de datos espera el lock solo
+     * si la captura está encendida. */
+    KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+    OhfCaptureFillStatus(Status);
+    Out = (UCHAR *)SystemBuffer + sizeof(OHFILTER_CAPTURE_STATUS);
+    Remaining = OutputLength - sizeof(OHFILTER_CAPTURE_STATUS);
+    while (g_Ohf.CaptureQueue != NULL &&
+           g_Ohf.CaptureQueue->Count != 0) {
+        OHF_CAPTURE_QUEUE *Queue = g_Ohf.CaptureQueue;
+        OHF_CAPTURE_SLOT *Slot = &Queue->Slots[Queue->Head];
+        ULONG RecordSize = Slot->Header.RecordSize;
+
+        if (RecordSize > Remaining) {
+            break;
+        }
+        RtlCopyMemory(Out, &Slot->Header,
+                      sizeof(OHFILTER_CAPTURE_RECORD));
+        if (Slot->Header.CapturedLength != 0) {
+            RtlCopyMemory(Out + sizeof(OHFILTER_CAPTURE_RECORD),
+                          Slot->Data, Slot->Header.CapturedLength);
+        }
+        Out += RecordSize;
+        Remaining -= RecordSize;
+        Status->PacketCount++;
+        Queue->Head = (Queue->Head + 1) % OHFILTER_CAPTURE_CAPACITY;
+        Queue->Count--;
+    }
+    Status->Queued = (g_Ohf.CaptureQueue != NULL)
+        ? g_Ohf.CaptureQueue->Count : 0u;
+    Status->BytesUsed = OutputLength - Remaining;
+    *Information = Status->BytesUsed;
+    KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
                                          PIRP Irp)
 {
@@ -1386,6 +1714,14 @@ static NTSTATUS OhfDispatchDeviceControl(PDEVICE_OBJECT DeviceObject,
     case OHFILTER_IOCTL_RESET_COUNTERS:
         Status = OhfIoctlResetCounters(SystemBuffer, InputLength,
                                        OutputLength, &Information);
+        break;
+    case OHFILTER_IOCTL_SET_CAPTURE:
+        Status = OhfIoctlSetCapture(SystemBuffer, InputLength,
+                                    OutputLength, &Information);
+        break;
+    case OHFILTER_IOCTL_READ_CAPTURE:
+        Status = OhfIoctlReadCapture(SystemBuffer, InputLength,
+                                     OutputLength, &Information);
         break;
     default:
         Status = STATUS_INVALID_DEVICE_REQUEST;
@@ -1526,6 +1862,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     OhfRecordInit(OHF_INIT_ENTRY, STATUS_SUCCESS);
     InitializeListHead(&g_Ohf.AdapterList);
     KeInitializeSpinLock(&g_Ohf.AdapterListLock);
+    KeInitializeSpinLock(&g_Ohf.CaptureLock);
 
     DriverObject->DriverUnload = OhfUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = OhfDispatchCreateClose;
@@ -1597,10 +1934,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     Characteristics.MinorDriverVersion = OHFILTER_DRIVER_MINOR;
     Characteristics.Flags = 0;
 
-    /* Bisección BSOD KMODE en ndis.sys (2026-12-24): variantes por
-     * #define, ver docs/FASE3-DRIVER-V0.md corrección 11.
-     *  - OHF_BISECT_MINIMAL_HANDLERS: opcionales a NULL.
-     *  - OHF_BISECT_ATTACH_ONLY: además sin OID de MAC (arriba). */
+    /* Todos los handlers opcionales registrados: la escalera de
+     * biseccion se completo el 2026-12-28 (full RUNNING en el MiniOS
+     * de Leo) y los defines de biseccion se retiraron al entrar en
+     * la fase de captura. CancelOidRequestHandler y
+     * CancelDirectOidRequestHandler a NULL a proposito (boilerplate
+     * ndislwf): NDIS cancela el clon automaticamente. */
     Characteristics.SetOptionsHandler = OhfSetOptions;
     Characteristics.SetFilterModuleOptionsHandler = NULL;
     Characteristics.AttachHandler = OhfAttach;
@@ -1614,32 +1953,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
         OhfReceiveNetBufferLists;
     Characteristics.ReturnNetBufferListsHandler =
         OhfReturnNetBufferLists;
-#if !defined(OHF_BISECT_MINIMAL_HANDLERS) && \
-    !defined(OHF_BISECT_ATTACH_ONLY)
-#define OHF_WITH_ALL_OPTIONAL 1
-#endif
-#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_CANCELSEND)
     Characteristics.CancelSendNetBufferListsHandler =
         OhfCancelSendNetBufferLists;
-#endif
-#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_OID)
     Characteristics.OidRequestHandler = OhfOidRequest;
     Characteristics.OidRequestCompleteHandler = OhfOidRequestComplete;
-    /* CancelOidRequestHandler a NULL a proposito (boilerplate
-     * ndislwf): NDIS cancela el clon automaticamente. */
-#endif
-#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_PNP_STATUS)
     Characteristics.DevicePnPEventNotifyHandler =
         OhfDevicePnPEventNotify;
     Characteristics.NetPnPEventHandler = OhfNetPnPEvent;
     Characteristics.StatusHandler = OhfStatus;
-#endif
-#if defined(OHF_WITH_ALL_OPTIONAL) || defined(OHF_BISECT_WITH_DIRECTOID)
     Characteristics.DirectOidRequestHandler = OhfDirectOidRequest;
     Characteristics.DirectOidRequestCompleteHandler =
         OhfDirectOidRequestComplete;
-    /* CancelDirectOidRequestHandler a NULL, mismo criterio. */
-#endif
 
     NdisStatus = NdisFRegisterFilterDriver(DriverObject, NULL,
                                            &Characteristics,
@@ -1682,6 +2006,10 @@ static VOID OhfUnload(PDRIVER_OBJECT DriverObject)
         NdisFDeregisterFilterDriver(g_Ohf.FilterDriverHandle);
         g_Ohf.FilterDriverHandle = NULL;
     }
+
+    /* Ya no hay handlers de datos: apagar la captura y liberar su
+     * cola antes de retirar el dispositivo. */
+    OhfCaptureDisableAndFree();
 
     if (g_Ohf.SymbolicLinkCreated) {
         RtlInitUnicodeString(&SymlinkName, OHF_SYMLINK_NAME);
