@@ -1,7 +1,8 @@
-# Paquetes firmados de prueba — driver ohfilter (fase 3 v0)
+# Paquetes firmados de prueba — driver ohfilter (fase 3, captura 0.2)
 
-Paquetes de prueba del driver NDIS `ohfilter.sys`, compilados con
-MSVC/WDK en GitHub Actions (commit `6e459b1`) y firmados con
+Paquete de prueba del driver NDIS `ohfilter.sys` 0.2 (pass-through +
+captura apagada por defecto), compilado con MSVC/WDK en GitHub
+Actions (commit `8b7fc5a`) y firmado con
 **test-signing**. Solo cargan en un PC con Secure Boot desactivado y
 test-signing activado. No son builds de distribución: la firma oficial
 es de la fase 5.
@@ -18,17 +19,22 @@ Cada paquete contiene: `ohfilter.sys` firmado, `ohfilter.inf`,
 > proyecto ni dejar `.zip` sueltos. La carpeta `listos\` está en
 > `.gitignore`: lo extraído no se sube al repo.
 
-## Paquetes conservados
+## Paquete vigente
 
 La escalera de bisección se completó el 2026-12-28 (min-oid2, min-pnp,
 min-cancelsend, min-directoid, nomac y full, todos RUNNING sin
-pantallazos en el PC de pruebas). Los paquetes intermedios se retiraron
-del repo; quedan dos:
+pantallazos en el PC de pruebas). Al entrar en la fase de captura se
+retiraron los defines de bisección y la variante min-oid2; queda un
+solo paquete:
 
 | Paquete | Qué es | Estado |
 |---|---|---|
-| `ohfilter-full-package.zip` | Driver completo (todos los handlers + OID interno de MAC) | ✅ RUNNING 2026-12-28, vigente |
-| `ohfilter-min-oid2-package.zip` | Minimal + grupo OID, referencia histórica de la bisección | ✅ RUNNING 2026-12-28 |
+| `ohfilter-full-package.zip` | Driver 0.2 completo: pass-through + captura opcional apagada por defecto (`ohfilterctl capture`) | ⏳ Pendiente de prueba en la PC de Leo (el full 0.1 anterior cargó RUNNING el 2026-12-28) |
+
+> **Rollback**: antes de desempaquetar, guarda una copia de tu
+> `driver\packages\listos\package-full` actual (driver 0.1 probado)
+> con otro nombre, p. ej. `package-full-0.1`. Si el 0.2 diera
+> problemas, desinstálalo e instala ese.
 
 ## Cómo probar
 
@@ -37,9 +43,10 @@ git pull
 powershell -ExecutionPolicy Bypass -File .\driver\packages\desempaquetar.ps1
 ```
 
-Eso deja las carpetas `package-full\` y `package-min-oid2\` en
-`driver\packages\listos\` (la raíz del proyecto queda limpia). Para
-instalar el driver vigente, en PowerShell como administrador:
+Eso deja la carpeta `package-full\` en `driver\packages\listos\`
+(la raíz del proyecto queda limpia). Si ya hay un driver instalado,
+desinstálalo antes con su `desinstalar-driver.ps1`. Para instalar el
+0.2, en PowerShell como administrador:
 
 ```powershell
 cd "D:\Programacion\Mis Proyectos\Open Hotspot"
@@ -47,15 +54,20 @@ powershell -ExecutionPolicy Bypass -File .\driver\packages\listos\package-full\i
 sc.exe query OpenHotspotFilter
 ```
 
-Si ya hay una variante instalada, desinstálala antes con su
-`desinstalar-driver.ps1`. Éxito = servicio **RUNNING** y red intacta.
+Éxito = servicio **RUNNING**, red intacta y, tras compilar la
+solución (`build.ps1`), `ohfilterctl version` anunciando captura y
+`ohfilterctl capture --seconds 15` mostrando paquetes TX/RX mientras
+generas tráfico. La captura va apagada por defecto: instalar el
+driver sin correr `capture` no copia ningún paquete.
 
 ## Aviso de riesgo
 
 Instalar sin clientes conectados al hotspot (puede haber un corte de
 red de unos segundos al enlazar el filtro). Es un driver de prueba con
-test-signing: aunque el full ya cargó estable en el PC de pruebas, en
-otro hardware podría dar pantallazo azul. Si pasa, anotar el código de
+test-signing: el full 0.1 ya cargó estable en el PC de pruebas, pero
+el código de captura es nuevo y corre en la ruta de datos; el primer
+`ohfilterctl capture` es el momento de riesgo (en otro hardware
+también podría dar pantallazo azul). Si pasa, anotar el código de
 parada y desinstalar con `desinstalar-driver.ps1`. El modo ICS no se
 toca en ningún paso.
 
@@ -63,5 +75,4 @@ toca en ningún paso.
 
 | Archivo | Bytes | SHA-256 |
 |---|---:|---|
-| ohfilter-full-package.zip | 39.144 | `949279ffd90d404d6984beb8a60c0ebebb5fe78f6174d96f008ed7f65a0192ea` |
-| ohfilter-min-oid2-package.zip | 38.216 | `7752d3017fe59e3000bc525aa812f5009ffd436215acf85cecd0d4cd0c40e31d` |
+| ohfilter-full-package.zip | 41.059 | `9349f860ca04d92a58c24178ea9f74de45a41f1d187af8539e0a25add328b7c3` |
