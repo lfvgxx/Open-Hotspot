@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      Tests sinteticos del motor NAT (T009): ejecutable de consola con
+      aserciones, sin NuGet, mismo patron que los tests de DHCP/DNS.
+      net10.0 pelado: corre en Windows y en Linux.
+      Uso: dotnet run con project tests/OpenHotspot.Nat.Tests, Release
+      Sale con codigo 0 si todo pasa, 1 si algo falla.
+    -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>OpenHotspot.Nat.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+  </ItemGroup>
+
+</Project>

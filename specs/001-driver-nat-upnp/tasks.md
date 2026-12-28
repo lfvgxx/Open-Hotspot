@@ -46,7 +46,7 @@ hechas esa fecha. Leo autorizó seguir con la captura.
   Hecha 2026-12-28: `docs/CAPTURA-INYECCION.md` + IOCTLs 0x803/0x804
   en `ohfilter_ioctl.h` y espejo en `OpenHotspot.FilterCtl`
   (inyección diseñada, función 0x805 reservada, sin implementar).
-- [ ] T008 Implementar captura/inyección en el driver como variante nueva
+- [x] T008 Implementar captura/inyección en el driver como variante nueva
   de la escalera. *Aceptación*: paquetes llegan al servicio y vuelven sin
   alterar el tráfico cuando el servicio no procesa (pass-through).
   Escalón 1 (captura) implementado 2026-12-28 en el driver 0.2 y
@@ -55,11 +55,18 @@ hechas esa fecha. Leo autorizó seguir con la captura.
   correcta, sin BSOD. Escalón 2 (inyección) implementado 2026-12-28
   en el driver 0.3: IOCTL 0x805 una trama por llamada, pool NBL
   propio por adaptador, `ohfilterctl inject-test` que se verifica
-  con la captura; pendiente de prueba en la PC de Leo. T008 se
-  cierra cuando la inyección se valide en hardware.
-- [ ] T009 Motor NAT en el servicio: tablas TCP/UDP/ICMP, puertos,
+  con la captura; **validado en la PC de Leo el 2026-12-28**
+  («Inyección verificada», inyectados 2, fallidos 0, sin BSOD).
+  T008 cerrada esa fecha.
+- [x] T009 Motor NAT en el servicio: tablas TCP/UDP/ICMP, puertos,
   checksums, timeouts RFC 4787. *Aceptación*: tests sintéticos en VM
-  (como los 157 de DHCP/DNS) en verde.
+  (como los 157 de DHCP/DNS) en verde. Escalón 1 hecho 2026-12-28:
+  biblioteca pura `src/OpenHotspot.Nat` (NAPT TCP/UDP/ICMP echo,
+  mapeo endpoint-independent, filtrado dependiente de dirección,
+  hairpinning, fragmentos descartados contados) con 68 tests
+  sintéticos en verde en la VM; diseño en `docs/NAT.md`. Aún sin
+  conectar a captura/inyección ni al servicio: esa integración va
+  con T010/T011.
 - [ ] T010 Conectar DHCP/DNS propios al modo red propia sobre el NAT nuevo
   (sustituye la ruta WinNAT en MiniOS). *Aceptación*: cliente obtiene IP,
   hostname visible, DNS resuelve.

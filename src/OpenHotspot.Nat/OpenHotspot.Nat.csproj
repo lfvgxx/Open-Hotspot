@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      OpenHotspot.Nat: motor NAT (NAPT IPv4) puro en modo usuario (T009).
+      - Sin paquetes NuGet, sin sockets, sin driver, sin APIs de Windows:
+        entra un paquete IPv4 y sale traducido o descartado con motivo.
+      - Multi-target a proposito: net10.0-windows10.0.19041.0 como el
+        resto de la solucion (lo que consumira el servicio en la PC de
+        Leo) y net10.0 pelado para que los tests sinteticos corran en
+        cualquier sistema, incluida la VM Linux de desarrollo.
+    -->
+    <TargetFrameworks>net10.0-windows10.0.19041.0;net10.0</TargetFrameworks>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>OpenHotspot.Nat</AssemblyName>
+    <RootNamespace>OpenHotspot.Nat</RootNamespace>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+</Project>
