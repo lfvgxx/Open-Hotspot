@@ -570,6 +570,7 @@ public sealed class HotspotEngine : IDisposable
             // 1) AP Wi-Fi Direct legacy (orden probado en la fase 0).
             var ap = new WifiDirectAp(_log);
             ap.ConnectionRequested += OnWifiConnectionRequested;
+            ap.Aborted += OnWifiApAborted;
             _wifiAp = ap;
             await ap.StartAsync(settings.Ssid, settings.Password, cancellationToken)
                 .ConfigureAwait(false);
@@ -745,6 +746,7 @@ public sealed class HotspotEngine : IDisposable
             if (_wifiAp is not null)
             {
                 _wifiAp.ConnectionRequested -= OnWifiConnectionRequested;
+                _wifiAp.Aborted -= OnWifiApAborted;
                 _wifiAp.Stop();
                 _wifiAp = null;
             }
@@ -784,16 +786,7 @@ public sealed class HotspotEngine : IDisposable
                 _clientTracker.Refresh(scope, _log);
 
             foreach (HotspotClient client in newClients)
-            {
-                try
-                {
-                    ClientSeen?.Invoke(this, client);
-                }
-                catch (Exception ex)
-                {
-                    _log.Error("Un suscriptor de ClientSeen lanzó una excepción.", ex);
-                }
-            }
+                RaiseClientSeen(client);
         }
 
         return _clientTracker.Snapshot(hotspotActive: _state == HotspotState.Activo);
@@ -1049,6 +1042,7 @@ public sealed class HotspotEngine : IDisposable
             // 1) AP Wi-Fi Direct legacy (mismo orden probado que ICS).
             var ap = new WifiDirectAp(_log);
             ap.ConnectionRequested += OnWifiConnectionRequested;
+            ap.Aborted += OnWifiApAborted;
             _wifiAp = ap;
             await ap.StartAsync(settings.Ssid, settings.Password, cancellationToken)
                 .ConfigureAwait(false);
@@ -1603,6 +1597,11 @@ public sealed class HotspotEngine : IDisposable
     private void OnDhcpLeaseGranted(object? sender, DhcpLeaseEventArgs e)
     {
         LearnNatClient(e.Lease.IpAddress, e.Lease.MacAddress);
+        HotspotClient? seen = _clientTracker.NoteClientEvent(
+            e.Lease.MacAddress, e.Lease.IpAddress.ToString(),
+            e.Lease.Hostname, source: "concesion DHCP", _log);
+        if (seen is not null)
+            RaiseClientSeen(seen);
         _log.Info(
             $"Red propia: concesión DHCP {e.Lease.IpAddress} a {e.Lease.MacAddress}" +
             (e.Lease.Hostname is not null ? $" «{e.Lease.Hostname}»" : "") +
@@ -1618,15 +1617,28 @@ public sealed class HotspotEngine : IDisposable
     private void OnDhcpLeaseRenewed(object? sender, DhcpLeaseEventArgs e)
     {
         LearnNatClient(e.Lease.IpAddress, e.Lease.MacAddress);
+        _clientTracker.NoteClientEvent(
+            e.Lease.MacAddress, e.Lease.IpAddress.ToString(),
+            e.Lease.Hostname, source: "renovacion DHCP", _log);
         _log.Info(
             $"Red propia: concesión DHCP renovada {e.Lease.IpAddress} a " +
             $"{e.Lease.MacAddress} hasta {e.Lease.ExpiresAt.ToLocalTime():HH:mm}.");
     }
 
-    private void OnDhcpLeaseEnded(object? sender, DhcpLeaseEventArgs e) =>
+    private void OnDhcpLeaseEnded(object? sender, DhcpLeaseEventArgs e)
+    {
         _log.Info(
             $"Red propia: concesión DHCP terminada {e.Lease.IpAddress} de " +
             $"{e.Lease.MacAddress} ({e.EndReason}).");
+        // RELEASE/DECLINE es desconexion explicita en tiempo real; la
+        // expiracion de la concesion no prueba desasociacion.
+        if (e.EndReason is DhcpLeaseEndReason.Released
+            or DhcpLeaseEndReason.Declined)
+        {
+            _clientTracker.NoteDisconnected(
+                e.Lease.MacAddress, $"DHCP {e.EndReason}", _log);
+        }
+    }
 
 
     /// <summary>Siembra la MAC de un cliente en el NAT propio (DHCP).</summary>
@@ -2075,6 +2087,7 @@ public sealed class HotspotEngine : IDisposable
         if (_wifiAp is not null)
         {
             _wifiAp.ConnectionRequested -= OnWifiConnectionRequested;
+                _wifiAp.Aborted -= OnWifiApAborted;
             _wifiAp.Stop();
             _wifiAp = null;
         }
@@ -2164,7 +2177,7 @@ public sealed class HotspotEngine : IDisposable
     }
 
     /// <summary>
-    /// Mientras el hotspot está activo, relee los clientes cada 5 s aunque
+    /// Mientras el hotspot está activo, relee los clientes cada 2 s aunque
     /// nadie pregunte: así ClientSeen salta en el servicio/CLI sin UI que
     /// refresque, y el historial (última vez visto, sesiones) se mantiene
     /// al día. GetClients ya es seguro desde varios hilos.
@@ -2180,7 +2193,7 @@ public sealed class HotspotEngine : IDisposable
             {
                 while (!cts.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(5), cts.Token)
+                    await Task.Delay(TimeSpan.FromSeconds(2), cts.Token)
                         .ConfigureAwait(false);
                     if (_state != HotspotState.Activo)
                         return;
@@ -2194,7 +2207,7 @@ public sealed class HotspotEngine : IDisposable
                         // matar el refresco para toda la sesión.
                         _log.Warn(
                             $"Refresco periódico de clientes: {ex.Message}; " +
-                            "se reintenta en 5 s.");
+                            "se reintenta en 2 s.");
                     }
                 }
             }
@@ -2268,10 +2281,48 @@ public sealed class HotspotEngine : IDisposable
 
     private void OnWifiConnectionRequested(string name, string deviceId)
     {
-        // Fusionar solo el nombre si la MAC ya es un cliente conocido.
+        // Tiempo real: la peticion de asociacion crea/actualiza el
+        // cliente ya, sin esperar al sondeo ARP. La IP llegara con la
+        // concesion DHCP o la primera entrada ARP.
         string? mac = WifiDirectAp.TryExtractMac(deviceId);
-        if (mac is not null)
-            _clientTracker.NoteName(mac, name);
+        if (mac is null)
+            return;
+        HotspotClient? client = _clientTracker.NoteClientEvent(
+            mac, ipAddress: null, deviceName: name,
+            source: "asociacion Wi-Fi Direct", _log);
+        if (client is not null)
+            RaiseClientSeen(client);
+    }
+
+    private void OnWifiApAborted(string error)
+    {
+        // Solo si el hotspot estaba activo: durante el arranque el
+        // propio StartAsync ya convierte el aborto en error accionable,
+        // y durante la parada es esperado.
+        if (_state != HotspotState.Activo)
+            return;
+        _log.Error(
+            $"El AP Wi-Fi Direct se abortó en marcha (error: {error}); " +
+            "se detiene el hotspot limpio en vez de quedar activo sin red.");
+        RaiseWarning(new DiagnosticWarning(
+            "WifiApAborted",
+            "El punto de acceso Wi-Fi se detuvo inesperadamente " +
+            $"(error: {error}). Open Hotspot se ha detenido; vuelve a " +
+            "arrancarlo.",
+            IsBlocking: true));
+        _ = StopAsync();
+    }
+
+    private void RaiseClientSeen(HotspotClient client)
+    {
+        try
+        {
+            ClientSeen?.Invoke(this, client);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Un suscriptor de ClientSeen lanzó una excepción.", ex);
+        }
     }
 
     private void SetState(HotspotState state)

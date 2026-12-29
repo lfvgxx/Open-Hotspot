@@ -545,6 +545,48 @@ const string Other = "AA:BB:CC:DD:EE:FF";
         "DNS: cliente de la subred resuelve normal");
 }
 
+
+// ---------- clientes en tiempo real (eventos, no sondeo ARP) ----------
+{
+    var log = new HotspotLogger(tempDir);
+    var history = new ClientHistoryStore(
+        Path.Combine(tempDir, Guid.NewGuid() + ".json"), log);
+    var tracker = new ClientTracker(history);
+    DateTimeOffset t0 = new(2026, 12, 28, 21, 40, 59, TimeSpan.Zero);
+    tracker.Clock = () => t0;
+    const string mac = "FE:37:59:E7:B7:B9";
+
+    HotspotClient? seen = tracker.NoteClientEvent(
+        mac, null, "Samsung-Galaxy-S21-Ultra-5G",
+        "asociacion Wi-Fi Direct", log);
+    Check(seen is not null && seen.IsConnected && seen.IpAddress is null,
+        "Clientes RT: asociacion crea el cliente al instante, sin IP aun");
+
+    seen = tracker.NoteClientEvent(
+        mac, "192.168.138.100", "Samsung-Galaxy-S21-Ultra-5G",
+        "concesion DHCP", log);
+    var snap = tracker.Snapshot(hotspotActive: true);
+    Check(seen is null && snap.Count == 1 && snap[0].IsConnected
+        && snap[0].IpAddress == "192.168.138.100",
+        "Clientes RT: concesion DHCP pone la IP sin duplicar");
+
+    t0 += TimeSpan.FromSeconds(19);
+    Check(tracker.Snapshot(hotspotActive: true)[0].IsConnected,
+        "Clientes RT: sigue conectado dentro de la ventana de 20 s");
+    t0 += TimeSpan.FromSeconds(2);
+    Check(!tracker.Snapshot(hotspotActive: true)[0].IsConnected,
+        "Clientes RT: silencio >20 s = desconectado (antes 90 s + ARP)");
+
+    tracker.NoteClientEvent(mac, "192.168.138.100", null,
+        "renovacion DHCP", log);
+    Check(tracker.Snapshot(hotspotActive: true)[0].IsConnected,
+        "Clientes RT: renovacion DHCP lo marca conectado otra vez");
+
+    tracker.NoteDisconnected(mac, "DHCP Released", log);
+    Check(!tracker.Snapshot(hotspotActive: true)[0].IsConnected,
+        "Clientes RT: RELEASE desconecta al instante, sin ventana");
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

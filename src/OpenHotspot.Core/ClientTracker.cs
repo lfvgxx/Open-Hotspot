@@ -17,10 +17,16 @@
 // persiste vía NoteName/NoteDeviceName y nunca pisa el nombre
 // personalizado (CustomName manda en Enrich).
 //
-// Limitación heredada: ARP no es presencia en tiempo real. Una entrada
-// puede seguir en la tabla un rato tras desconectarse el dispositivo, así
-// que IsConnected significa "visto en ARP hace menos de 90 s" y el tiempo
-// de sesión es aproximado. Sin driver propio (fase 3) no hay señal mejor.
+// Tiempo real (2026-12-28, pedido de Leo): la lista se alimenta por
+// eventos —petición de asociación Wi-Fi Direct y concesión/renovación/
+// liberación DHCP crean o actualizan la entrada al instante— y ARP queda
+// como red de seguridad: solo las entradas Reachable/Permanent refrescan
+// "visto", y a quien lleva unos segundos sin verse se le manda una sonda
+// ARP activa (SendARP). IsConnected = visto hace menos de 20 s y sin
+// evento de desconexión. Latencia típica: asociación/IP <1 s por evento,
+// desconexión silenciosa ~20 s (ventana) en vez de los 90 s + expiración
+// de la tabla ARP de antes. Wi-Fi Direct legacy no avisa de la
+// desasociación: sin RELEASE DHCP, el silencio es la única señal.
 
 using System.Net;
 using System.Runtime.InteropServices;
@@ -30,7 +36,7 @@ namespace OpenHotspot.Core;
 internal sealed class ClientTracker
 {
     /// <summary>Visto hace menos de esto = se considera conectado.</summary>
-    private static readonly TimeSpan ConnectedWindow = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan ConnectedWindow = TimeSpan.FromSeconds(20);
 
     /// <summary>Hueco sin verse tras el que se cuenta como reconexión nueva.</summary>
     private static readonly TimeSpan ReconnectGap = TimeSpan.FromMinutes(3);
@@ -46,6 +52,10 @@ internal sealed class ClientTracker
         // True si ya se registro que dejo de verse en ARP (para no
         // repetir la linea en cada refresco).
         public bool GoneLogged { get; set; }
+        // Evento explicito de desconexion (RELEASE/DECLINE DHCP): manda
+        // sobre la ventana de silencio hasta que un evento o sonda lo
+        // vuelva a ver.
+        public bool Disconnected { get; set; }
     }
 
     private readonly object _gate = new();
@@ -75,10 +85,18 @@ internal sealed class ClientTracker
 
     public ClientHistoryStore History => _history;
 
+    /// <summary>Reloj inyectable para tests.</summary>
+    internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.Now;
+
+    // Sondas ARP activas en vuelo / ultimo intento por MAC.
+    private readonly HashSet<string> _probing = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _lastProbe =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Clientes de la sesión actual, por orden de primera vez.</summary>
     public IReadOnlyList<HotspotClient> Snapshot(bool hotspotActive)
     {
-        DateTimeOffset now = DateTimeOffset.Now;
+        DateTimeOffset now = Clock();
         lock (_gate)
         {
             return _session.Values
@@ -94,7 +112,7 @@ internal sealed class ClientTracker
     /// </summary>
     public IReadOnlyList<HotspotClient> HistorySnapshot(bool hotspotActive)
     {
-        DateTimeOffset now = DateTimeOffset.Now;
+        DateTimeOffset now = Clock();
         IReadOnlyList<ClientHistoryRecord> records = _history.Snapshot();
         lock (_gate)
         {
@@ -144,7 +162,7 @@ internal sealed class ClientTracker
     /// </summary>
     public IReadOnlyList<HotspotClient> Refresh(IPAddress scopeAddress, HotspotLogger log)
     {
-        List<(string Mac, string Ip)> entries;
+        List<(string Mac, string Ip, bool Fresh)> entries;
         try
         {
             entries = ReadArpTable(scopeAddress);
@@ -157,22 +175,22 @@ internal sealed class ClientTracker
 
         var newClients = new List<HotspotClient>();
         var toResolve = new List<(string Mac, string Ip)>();
-        DateTimeOffset now = DateTimeOffset.Now;
+        DateTimeOffset now = Clock();
 
         lock (_gate)
         {
-            foreach ((string mac, string ip) in entries)
+            foreach ((string mac, string ip, bool fresh) in entries)
             {
                 if (_session.TryGetValue(mac, out SessionEntry? existing))
                 {
                     TimeSpan gap = now - existing.LastSeen;
-                    bool reconnected = gap > ReconnectGap;
+                    bool reconnected = fresh && gap > ReconnectGap;
                     if (reconnected)
                         existing.ConnectedSince = now;
                     // Reaparicion tras dejar de verse: queda en el log
                     // con el hueco, para diagnosticar desconexiones
                     // (p. ej. el telefono que se cae solo del hotspot).
-                    if (existing.GoneLogged)
+                    if (fresh && existing.GoneLogged)
                     {
                         log.Info(
                             $"Cliente {mac} ({ip}) vuelve a verse en el " +
@@ -181,8 +199,16 @@ internal sealed class ClientTracker
                         existing.GoneLogged = false;
                     }
                     existing.IpAddress = ip;
-                    existing.LastSeen = now;
-                    _history.NoteSeen(mac, ip, newSession: reconnected, now);
+                    // Una entrada ARP Stale/Delay/Probe puede sobrevivir
+                    // minutos a la desasociacion: no refresca "visto".
+                    // Solo Reachable/Permanent (o la sonda activa de
+                    // abajo) prueba presencia ahora.
+                    if (fresh)
+                    {
+                        existing.LastSeen = now;
+                        existing.Disconnected = false;
+                        _history.NoteSeen(mac, ip, newSession: reconnected, now);
+                    }
                 }
                 else
                 {
@@ -231,6 +257,11 @@ internal sealed class ClientTracker
                 }
             }
         }
+
+        // Sondas ARP activas a quien lleva unos segundos sin verse:
+        // convierte la expiracion pasiva de la tabla de Windows en una
+        // respuesta en ~1 s si el cliente sigue ahi.
+        LaunchProbes(log, now);
 
         // Fuera del lock y en segundo plano: descubrir el nombre jamás
         // debe retrasar el refresco de clientes ni la UI.
@@ -331,6 +362,179 @@ internal sealed class ClientTracker
     }
 
     /// <summary>
+    /// Evento en tiempo real de presencia: asociacion Wi-Fi Direct o
+    /// concesion/renovacion DHCP. Crea la entrada de sesion al instante
+    /// (sin esperar al sondeo ARP) o la refresca. Devuelve el cliente si
+    /// es nuevo en la sesion, para que el motor dispare ClientSeen.
+    /// </summary>
+    public HotspotClient? NoteClientEvent(
+        string macAddress, string? ipAddress, string? deviceName,
+        string source, HotspotLogger log)
+    {
+        string? mac = MacAddressInfo.Normalize(macAddress);
+        if (mac is null)
+            return null;
+        DateTimeOffset now = Clock();
+        lock (_gate)
+        {
+            if (_session.TryGetValue(mac, out SessionEntry? existing))
+            {
+                TimeSpan gap = now - existing.LastSeen;
+                if (existing.GoneLogged || existing.Disconnected)
+                {
+                    log.Info(
+                        $"Cliente {mac} ({ipAddress ?? existing.IpAddress}) " +
+                        $"vuelve a verse en el hotspot tras " +
+                        $"{gap.TotalSeconds:0} s sin verse (evento {source}).");
+                    if (gap > ReconnectGap)
+                        existing.ConnectedSince = now;
+                }
+                existing.GoneLogged = false;
+                existing.Disconnected = false;
+                existing.LastSeen = now;
+                if (!string.IsNullOrWhiteSpace(ipAddress))
+                    existing.IpAddress = ipAddress;
+                if (!string.IsNullOrWhiteSpace(deviceName))
+                    existing.DeviceName = deviceName.Trim();
+                _history.NoteSeen(mac, existing.IpAddress,
+                    newSession: gap > ReconnectGap, now);
+                return null;
+            }
+
+            var entry = new SessionEntry
+            {
+                MacAddress = mac,
+                IpAddress = ipAddress,
+                DeviceName = string.IsNullOrWhiteSpace(deviceName)
+                    ? null : deviceName.Trim(),
+                FirstSeen = now,
+                LastSeen = now,
+                ConnectedSince = now,
+            };
+            _session[mac] = entry;
+            bool firstEver = _history.NoteSeen(mac, ipAddress,
+                newSession: true, now);
+            HotspotClient client = Enrich(entry, now, hotspotActive: true);
+            log.Info(
+                $"Cliente {(firstEver ? "nuevo" : "conocido")} en el hotspot: " +
+                $"{client.MacAddress} ({client.IpAddress ?? "sin IP aun"})" +
+                (client.Name is not null ? $", «{client.Name}»" : "") +
+                $" (evento {source}, tiempo real).");
+            return client;
+        }
+    }
+
+    /// <summary>
+    /// Evento explicito de desconexion (RELEASE/DECLINE DHCP): el
+    /// cliente pasa a desconectado ya, sin esperar a la ventana de
+    /// silencio. Wi-Fi Direct legacy no avisa de la desasociacion, asi
+    /// que sin este evento manda la sonda ARP + ventana de 20 s.
+    /// </summary>
+    public void NoteDisconnected(
+        string macAddress, string reason, HotspotLogger log)
+    {
+        string? mac = MacAddressInfo.Normalize(macAddress);
+        if (mac is null)
+            return;
+        lock (_gate)
+        {
+            if (_session.TryGetValue(mac, out SessionEntry? entry)
+                && !entry.Disconnected)
+            {
+                entry.Disconnected = true;
+                entry.GoneLogged = true;
+                log.Info(
+                    $"Cliente {mac} ({entry.IpAddress}) desconectado " +
+                    $"({reason}, evento en tiempo real).");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sonda ARP activa (SendARP) a clientes de sesion sin verse hace
+    /// mas de 4 s, como mucho una por cliente cada 4 s y en segundo
+    /// plano. Si responde, refresca "visto" y registra la reaparicion;
+    /// si no, la ventana de 20 s lo marcara desconectado en el proximo
+    /// refresco. Asi la desconexion silenciosa se detecta en ~20 s y
+    /// no cuando Windows expire la entrada ARP (minutos).
+    /// </summary>
+    private void LaunchProbes(HotspotLogger log, DateTimeOffset now)
+    {
+        var targets = new List<(string Mac, string Ip)>();
+        lock (_gate)
+        {
+            foreach (SessionEntry entry in _session.Values)
+            {
+                if (entry.Disconnected || entry.IpAddress is null)
+                    continue;
+                if (now - entry.LastSeen < TimeSpan.FromSeconds(4))
+                    continue;
+                if (_probing.Contains(entry.MacAddress))
+                    continue;
+                if (_lastProbe.TryGetValue(entry.MacAddress, out var last)
+                    && now - last < TimeSpan.FromSeconds(4))
+                    continue;
+                _probing.Add(entry.MacAddress);
+                _lastProbe[entry.MacAddress] = now;
+                targets.Add((entry.MacAddress, entry.IpAddress));
+            }
+        }
+
+        foreach ((string mac, string ip) in targets)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (!ProbeArp(ip))
+                        return;
+                    DateTimeOffset seenAt = Clock();
+                    lock (_gate)
+                    {
+                        if (!_session.TryGetValue(mac, out SessionEntry? entry))
+                            return;
+                        TimeSpan gap = seenAt - entry.LastSeen;
+                        if (entry.GoneLogged)
+                        {
+                            log.Info(
+                                $"Cliente {mac} ({ip}) vuelve a verse en el " +
+                                $"hotspot tras {gap.TotalSeconds:0} s sin " +
+                                "verse (sonda ARP).");
+                            entry.GoneLogged = false;
+                        }
+                        entry.LastSeen = seenAt;
+                    }
+                }
+                catch
+                {
+                    // Sonda best-effort: el silencio ya es la senal.
+                }
+                finally
+                {
+                    lock (_gate)
+                        _probing.Remove(mac);
+                }
+            });
+        }
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint SendARP(
+        uint destIp, uint srcIp, byte[] macAddress, ref uint macLength);
+
+    private static bool ProbeArp(string ipAddress)
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        if (!IPAddress.TryParse(ipAddress, out IPAddress? ip))
+            return false;
+        var mac = new byte[6];
+        uint length = (uint)mac.Length;
+        uint dest = BitConverter.ToUInt32(ip.GetAddressBytes(), 0);
+        return SendARP(dest, 0, mac, ref length) == 0 && length == 6;
+    }
+
+    /// <summary>
     /// Pone nombre de dispositivo a un cliente (petición Wi-Fi Direct con
     /// MAC identificable, resolución mDNS/NetBIOS o hostname DHCP opción
     /// 12). No crea clientes de sesión nuevos: anunciar nombre no garantiza
@@ -378,7 +582,7 @@ internal sealed class ClientTracker
     public HotspotClient Rename(string macAddress, string? customName, bool hotspotActive)
     {
         ClientHistoryRecord record = _history.Rename(macAddress, customName);
-        DateTimeOffset now = DateTimeOffset.Now;
+        DateTimeOffset now = Clock();
         lock (_gate)
         {
             return _session.TryGetValue(record.MacAddress, out SessionEntry? entry)
@@ -392,7 +596,8 @@ internal sealed class ClientTracker
         ClientHistoryRecord? record = null)
     {
         record ??= _history.Find(entry.MacAddress);
-        bool isConnected = hotspotActive && now - entry.LastSeen <= ConnectedWindow;
+        bool isConnected = hotspotActive && !entry.Disconnected
+            && now - entry.LastSeen <= ConnectedWindow;
         DateTimeOffset sessionEnd = isConnected ? now : entry.LastSeen;
         string? customName = record?.CustomName;
         string? deviceName = entry.DeviceName ?? record?.DeviceName;
@@ -439,7 +644,8 @@ internal sealed class ClientTracker
     // NL_NEIGHBOR_STATE
     private const int NeighborUnreachable = 0;
     private const int NeighborIncomplete = 1;
-    // NeighborPermanent = 6: ver el filtro de broadcast más abajo.
+    // NL_NEIGHBOR_STATE: Probe=2, Delay=3, Stale=4, Reachable=5,
+    // Permanent=6. Solo Reachable/Permanent prueban presencia ahora.
 
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetIpNetTable2(ushort family, out IntPtr table);
@@ -476,9 +682,9 @@ internal sealed class ClientTracker
         [FieldOffset(76)] public int State;
     }
 
-    private static List<(string Mac, string Ip)> ReadArpTable(IPAddress scopeAddress)
+    private static List<(string Mac, string Ip, bool Fresh)> ReadArpTable(IPAddress scopeAddress)
     {
-        var result = new List<(string, string)>();
+        var result = new List<(string, string, bool)>();
         byte[] scope = scopeAddress.GetAddressBytes();
 
         uint error = GetIpNetTable2(AfInet, out IntPtr table);
@@ -529,7 +735,7 @@ internal sealed class ClientTracker
                 // una permanente normal (raro) sí puede ser un cliente real.
                 string macText = string.Join(":", mac.Select(b => b.ToString("X2")));
                 string ipText = $"{row.Ip0}.{row.Ip1}.{row.Ip2}.{row.Ip3}";
-                result.Add((macText, ipText));
+                result.Add((macText, ipText, row.State is 5 or 6));
             }
         }
         finally

@@ -71,7 +71,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
 
-        _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; // clientes en tiempo real
         _pollTimer.Tick += async (_, _) => await PollAsync();
 
         LogPathText.Text = $"Registro de actividad: {_logger.LogFilePath}";

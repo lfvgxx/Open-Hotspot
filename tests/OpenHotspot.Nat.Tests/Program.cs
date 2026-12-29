@@ -233,13 +233,13 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
 {
     var nat = NewEngine();
     nat.TranslateOutbound(Udp(ClientA, Server, 51000, 53, new byte[] { 1 }));
-    now += TimeSpan.FromSeconds(119);
+    now += TimeSpan.FromSeconds(299);
     Check(nat.TranslateInbound(Udp(Server, Ext, 53, 51000, new byte[] { 1 })).Translated,
-        "UDP vivo a los 119 s");
-    now += TimeSpan.FromSeconds(121); // la entrada anterior renovo el mapeo
+        "UDP vivo a los 299 s (timeout 300 s)");
+    now += TimeSpan.FromSeconds(301); // la entrada anterior renovo el mapeo
     Eq(NatDropReason.NoMapping,
         nat.TranslateInbound(Udp(Server, Ext, 53, 51000, new byte[] { 1 })).DropReason,
-        "UDP expirado tras 120 s sin trafico");
+        "UDP expirado tras 300 s sin trafico");
     Eq(1, nat.ExpireMappings(), "barrido expira el mapeo vencido");
     Eq(0, nat.Statistics.ActiveMappings, "sin mapeos activos tras barrido");
     Check(nat.Statistics.MappingsExpired >= 1, "estadistica de expirados");
@@ -346,7 +346,7 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
         nat.TranslateOutbound(Udp(ClientA, Server, 1002, 53, new byte[] { 1 })).DropReason,
         "limite: tercer mapeo descartado TableFull");
     // Tras expirar, hay sitio otra vez.
-    now += TimeSpan.FromSeconds(121);
+    now += TimeSpan.FromSeconds(301); // timeout UDP 300 s
     Check(nat.TranslateOutbound(Udp(ClientA, Server, 1002, 53, new byte[] { 1 })).Translated,
         "limite: tras expiracion se acepta de nuevo");
     now = DateTimeOffset.UnixEpoch;

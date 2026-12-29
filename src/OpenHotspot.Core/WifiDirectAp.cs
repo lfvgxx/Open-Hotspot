@@ -31,6 +31,14 @@ internal sealed class WifiDirectAp
     /// </summary>
     public event Action<string, string>? ConnectionRequested;
 
+    /// <summary>
+    /// El AP se aborto despues de arrancar (radio apagada, adaptador
+    /// retirado, Windows reciclo el grupo). Sin esto el hotspot quedaba
+    /// "activo" sin red que anunciar y los clientes veian
+    /// "obteniendo IP" al reconectar sin causa en el log del motor.
+    /// </summary>
+    public event Action<string>? Aborted;
+
     public bool IsStarted =>
         _publisher?.Status == WiFiDirectAdvertisementPublisherStatus.Started;
 
@@ -195,6 +203,11 @@ internal sealed class WifiDirectAp
                 $"El AP Wi-Fi Direct se abortó (error: {e.Error}). Si el hotspot " +
                 "seguía activo, los clientes habrán perdido la red; detén y " +
                 "vuelve a arrancar Open Hotspot.");
+            try { Aborted?.Invoke(e.Error.ToString()); }
+            catch (Exception ex)
+            {
+                _log.Error("Un suscriptor de Aborted lanzó una excepción.", ex);
+            }
         }
     }
 

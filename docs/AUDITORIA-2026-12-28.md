@@ -206,3 +206,46 @@ Compilación Release de la solución completa: 0 errores, 0 avisos.
 Tests sintéticos: NAT 104, DHCP/DNS/settings 39, UPnP 56, todos
 pasados. Driver e INF intactos (INF 6.564 bytes, mismo SHA-256):
 ninguna corrección de esta pasada exigió driver nuevo.
+
+## Seguimiento 2026-12-28 noche: ciclo de 2:16 y clientes en tiempo real
+
+El ciclo siguió con la versión auditada: asociación 21:40:59,
+tráfico NAT congelado desde ~21:43:12 (sal/ent fijos, consumidos
+upstream y descartes NAT subiendo, mapeos activos 25→14 sin crearse
+nuevos) y reasociación 21:43:38. Sin aviso DNS, sin «deja de verse
+en ARP» y sin aborto AP en la cola. El DNS lento ya no basta como
+explicación. Inventario de temporizadores: ninguno nuestro de
+~136-140 s capaz de desasociar (sondeo clientes 2-5 s, contadores
+NAT 15 s, limpieza DHCP 60 s, SSDP, expiraciones). El único periodo
+del orden del ciclo era el timeout UDP NAT de 120 s: los mapeos
+creados al asociarse expiraban si el teléfono en reposo no mandaba
+tráfico UDP en 120 s, y el entrante posterior se descartaba sin
+mapeo (los +5 descartes con el tráfico congelado), tras lo cual
+Android revalida y se reaprovisona («obteniendo IP»). No es prueba
+cerrada —el teléfono también dejó de enviar primero, y es a la vez
+cliente y fuente del tethering—, así que se aplican las mitigaciones
+justificadas y logging que ate la próxima caída:
+
+- Timeout UDP NAT 120 s → **300 s** (el refresco ya era en ambos
+  sentidos). Tests NAT actualizados.
+- ACK DHCP de renovación: correcto tal cual. El broadcast del log
+  era porque el REQUEST venía con ciaddr=0 (init-reboot/rebinding);
+  con ciaddr presente y sin flag broadcast ya sale unicast (RFC
+  2131). T1/T2 son mitad y 7/8 de 24 h, no ~2 min.
+- **Aborto AP en marcha**: ahora detiene el hotspot limpio con aviso
+  bloqueante, en vez de quedar «activo» sin red (pendiente de la
+  auditoría cerrado).
+- **Clientes en tiempo real** (pedido de Leo): asociación Wi-Fi
+  Direct y concesión/renovación DHCP crean/actualizan la entrada al
+  instante; RELEASE/DECLINE desconecta al instante; ARP solo
+  refresca con entradas Reachable/Permanent (Stale ya no finge
+  presencia); sonda ARP activa (SendARP) a quien lleva >4 s sin
+  verse; ventana de silencio 90 s → 20 s; sondeo del motor 5 s →
+  2 s; refresco de la app 3 s → 1 s. Latencias honestas: asociación
+  e IP <1 s por evento (app ≤1 s más), desconexión explícita <1 s,
+  desconexión silenciosa ~20 s. Wi-Fi Direct legacy no avisa de la
+  desasociación: sin RELEASE, el silencio es la única señal.
+
+Verificación de esta pasada: compilación Release 0/0; NAT 104,
+DHCP/DNS/settings/clientes-RT 45, UPnP 56. Driver e INF intactos.
+T014 sigue abierta (validación en la laptop de casa por cable).

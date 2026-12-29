@@ -143,8 +143,16 @@ public sealed class NatOptions
     /// </summary>
     public int MaxContactedIpsPerMapping { get; init; } = 256;
 
-    /// <summary>Timeout UDP: RFC 4787 REQ-5 exige >= 120 s.</summary>
-    public TimeSpan UdpTimeout { get; init; } = TimeSpan.FromSeconds(120);
+    /// <summary>
+    /// Timeout UDP: RFC 4787 REQ-5 exige >= 120 s; usamos 300 s, como
+    /// la mayoria de NAT domesticos. Con 120 s, una sesion UDP de
+    /// validacion/Teredo/QUIC de un telefono en reposo expiraba entre
+    /// sondas y el entrante posterior se descartaba sin mapeo, lo que
+    /// encaja con el ciclo de desconexion de ~2:16 observado en
+    /// hardware (2026-12-28): trafico congelado y descartes NAT al
+    /// expirar los mapeos creados al asociarse.
+    /// </summary>
+    public TimeSpan UdpTimeout { get; init; } = TimeSpan.FromSeconds(300);
 
     /// <summary>Timeout ICMP echo: RFC 5508 recomienda 60 s.</summary>
     public TimeSpan IcmpTimeout { get; init; } = TimeSpan.FromSeconds(60);

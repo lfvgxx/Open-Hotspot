@@ -58,8 +58,10 @@ servicio, al inyectar con el IOCTL 0x805 del driver 0.3).
   Reensamblar en el NAT es superficie de ataque; el tráfico real de
   clientes no fragmenta en la LAN. Si un día hace falta, se
   implementa con tests propios.
-- **Timeouts** (configurables en `NatOptions`): UDP 120 s
-  (RFC 4787 REQ-5), ICMP 60 s (RFC 5508), TCP establecido 2 h,
+- **Timeouts** (configurables en `NatOptions`): UDP 300 s
+  (RFC 4787 REQ-5 exige ≥120 s; 300 s es lo habitual en NAT
+  domésticos y evita que sesiones de validación/Teredo/QUIC de un
+  teléfono en reposo expiren entre sondas), ICMP 60 s (RFC 5508), TCP establecido 2 h,
   TCP transitorio (SYN sin completar) 4 min (RFC 5382), y 30 s tras
   RST o FIN de ambos lados. La expiración es perezosa al usar la
   tabla y por barrido explícito `ExpireMappings()`.
