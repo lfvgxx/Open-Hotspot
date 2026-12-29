@@ -46,10 +46,12 @@ pendientes a verificar cuando se implemente cada pieza.
 
 ## Red del hotspot (clientes no confiables)
 
-- [ ] ⚠️ **UPnP**: anunciar solo en la interfaz del hotspot, jamás en el
-  upstream; un cliente solo puede mapear puertos para sí mismo; leases con
-  expiración; rechazar puertos del host y mapeos a IPs de la LAN doméstica;
-  límite de mapeos por cliente.
+- [x] **UPnP** (implementado 2026-12-28, `docs/UPNP.md`): anunciar solo
+  en la interfaz del hotspot, jamás en el upstream; un cliente solo
+  puede mapear puertos para sí mismo; leases con expiración y tope;
+  puertos externos solo 1024–49151 (sin puertos del host); límite de
+  mapeos por cliente y total; rechazos registrados. Pendiente de
+  validar en hardware (T014).
 - [ ] ⚠️ **DHCP propio**: pool acotado, reservas solo del dueño, hostname
   (opción 12) tratado como texto no confiable al mostrarlo/guardarlo.
 - [ ] ⚠️ **DNS propio**: no convertirse en resolver abierto hacia el

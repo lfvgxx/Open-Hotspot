@@ -190,12 +190,19 @@ public sealed class HotspotIpcClient
             new IpcUnreserveClientParams { MacAddress = macAddress },
             _options.DefaultTimeout, cancellationToken);
 
-    /// <summary>Recarga la lista de bloqueo DNS en caliente.</summary>
+    /// <summary>Estadísticas del NAT propio vía driver (red propia).</summary>
     public Task<OwnNetworkNatStatus> GetNatStatsAsync(
         CancellationToken cancellationToken = default) =>
         CallAsync<OwnNetworkNatStatus>(
             "natStats", null, _options.DefaultTimeout, cancellationToken);
 
+    /// <summary>Estado del UPnP IGD y sus mapeos (red propia).</summary>
+    public Task<OwnNetworkUpnpStatus> GetUpnpStatsAsync(
+        CancellationToken cancellationToken = default) =>
+        CallAsync<OwnNetworkUpnpStatus>(
+            "upnpStats", null, _options.DefaultTimeout, cancellationToken);
+
+    /// <summary>Recarga la lista de bloqueo DNS en caliente.</summary>
     public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync(
         CancellationToken cancellationToken = default) =>
         CallAsync<OwnNetworkDnsStatus>(

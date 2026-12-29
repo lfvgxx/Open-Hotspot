@@ -69,6 +69,7 @@ internal static class Program
                 "mode" => await ModeAsync(rest),
                 "dns" => await DnsAsync(rest),
                 "nat" => await NatAsync(rest),
+                "upnp" => await UpnpAsync(rest),
                 "rollback-ics" => await RollbackIcsAsync(rest),
                 "leases" => await LeasesAsync(rest),
                 "reserve" => await ReserveAsync(rest),
@@ -1001,6 +1002,61 @@ internal static class Program
         return status.Running ? 0 : 1;
     }
 
+    /// <summary>
+    /// ohctl upnp: estado del IGD y mapeos pedidos por los clientes.
+    /// Solo con servicio: en directo viven en el proceso dueno.
+    /// </summary>
+    private static async Task<int> UpnpAsync(string[] args)
+    {
+        if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
+            return UsageError("No puedes usar --direct y --service a la vez.");
+        if (rest.Length > 0)
+            return rest[0] is "--help" or "-h"
+                ? Help()
+                : UsageError($"Opción no reconocida: {rest[0]}");
+
+        ResolvedMode mode = await ResolveModeAsync(preference);
+        if (!mode.UseService)
+        {
+            Console.WriteLine(
+                "En modo directo el UPnP vive en el proceso dueño del " +
+                "hotspot y ohctl no puede leerlo desde fuera. Con el " +
+                "servicio en marcha, «ohctl upnp» lo muestra en vivo.");
+            return 1;
+        }
+
+        OwnNetworkUpnpStatus status = await mode.Client!.GetUpnpStatsAsync();
+        Console.WriteLine(status.Running
+            ? $"UPnP IGD EN MARCHA en {status.GatewayAddress} " +
+              $"(HTTP {status.HttpPort}, IP externa {status.ExternalAddress})."
+            : "UPnP IGD detenido (foto de la última sesión).");
+        Console.WriteLine(
+            $"  SSDP: {status.SsdpSearches} búsqueda(s), SOAP: " +
+            $"{status.SoapActions} acción(es), rechazadas: {status.Rejected}.");
+        if (status.Mappings.Count == 0)
+        {
+            Console.WriteLine(
+                "  Sin mapeos UPnP. Cuando la Xbox (u otro cliente) pida " +
+                "puertos aparecerán aquí; mira también el log del servicio.");
+        }
+        else
+        {
+            Console.WriteLine($"  Mapeos UPnP ({status.Mappings.Count}):");
+            foreach (UpnpMappingSnapshot m in status.Mappings)
+            {
+                Console.WriteLine(
+                    $"    {m.Protocol} {m.ExternalPort} -> " +
+                    $"{m.InternalAddress}:{m.InternalPort}" +
+                    (string.IsNullOrEmpty(m.Description)
+                        ? "" : $" «{m.Description}»") +
+                    $" hasta {m.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm}");
+            }
+        }
+        if (status.LastError is not null)
+            Console.WriteLine($"  Último error: {status.LastError}");
+        return status.Running ? 0 : 1;
+    }
+
     private static void PrintNatStatus(OwnNetworkNatStatus s)
     {
         Console.WriteLine(s.Running
@@ -1668,6 +1724,7 @@ internal static class Program
               ohctl mode [ics|own]
               ohctl dns [stats|reload]
               ohctl nat
+              ohctl upnp
               ohctl rollback-ics
               ohctl leases
               ohctl reserve MAC [IP] [--name Nombre]
@@ -1714,6 +1771,12 @@ internal static class Program
               dns         Estadísticas del DNS propio (consultas, bloqueos,
                           caché). «dns reload» recarga la lista de bloqueo
                           en caliente. En vivo solo con el servicio.
+              nat         Estadísticas del NAT propio vía driver (red
+                          propia): mapeos, traducidos, consumidos.
+              upnp        Estado del UPnP IGD (red propia con NAT propio)
+                          y mapeos de puertos pedidos por los clientes
+                          (p. ej. la Xbox). En vivo solo con el servicio.
+              rollback-ics Vuelta al modo ICS en un comando.
               leases      Concesiones DHCP vigentes (red propia) y reservas
                           configuradas.
               reserve     Reserva una IP fija para una MAC (sin IP, la que

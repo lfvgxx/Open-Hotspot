@@ -57,6 +57,8 @@
 //   reloadDnsBlocklist -> OwnNetworkDnsStatus (recarga la lista en caliente)
 //   natStats         -> OwnNetworkNatStatus (NAT propio via driver;
 //                       con el hotspot detenido, foto de la ultima sesion)
+//   upnpStats        -> OwnNetworkUpnpStatus (UPnP IGD y sus mapeos;
+//                       con el hotspot detenido, foto de la ultima sesion)
 //
 // Los ajustes de red propia viajan dentro de HotspotSettings
 // (getSettings/saveSettings/start), con campos aditivos: un cliente de la
@@ -100,7 +102,7 @@ public static class IpcProtocol
         "ping", "status", "getSettings", "saveSettings", "listConnections",
         "start", "stop", "clients", "diagnostics", "renameClient",
         "dnsStats", "leases", "reserveClient", "unreserveClient",
-        "reloadDnsBlocklist", "natStats",
+        "reloadDnsBlocklist", "natStats", "upnpStats",
     };
 
     /// <summary>Opciones JSON compartidas por servidor y cliente.</summary>

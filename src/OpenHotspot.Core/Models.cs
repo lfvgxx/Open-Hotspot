@@ -396,6 +396,31 @@ public sealed record OwnNetworkNatStatus(
     long DroppedMalformed,
     string? LastError);
 
+/// <summary>Un mapeo UPnP explicito, serializable para IPC/CLI.</summary>
+public sealed record UpnpMappingSnapshot(
+    string Protocol,
+    string InternalAddress,
+    int InternalPort,
+    int ExternalPort,
+    string Description,
+    DateTimeOffset ExpiresAt);
+
+/// <summary>
+/// Estado del servidor UPnP IGD (red propia con NAT propio) para
+/// IPC/CLI. Con el hotspot detenido conserva la foto de la ultima
+/// sesion si la hubo en este proceso (Running false).
+/// </summary>
+public sealed record OwnNetworkUpnpStatus(
+    bool Running,
+    string? GatewayAddress,
+    string? ExternalAddress,
+    int HttpPort,
+    IReadOnlyList<UpnpMappingSnapshot> Mappings,
+    long SsdpSearches,
+    long SoapActions,
+    long Rejected,
+    string? LastError);
+
 /// <summary>
 /// Estado del DNS propio para IPC/UI/CLI. Con el hotspot detenido,
 /// <paramref name="Statistics"/> conserva la foto de la última sesión si

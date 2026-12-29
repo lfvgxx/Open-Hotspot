@@ -124,7 +124,11 @@ internal sealed class WinNatManager
 
     /// <summary>Reglas de firewall propias (se crean al arrancar, se borran al parar).</summary>
     public static readonly IReadOnlyList<string> FirewallRuleNames =
-        new[] { "OpenHotspot-DHCP", "OpenHotspot-DNS-UDP", "OpenHotspot-DNS-TCP" };
+        new[]
+        {
+            "OpenHotspot-DHCP", "OpenHotspot-DNS-UDP", "OpenHotspot-DNS-TCP",
+            "OpenHotspot-UPnP-SSDP", "OpenHotspot-UPnP-HTTP",
+        };
 
     private static readonly JsonSerializerOptions StateJsonOptions = new()
     {
@@ -410,7 +414,8 @@ internal sealed class WinNatManager
             // 4) Firewall: solo DHCP/DNS, solo desde el downstream/subred.
             _log.Info(
                 "Red propia: creando reglas de firewall OpenHotspot-* " +
-                "(DHCP UDP 67 y DNS UDP/TCP 53, acotadas al adaptador del hotspot)...");
+                "(DHCP UDP 67, DNS UDP/TCP 53 y UPnP SSDP 1900/HTTP 5000, " +
+                "acotadas al adaptador del hotspot)...");
             await RunPowerShellAsync(
                 EnsureFirewallScript,
                 new Dictionary<string, string>
@@ -1165,7 +1170,11 @@ internal sealed class WinNatManager
           @{ Name = 'OpenHotspot-DNS-UDP'; Display = 'Open Hotspot DNS UDP (red propia)';
              Protocol = 'UDP'; Port = 53; Remote = $env:OH_SUBNET },
           @{ Name = 'OpenHotspot-DNS-TCP'; Display = 'Open Hotspot DNS TCP (red propia)';
-             Protocol = 'TCP'; Port = 53; Remote = $env:OH_SUBNET }
+             Protocol = 'TCP'; Port = 53; Remote = $env:OH_SUBNET },
+          @{ Name = 'OpenHotspot-UPnP-SSDP'; Display = 'Open Hotspot UPnP SSDP (red propia)';
+             Protocol = 'UDP'; Port = 1900; Remote = $env:OH_SUBNET },
+          @{ Name = 'OpenHotspot-UPnP-HTTP'; Display = 'Open Hotspot UPnP HTTP (red propia)';
+             Protocol = 'TCP'; Port = 5000; Remote = $env:OH_SUBNET }
         )
         foreach ($rule in $rules) {
           $existing = @(Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue)
@@ -1210,7 +1219,7 @@ internal sealed class WinNatManager
         """;
 
     private const string RemoveFirewallScript = Preamble + """
-        foreach ($name in @('OpenHotspot-DHCP', 'OpenHotspot-DNS-UDP', 'OpenHotspot-DNS-TCP')) {
+        foreach ($name in @('OpenHotspot-DHCP', 'OpenHotspot-DNS-UDP', 'OpenHotspot-DNS-TCP', 'OpenHotspot-UPnP-SSDP', 'OpenHotspot-UPnP-HTTP')) {
           $existing = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
           if ($existing.Count -gt 0) { Remove-NetFirewallRule -Name $name }
         }

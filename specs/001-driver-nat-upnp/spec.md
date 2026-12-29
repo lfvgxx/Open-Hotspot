@@ -4,8 +4,10 @@
 
 **Creada**: 2026-12-26
 
-**Estado**: En curso (Fase A cerrada 2026-12-28, full RUNNING;
-Fase B escalón captura implementado, pendiente de prueba en la PC)
+**Estado**: En curso (Fases A y B cerradas el 2026-12-28 con prueba
+en la PC de Leo: NAT propio navegando y Xbox con NAT abierta sin
+UPnP; Fase C UPnP implementada esa noche, pendiente de prueba en
+hardware T014)
 
 **Entrada**: Plan por fases de Leo (docs/PLAN.md) + análisis de paridad
 (docs/CONNECTIFY-DEEP-DIVE.md). Esta spec formaliza la fase 3 con Spec Kit;

@@ -67,7 +67,7 @@ hechas esa fecha. Leo autorizó seguir con la captura.
   sintéticos en verde en la VM; diseño en `docs/NAT.md`. Aún sin
   conectar a captura/inyección ni al servicio: esa integración va
   con T010/T011.
-- [ ] T010 Conectar DHCP/DNS propios al modo red propia sobre el NAT nuevo
+- [x] T010 Conectar DHCP/DNS propios al modo red propia sobre el NAT nuevo
   (sustituye la ruta WinNAT en MiniOS). *Aceptación*: cliente obtiene IP,
   hostname visible, DNS resuelve. Integración implementada 2026-12-28:
   consumo NAT en el driver 0.4 (sin él la pila respondería RST/ICMP a
@@ -75,27 +75,46 @@ hechas esa fecha. Leo autorizó seguir con la captura.
   servicio, rango de puertos dedicado 32768–49151, RSC desactivado
   durante la sesión, `ohfilterctl nat-dry-run` (escalón A en seco),
   `ohctl nat` y `ohctl rollback-ics`; 90 tests sintéticos en verde.
-  Diseño y escalera en `docs/INTEGRACION-NAT.md`. Falta la prueba en
-  la PC de Leo para cerrarla.
-- [ ] T011 Prueba real en la PC de Leo: teléfono navegando en modo red
+  Diseño y escalera en `docs/INTEGRACION-NAT.md`. **Validada en la
+  PC de Leo el 2026-12-28** (escalón B: teléfono con concesión de
+  nuestro DHCP, 51 mapeos, 965 sal / 1023 ent traducidos e
+  inyectados sin fallos, captura perdida 0, DNS propio 46 consultas;
+  Xbox con NAT abierta tres veces seguidas sin UPnP aún).
+- [x] T011 Prueba real en la PC de Leo: teléfono navegando en modo red
   propia + vuelta a ICS. *Aceptación*: SC-002 y SC-004 de la spec.
-  Escalera lista: A en seco con ICS (`nat-dry-run`) y solo si valida,
-  B red propia con el teléfono y vuelta con `ohctl rollback-ics`.
+  Escalón A validado (477 en seco, 22 mapeos, 0 pérdidas) y escalón
+  B validado el 2026-12-28 tras corregir `timeBeginPeriod` y el
+  OFFER DHCP por la interfaz equivocada (ver
+  `docs/INTEGRACION-NAT.md`). Con la Xbox: 255 mapeos creados,
+  4549 sal / 4847 ent, captura perdida 0, **NAT abierta tres veces
+  seguidas** por el mapeo endpoint-independent, antes de UPnP.
 
-**Checkpoint B**: NAT propio verificado. Revisar con Leo antes de UPnP.
+**Checkpoint B**: NAT propio verificado el 2026-12-28, NAT abierta en
+la Xbox incluida. Leo autorizó seguir con UPnP esa misma noche.
 
 ## Fase C: Historia 3 — UPnP IGD y NAT abierta (P1)
 
 **Meta**: la Xbox de Leo reporta NAT abierta.
 
-- [ ] T012 SSDP + descripción IGD solo en la interfaz del hotspot.
+- [x] T012 SSDP + descripción IGD solo en la interfaz del hotspot.
   *Aceptación*: la Xbox descubre el gateway; nada se anuncia en upstream.
-- [ ] T013 AddPortMapping/DeletePortMapping/GetExternalIPAddress con las
+  Implementada 2026-12-28: proyecto `src/OpenHotspot.Upnp`, SSDP atado
+  a la IP gateway con multicast solo por el downstream, descripción
+  XML + SCPD por HTTP en `gateway:5000`, NOTIFY alive/byebye, reglas
+  de firewall acotadas. Diseño en `docs/UPNP.md`. Falta que la Xbox
+  lo descubra en hardware (T014).
+- [x] T013 AddPortMapping/DeletePortMapping/GetExternalIPAddress con las
   reglas de seguridad de `docs/SEGURIDAD.md` (solo mapeos para sí mismo,
   leases, sin puertos del host). *Aceptación*: tests sintéticos + rechazo
-  de mapeos abusivos.
+  de mapeos abusivos. Implementada 2026-12-28 con GetSpecific/
+  GetGeneric/GetStatusInfo/GetNATRSIPStatus, mapeos explícitos en el
+  motor NAT (bypass de filtrado, lease, conflicto 718) y rango de
+  consumo del driver ensanchado en caliente para puertos bajos
+  (Xbox 3074) sin tocar el driver. 39 tests UPnP en verde.
 - [ ] T014 Prueba real con la Xbox de Leo. *Aceptación*: SC-003, «Tipo de
-  NAT: Abierta» y multijugador funcionando.
+  NAT: Abierta» y multijugador funcionando. La NAT abierta ya se vio
+  sin UPnP el 2026-12-28; esta prueba busca ver los mapeos UPnP
+  creados por la consola (`ohctl upnp`) y que la NAT siga abierta.
 
 **Checkpoint C**: fase 3 cerrada. Siguiente: control por cliente (fase 4).
 

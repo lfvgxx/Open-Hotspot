@@ -290,6 +290,9 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             case "natStats":
                 return _engine.GetNatStatus();
 
+            case "upnpStats":
+                return _engine.GetUpnpStatus();
+
             case "reloadDnsBlocklist":
                 _engine.ReloadDnsBlocklist();
                 return _engine.GetDnsStatus();

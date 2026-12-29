@@ -1,8 +1,9 @@
 # Integración captura → NAT → inyección (T010/T011)
 
-**Estado**: implementada el 2026-12-28. Escalón A validado en la PC
-de Leo esa noche (ver «Incidente del primer escalón B»); escalón B
-pendiente de repetir tras la corrección. T010/T011 siguen abiertas.
+**Estado**: implementada y **validada en la PC de Leo el
+2026-12-28** (escalones A y B, ver «Hito validado» al final).
+T010/T011 cerradas. UPnP implementado después sobre esta
+integración (`docs/UPNP.md`), pendiente de prueba en hardware.
 Driver 0.4 (consumo NAT),
 servicio con puerta NAT propia, `ohfilterctl nat-dry-run` (escalón A)
 y `ohctl nat` / `ohctl rollback-ics`. ICS sigue siendo el modo por
@@ -249,7 +250,42 @@ Corrección (solo C#, sin tocar driver ni INF):
   red propia ejercita casi solo el camino 0.3 ya validado; el primer
   consumo real es el escalón B, con rollback al paquete 0.3 guardado
   y vuelta a ICS en un comando.
-- UPnP no entra en este escalón. Punto de extensión: mapeos
-  explícitos en `NatEngine` (crear mapeo con bypass del filtrado
-  dependiente de dirección y lease) sobre la misma puerta; el rango
-  dedicado y el consumo ya dejan el camino listo para la Xbox.
+- UPnP no entraba en este escalón; se implementó después sobre los
+  mapeos explícitos de `NatEngine` (bypass del filtrado dependiente
+  de dirección y lease), con el rango de consumo ensanchado en
+  caliente para puertos bajos como el 3074 de Xbox. Ver
+  `docs/UPNP.md`.
+
+## Hito validado (2026-12-28, noche, PC de Leo)
+
+Con las correcciones de `timeBeginPeriod` y del OFFER DHCP ya en
+marcha, el escalón B validó en hardware real (MiniOS, upstream
+tethering USB 192.168.224.201, downstream Wi-Fi Direct):
+
+- Teléfono con concesión de nuestro DHCP (192.168.138.100): 51
+  mapeos, 965 paquetes traducidos de salida y 1023 de entrada,
+  inyectados sin fallos, captura perdida 0, DNS propio con 46
+  consultas. Minutos después: 126 mapeos creados, 2096/2429
+  traducidos, captura perdida 0.
+- Xbox One conectada (192.168.138.101): **NAT abierta tres veces
+  seguidas, sin UPnP todavía**, por el mapeo endpoint-independent.
+  255 mapeos creados, 4549 sal / 4847 ent, captura perdida 0.
+  Descartes: NAT 20, vecino desconocido 2, malformados 133
+  (fragmentos/ICMP no-echo contados, como estaba documentado).
+- T010/T011 cerradas con esta evidencia. UPnP (T012–T014) se
+  implementó a continuación a petición de Leo; su prueba busca ver
+  los mapeos de la consola, no un cambio de tipo de NAT garantizado.
+
+Nota de la sesión: Leo creyó ver que el teléfono se desconectó solo
+en algún momento. El log de 20:33–20:37 no muestra ninguna línea del
+teléfono (ni desasociación, ni renovación DHCP —el lease es de 24 h,
+T1 a las 12 h—, ni error), su concesión seguía vigente y las
+estadísticas NAT crecían con normalidad (tráfico de la Xbox); solo
+hubo dos avisos de upstream DNS sin respuesta en 2 s. Sin evidencia
+de fallo nuestro: encaja mejor con el teléfono marcando la red sin
+internet un momento (validación Android ante un DNS lento) o
+suspensión Wi-Fi, agravado porque el propio teléfono era la fuente
+del tethering upstream. Para la próxima vez, el log registra cuando
+un cliente deja de verse en ARP y cuando reaparece, con el hueco
+(`ClientTracker`); DHCP ya registraba concesión/renovación/RELEASE/
+DECLINE y el AP su aborto.

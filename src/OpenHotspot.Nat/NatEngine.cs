@@ -158,6 +158,38 @@ public sealed class NatStatistics
     public long TotalDrops => _drops.Values.Sum();
 }
 
+/// <summary>Protocolo de un mapeo explicito (UPnP).</summary>
+public enum NatMappingProtocol
+{
+    Tcp = 6,
+    Udp = 17,
+}
+
+/// <summary>Resultado de pedir un mapeo explicito al motor.</summary>
+public enum NatExplicitMappingResult
+{
+    /// <summary>Mapeo creado o renovado.</summary>
+    Ok,
+    /// <summary>El puerto externo pedido lo usa otro endpoint interno.</summary>
+    Conflict,
+    /// <summary>Tabla llena o sin puertos libres para asignar.</summary>
+    TableFull,
+    /// <summary>Argumentos invalidos (puerto 0 interno, IP no interna...).</summary>
+    Invalid,
+}
+
+/// <summary>
+/// Foto de un mapeo explicito (UPnP) vivo, para listar y para que quien
+/// integra sepa que rango de puertos debe consumir el driver.
+/// </summary>
+public sealed record NatExplicitMapping(
+    NatMappingProtocol Protocol,
+    IPAddress InternalAddress,
+    ushort InternalPort,
+    ushort ExternalPort,
+    string Description,
+    DateTimeOffset ExpiresAt);
+
 /// <summary>
 /// Motor NAPT IPv4. Seguro entre hilos (un lock interno; la ruta
 /// caliente de integracion puede serializar por su cuenta si quiere).
@@ -190,6 +222,12 @@ public sealed class NatEngine
         public required ushort InternalPort;
         public required ushort ExternalPort;
         public DateTimeOffset ExpiresAt;
+        // Mapeo explicito (UPnP): salta el filtrado dependiente de
+        // direccion y su vida la manda el lease, no el trafico (ni lo
+        // acorta un FIN/RST ni lo alarga el uso; renovar es volver a
+        // pedirlo). ExpiresAt guarda el fin del lease en ese caso.
+        public bool Explicit;
+        public string Description = "";
         // IPs remotas contactadas (filtrado dependiente de direccion).
         public readonly HashSet<uint> ContactedIps = new();
         // Estado TCP minimo para timeouts.
@@ -227,6 +265,151 @@ public sealed class NatEngine
     {
         lock (_gate) return ExpireLocked(_clock());
     }
+
+    /// <summary>
+    /// Crea o renueva un mapeo explicito (UPnP AddPortMapping): el
+    /// endpoint interno queda alcanzable desde cualquier IP externa en
+    /// <paramref name="externalPort"/> (0 = asignar uno libre, primero
+    /// se intenta el interno si esta en el rango asignable) durante
+    /// <paramref name="lease"/>. Si el endpoint ya tenia mapeo dinamico
+    /// con otro puerto externo, se mueve al pedido (el trafico saliente
+    /// pasa a usar el explicito: mismo endpoint, mismo puerto, que es
+    /// lo que la Xbox espera). Conflicto si otro endpoint vivo usa el
+    /// puerto externo pedido con el mismo protocolo.
+    /// </summary>
+    public NatExplicitMappingResult AddExplicitMapping(
+        NatMappingProtocol protocol,
+        IPAddress internalAddress,
+        ushort internalPort,
+        ushort externalPort,
+        TimeSpan lease,
+        string description,
+        out ushort assignedExternalPort)
+    {
+        assignedExternalPort = 0;
+        if (internalPort == 0 || lease <= TimeSpan.Zero
+            || internalAddress.AddressFamily
+                != System.Net.Sockets.AddressFamily.InterNetwork)
+            return NatExplicitMappingResult.Invalid;
+        uint internalIp = ToUInt(internalAddress);
+        if (_checkInternalSource
+            && (internalIp & _internalMask) != _internalNetwork)
+            return NatExplicitMappingResult.Invalid;
+
+        lock (_gate)
+        {
+            DateTimeOffset now = _clock();
+            byte proto = (byte)protocol;
+            var internalKey = (proto, internalIp, internalPort);
+            _byInternal.TryGetValue(internalKey, out Mapping? existing);
+            if (existing is not null && existing.ExpiresAt <= now)
+            {
+                RemoveLocked(existing);
+                _stats.MappingsExpired++;
+                existing = null;
+            }
+
+            ushort wanted = externalPort;
+            if (wanted == 0)
+            {
+                // Asignar: preservar el interno si cae en el rango
+                // asignable y esta libre; si no, cursor del rango.
+                wanted = internalPort >= _options.PortRangeStart
+                    && internalPort <= _options.PortRangeEnd
+                    && !_byExternal.ContainsKey((proto, internalPort))
+                    ? internalPort
+                    : AllocatePortLocked(proto, now);
+                if (wanted == 0)
+                    return NatExplicitMappingResult.TableFull;
+            }
+            else if (_byExternal.TryGetValue((proto, wanted), out Mapping? occupant)
+                     && !ReferenceEquals(occupant, existing))
+            {
+                if (occupant.ExpiresAt > now)
+                    return NatExplicitMappingResult.Conflict;
+                RemoveLocked(occupant);
+                _stats.MappingsExpired++;
+            }
+
+            if (existing is null)
+            {
+                if (_byInternal.Count >= _options.MaxMappings)
+                {
+                    ExpireLocked(now);
+                    if (_byInternal.Count >= _options.MaxMappings)
+                        return NatExplicitMappingResult.TableFull;
+                }
+                existing = new Mapping
+                {
+                    Proto = proto,
+                    InternalIp = internalIp,
+                    InternalPort = internalPort,
+                    ExternalPort = wanted,
+                    ExpiresAt = now + lease,
+                };
+                _byInternal[internalKey] = existing;
+                _stats.MappingsCreated++;
+            }
+            else if (existing.ExternalPort != wanted)
+            {
+                _byExternal.Remove((proto, existing.ExternalPort));
+                existing.ExternalPort = wanted;
+            }
+            _byExternal[(proto, wanted)] = existing;
+            existing.Explicit = true;
+            existing.Description = description ?? "";
+            existing.ExpiresAt = now + lease;
+            assignedExternalPort = wanted;
+            return NatExplicitMappingResult.Ok;
+        }
+    }
+
+    /// <summary>
+    /// Borra el mapeo explicito de ese puerto externo/protocolo (UPnP
+    /// DeletePortMapping). Solo borra explicitos: un mapeo dinamico con
+    /// ese puerto no es asunto de UPnP y se queda. False si no habia.
+    /// </summary>
+    public bool DeleteExplicitMapping(
+        NatMappingProtocol protocol, ushort externalPort)
+    {
+        lock (_gate)
+        {
+            if (_byExternal.TryGetValue(
+                    ((byte)protocol, externalPort), out Mapping? mapping)
+                && mapping.Explicit
+                && mapping.ExpiresAt > _clock())
+            {
+                RemoveLocked(mapping);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Mapeos explicitos vivos, ordenados por protocolo/puerto.</summary>
+    public IReadOnlyList<NatExplicitMapping> ListExplicitMappings()
+    {
+        lock (_gate)
+        {
+            DateTimeOffset now = _clock();
+            return _byInternal.Values
+                .Where(m => m.Explicit && m.ExpiresAt > now)
+                .OrderBy(m => m.Proto).ThenBy(m => m.ExternalPort)
+                .Select(m => new NatExplicitMapping(
+                    (NatMappingProtocol)m.Proto,
+                    ToIpAddress(m.InternalIp),
+                    m.InternalPort,
+                    m.ExternalPort,
+                    m.Description,
+                    m.ExpiresAt))
+                .ToList();
+        }
+    }
+
+    private static IPAddress ToIpAddress(uint ip) => new(new[]
+    {
+        (byte)(ip >> 24), (byte)(ip >> 16), (byte)(ip >> 8), (byte)ip,
+    });
 
     /// <summary>
     /// Traduce un paquete que sale de un cliente interno hacia fuera.
@@ -294,8 +477,9 @@ public sealed class NatEngine
             if (!_byExternal.TryGetValue((p.Proto, p.DstPort), out var mapping)
                 || mapping.ExpiresAt <= now)
                 return DropLocked(NatDropReason.NoMapping);
-            // Filtrado dependiente de direccion.
-            if (!mapping.ContactedIps.Contains(p.SrcIp))
+            // Filtrado dependiente de direccion; los mapeos explicitos
+            // (UPnP) lo saltan: para eso se pidieron.
+            if (!mapping.Explicit && !mapping.ContactedIps.Contains(p.SrcIp))
                 return DropLocked(NatDropReason.NoMapping);
 
             TouchLocked(mapping, p, now, outbound: false);
@@ -386,6 +570,9 @@ public sealed class NatEngine
     private void TouchLocked(Mapping m, Parsed p, DateTimeOffset now, bool outbound)
     {
         if (outbound) m.ContactedIps.Add(p.DstIp);
+        // Explicito (UPnP): la vida la manda el lease. El trafico ni
+        // lo alarga ni un FIN/RST lo acorta.
+        if (m.Explicit) return;
 
         TimeSpan timeout = m.Proto switch
         {

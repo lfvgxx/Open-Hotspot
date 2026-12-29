@@ -77,6 +77,72 @@ internal sealed class DriverNatGateway : IDisposable
     public bool IsRunning => _running;
 
     /// <summary>
+    /// Motor NAT en marcha (para los mapeos explicitos UPnP) o null.
+    /// </summary>
+    public NatEngine? NatEngineOrNull => _running ? _router?.Nat : null;
+
+    /// <summary>IP externa de la sesion en marcha o null.</summary>
+    public IPAddress? ExternalAddressOrNull =>
+        _running ? _config?.ExternalAddress : null;
+
+    private ushort _consumePortRangeStart = PortRangeStart;
+
+    /// <summary>
+    /// Reconfigura el rango de consumo del driver y la clasificacion
+    /// entrante del router para cubrir los mapeos explicitos UPnP por
+    /// debajo del rango dedicado (p. ej. Xbox 3074). Sin mapeos bajos
+    /// el rango vuelve a 32768-49151: el precio de ensancharlo (un
+    /// programa del PC escuchando en ese rango en el upstream deja de
+    /// recibir conexiones entrantes) solo se paga mientras un cliente
+    /// tiene un mapeo UPnP bajo vivo. Idempotente; se llama al cambiar
+    /// los mapeos y en el refresco periodico de contadores.
+    /// </summary>
+    public void RefreshConsumeRange()
+    {
+        if (!_running || _driver is null || _router is null
+            || _config is null)
+            return;
+        ushort start = PortRangeStart;
+        foreach (NatExplicitMapping mapping
+                 in _router.Nat.ListExplicitMappings())
+        {
+            if (mapping.ExternalPort < start)
+                start = mapping.ExternalPort;
+        }
+        if (start == _consumePortRangeStart)
+            return;
+        try
+        {
+            _lastConsumeStatus = _driver.SetConsume(
+                enabled: true,
+                downstreamIfIndex: _config.Downstream.IfIndex,
+                downstreamNetLuid: _config.Downstream.NetLuid,
+                upstreamIfIndex: _config.Upstream.IfIndex,
+                upstreamNetLuid: _config.Upstream.NetLuid,
+                internalNetwork: NetworkAddress(_config.Gateway),
+                internalMask: IPAddress.Parse("255.255.255.0"),
+                gateway: _config.Gateway,
+                external: _config.ExternalAddress,
+                portRangeStart: start,
+                portRangeEnd: PortRangeEnd);
+            _router.UpdateInboundPortRange(start, PortRangeEnd);
+            _log.Info(
+                $"NAT propio: rango de consumo entrante ajustado a " +
+                $"{start}-{PortRangeEnd} (mapeos UPnP explicitos).");
+            _consumePortRangeStart = start;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
+                                       or IOException)
+        {
+            _log.Warn(
+                $"NAT propio: no se pudo ajustar el rango de consumo a " +
+                $"{start}-{PortRangeEnd} ({ex.Message}); los mapeos UPnP " +
+                "por debajo de 32768 podrian no recibir trafico entrante " +
+                "hasta el proximo refresco.");
+        }
+    }
+
+    /// <summary>
     /// Arranca captura+consumo+bucle. Lanza HotspotException con
     /// mensaje accionable si algo falla; en ese caso no queda nada
     /// encendido (consumo/captura apagados y handle cerrado).
@@ -87,6 +153,7 @@ internal sealed class DriverNatGateway : IDisposable
             throw new InvalidOperationException("La puerta NAT ya esta en marcha.");
         _driver = driver;
         _config = config;
+        _consumePortRangeStart = PortRangeStart;
         _lastError = null;
         _injectFailures = 0;
 
@@ -437,6 +504,9 @@ internal sealed class DriverNatGateway : IDisposable
 
     private void RefreshConsumeStatus()
     {
+        // El rango puede haberse quedado ancho tras expirar un mapeo
+        // UPnP bajo: reajustarlo aqui lo estrecha solo.
+        RefreshConsumeRange();
         // SET_CONSUME con la misma configuracion es idempotente y
         // devuelve los contadores; no hay IOCTL de solo lectura.
         try
@@ -451,7 +521,7 @@ internal sealed class DriverNatGateway : IDisposable
                 internalMask: IPAddress.Parse("255.255.255.0"),
                 gateway: _config.Gateway,
                 external: _config.ExternalAddress,
-                portRangeStart: PortRangeStart,
+                portRangeStart: _consumePortRangeStart,
                 portRangeEnd: PortRangeEnd);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception

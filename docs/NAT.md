@@ -6,12 +6,11 @@ descartado con motivo (`NatDropReason`). Sin sockets, sin driver, sin
 NuGet y con reloj inyectable, así se prueba con tráfico sintético en
 cualquier sistema antes de conectarlo a captura/inyección.
 
-**Estado**: implementado el 2026-12-28 e integrado captura → NAT →
-inyección el mismo día (router de tramas `NatFrameRouter` en esta
-misma biblioteca, puerta en el servicio, consumo en el driver 0.4;
-90 tests sintéticos en verde). Pendiente de la prueba en la PC de
-Leo con la escalera A (en seco) → B (red propia) de
-`docs/INTEGRACION-NAT.md`. ICS sigue siendo el modo por defecto.
+**Estado**: implementado el 2026-12-28, integrado captura → NAT →
+inyección el mismo día y **validado en la PC de Leo esa noche**
+(escalones A y B; Xbox con NAT abierta sin UPnP, ver
+`docs/INTEGRACION-NAT.md`). Mapeos explícitos UPnP añadidos después
+(`docs/UPNP.md`). ICS sigue siendo el modo por defecto.
 
 ## API
 
@@ -40,8 +39,8 @@ servicio, al inyectar con el IOCTL 0x805 del driver 0.3).
   es justo lo que da NAT estricta.
 - **Filtrado dependiente de dirección**: entra tráfico de cualquier
   puerto de una IP a la que el cliente ya envió algo por ese mapeo;
-  de IPs nunca contactadas, no. UPnP (T012–T014) creará mapeos
-  explícitos que saltan este filtro para la Xbox.
+  de IPs nunca contactadas, no. Los mapeos explícitos UPnP saltan
+  este filtro (ver abajo).
 - **Puerto externo**: se intenta preservar el interno (RFC 4787
   REQ-2); si está ocupado por otro mapeo del mismo protocolo, se
   asigna del rango efímero 49152–65535 con cursor secuencial. Nunca
@@ -95,12 +94,20 @@ con reloj falso (UDP, TCP SYN/establecido/FIN/RST), opciones IP,
 payload impar, checksum UDP cero, malformados, fragmentados, límite
 de tabla.
 
+## Mapeos explícitos (UPnP)
+
+`AddExplicitMapping`/`DeleteExplicitMapping`/`ListExplicitMappings`:
+un endpoint interno queda alcanzable desde cualquier IP externa en
+el puerto pedido (o asignado si se pide 0) durante un lease. Salta
+el filtrado dependiente de dirección; el tráfico ni alarga ni acorta
+el lease; el saliente del mismo endpoint reusa el puerto explícito;
+conflicto si otro endpoint vivo usa ese puerto externo/protocolo.
+Quien integra ensancha el rango de consumo del driver si el puerto
+cae por debajo del rango dedicado (Xbox 3074, ver `docs/UPNP.md`).
+
 ## Qué no hace todavía
 
-- La integración está hecha pero sin validar aún en hardware
-  (escalera en `docs/INTEGRACION-NAT.md`); hasta entonces ICS es el
-  modo que da internet por defecto.
-- Sin mapeos estáticos/UPnP (T012–T014), sin IPv6, sin ALG
+- Sin IPv6, sin ALG
   (FTP/SIP no se reescriben), sin reensamblado de fragmentos, sin
   traducción de errores ICMP con paquete embebido.
 - La IP externa es fija por configuración; quien integra la toma

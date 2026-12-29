@@ -118,6 +118,16 @@ public sealed class NatRouterConfig
     /// <summary>Rango NAT dedicado (debe coincidir con el del motor y el driver).</summary>
     public ushort PortRangeStart { get; init; } = 32768;
     public ushort PortRangeEnd { get; init; } = 49151;
+
+    /// <summary>
+    /// Rango de puertos destino entrantes que se clasifican como NAT.
+    /// Por defecto el dedicado; quien integra lo ensancha hacia abajo
+    /// cuando un mapeo explicito UPnP pide un puerto menor (p. ej. el
+    /// 3074 de Xbox) y reconfigura el consumo del driver en el mismo
+    /// rango. Null = usar PortRangeStart/End.
+    /// </summary>
+    public ushort? InboundPortRangeStart { get; init; }
+    public ushort? InboundPortRangeEnd { get; init; }
 }
 
 /// <summary>Contadores del router (foto al leer).</summary>
@@ -152,6 +162,8 @@ public sealed class NatFrameRouter
     private readonly NatRouterStatistics _stats = new();
     private readonly Dictionary<uint, byte[]> _clientMacs = new();
 
+    private ushort _inboundPortRangeStart;
+    private ushort _inboundPortRangeEnd;
     private readonly uint _gatewayIp;
     private readonly uint _externalIp;
     private readonly uint _internalNetwork;
@@ -178,6 +190,10 @@ public sealed class NatFrameRouter
             ?? throw new ArgumentNullException(nameof(resolveNeighborMac));
         if (config.DownstreamMac.Length != 6 || config.UpstreamMac.Length != 6)
             throw new ArgumentException("Las MAC de adaptador deben tener 6 bytes.", nameof(config));
+        _inboundPortRangeStart =
+            config.InboundPortRangeStart ?? config.PortRangeStart;
+        _inboundPortRangeEnd =
+            config.InboundPortRangeEnd ?? config.PortRangeEnd;
         _gatewayIp = ToUInt(config.GatewayAddress);
         _externalIp = ToUInt(config.ExternalAddress);
         (_internalNetwork, _internalMask) = ParseCidr(config.InternalNetworkCidr);
@@ -186,6 +202,20 @@ public sealed class NatFrameRouter
     }
 
     public NatEngine Nat => _nat;
+
+    /// <summary>
+    /// Ajusta en caliente el rango entrante clasificado como NAT
+    /// (mapeos UPnP por debajo del rango dedicado). Quien integra debe
+    /// reconfigurar el consumo del driver con el mismo rango.
+    /// </summary>
+    public void UpdateInboundPortRange(ushort start, ushort end)
+    {
+        lock (_gate)
+        {
+            _inboundPortRangeStart = start;
+            _inboundPortRangeEnd = end;
+        }
+    }
 
     public NatRouterStatistics Statistics
     {
@@ -400,7 +430,7 @@ public sealed class NatFrameRouter
             default:
                 return false;
         }
-        return port >= _config.PortRangeStart && port <= _config.PortRangeEnd;
+        return port >= _inboundPortRangeStart && port <= _inboundPortRangeEnd;
     }
 
     private void LearnClientLocked(uint ip, byte[] mac)

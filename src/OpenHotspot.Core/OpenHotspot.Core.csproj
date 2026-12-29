@@ -20,6 +20,8 @@
   <ItemGroup>
     <!-- Motor NAT puro + router de tramas (integracion driver). -->
     <ProjectReference Include="..\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+    <!-- Servidor UPnP IGD sobre los mapeos explicitos del motor NAT. -->
+    <ProjectReference Include="..\OpenHotspot.Upnp\OpenHotspot.Upnp.csproj" />
   </ItemGroup>
 
 </Project>

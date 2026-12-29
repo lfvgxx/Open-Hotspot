@@ -26,6 +26,7 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Security.Principal;
+using OpenHotspot.Upnp;
 
 namespace OpenHotspot.Core;
 
@@ -55,6 +56,8 @@ public sealed class HotspotEngine : IDisposable
     private string? _ownNetworkBackend;
     private DhcpServer? _dhcpServer;
     private DnsServer? _dnsServer;
+    private UpnpIgdServer? _upnpServer;
+    private OwnNetworkUpnpStatus? _lastUpnpStatus;
     private OwnNetworkDnsStatus? _lastDnsStatus;
     private string? _dnsBlocklistPath;
     private NetworkMode? _activeNetworkMode;
@@ -124,6 +127,49 @@ public sealed class HotspotEngine : IDisposable
             InjectedUpstream: 0, InjectedDownstream: 0, InjectFailures: 0,
             CaptureDropped: 0, ConsumedClient: 0, ConsumedUpstream: 0,
             DroppedNeighborUnknown: 0, DroppedMalformed: 0, LastError: null);
+
+    /// <summary>
+    /// Estado del UPnP IGD y sus mapeos. Detenido, conserva la foto de
+    /// la ultima sesion de este proceso si la hubo.
+    /// </summary>
+    public OwnNetworkUpnpStatus GetUpnpStatus()
+    {
+        UpnpIgdServer? upnp = _upnpServer;
+        if (upnp is not null && upnp.IsRunning)
+            return SnapshotUpnpStatus(upnp, running: true);
+        return _lastUpnpStatus
+               ?? new OwnNetworkUpnpStatus(
+                   Running: false, GatewayAddress: null,
+                   ExternalAddress: null, HttpPort: 5000,
+                   Mappings: Array.Empty<UpnpMappingSnapshot>(),
+                   SsdpSearches: 0, SoapActions: 0, Rejected: 0,
+                   LastError: null);
+    }
+
+    private OwnNetworkUpnpStatus SnapshotUpnpStatus(
+        UpnpIgdServer upnp, bool running)
+    {
+        UpnpIgdStatus status = upnp.GetStatus();
+        return new OwnNetworkUpnpStatus(
+            Running: running,
+            GatewayAddress: status.GatewayAddress,
+            ExternalAddress: status.ExternalAddress,
+            HttpPort: status.HttpPort,
+            Mappings: status.Mappings
+                .Select(m => new UpnpMappingSnapshot(
+                    m.Protocol == OpenHotspot.Nat.NatMappingProtocol.Tcp
+                        ? "TCP" : "UDP",
+                    m.InternalAddress.ToString(),
+                    m.InternalPort,
+                    m.ExternalPort,
+                    m.Description,
+                    m.ExpiresAt))
+                .ToList(),
+            SsdpSearches: status.SsdpSearches,
+            SoapActions: status.SoapActions,
+            Rejected: status.Rejected,
+            LastError: _lastUpnpStatus?.LastError);
+    }
 
     /// <summary>
     /// Concesiones vigentes del DHCP propio; vacío si la red propia no
@@ -1021,6 +1067,13 @@ public sealed class HotspotEngine : IDisposable
                     preflight.Upstream, downstream,
                     upstreamIndex, downstreamIndex.Value, gateway)
                     .ConfigureAwait(false);
+
+                // 5U) UPnP IGD sobre los mapeos explicitos del NAT
+                // propio (T012-T014): la Xbox descubre la gateway y
+                // pide sus puertos. Fallo suave: si SSDP/HTTP no
+                // pueden atarse, el hotspot sigue sin UPnP (la NAT ya
+                // sale abierta por el mapeo endpoint-independent).
+                StartUpnp(gateway, downstream);
             }
 
             // 6) DHCP propio anunciando gateway como gateway y DNS.
@@ -1301,6 +1354,21 @@ public sealed class HotspotEngine : IDisposable
     /// </summary>
     private async Task StopOwnNetworkServersAsync()
     {
+        // UPnP primero: retira el anuncio (byebye) y sus mapeos
+        // explicitos antes de apagar el NAT que los sostiene.
+        if (_upnpServer is not null)
+        {
+            UpnpIgdServer upnp = _upnpServer;
+            _upnpServer = null;
+            _lastUpnpStatus = SnapshotUpnpStatus(upnp, running: false);
+            try { upnp.Stop(); }
+            catch (Exception ex)
+            {
+                _log.Error("No se pudo detener el UPnP IGD limpiamente.", ex);
+            }
+            upnp.Dispose();
+        }
+
         if (_driverNatGateway is not null)
         {
             DriverNatGateway gateway = _driverNatGateway;
@@ -1519,6 +1587,71 @@ public sealed class HotspotEngine : IDisposable
         {
             driver?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Arranca el servidor UPnP IGD en la gateway (solo interfaz del
+    /// hotspot) sobre el motor NAT en marcha. Nunca lanza: un fallo
+    /// deja aviso en el log y en «ohctl upnp», y la red propia sigue.
+    /// </summary>
+    private void StartUpnp(IPAddress gateway, ConnectionInfo downstream)
+    {
+        DriverNatGateway? natGateway = _driverNatGateway;
+        OpenHotspot.Nat.NatEngine? nat = natGateway?.NatEngineOrNull;
+        IPAddress? external = natGateway?.ExternalAddressOrNull;
+        if (natGateway is null || nat is null || external is null)
+            return;
+        try
+        {
+            byte[] gatewayBytes = gateway.GetAddressBytes();
+            string cidr =
+                $"{gatewayBytes[0]}.{gatewayBytes[1]}.{gatewayBytes[2]}.0/24";
+            var upnp = new UpnpIgdServer(new UpnpIgdOptions
+            {
+                GatewayAddress = gateway,
+                ExternalAddress = external,
+                InternalNetworkCidr = cidr,
+                Nat = nat,
+                DeviceUuid = DeterministicUuid(downstream.Guid),
+                LogInfo = message => _log.Info(message),
+                LogWarn = message => _log.Warn(message),
+            });
+            // Al crear/borrar mapeos, el rango de consumo del driver
+            // se ajusta para cubrir puertos bajos (Xbox 3074).
+            upnp.MappingsChanged += natGateway.RefreshConsumeRange;
+            upnp.Start();
+            _upnpServer = upnp;
+            _lastUpnpStatus = null;
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(
+                $"UPnP IGD no pudo arrancar ({ex.Message}); la red propia " +
+                "sigue sin UPnP. Suele ser el puerto SSDP 1900/udp o el " +
+                "HTTP 5000/tcp ocupados en la gateway (servicio SSDP de " +
+                "Windows u otro programa). La NAT sigue saliendo abierta " +
+                "por el mapeo endpoint-independent.");
+            _lastUpnpStatus = new OwnNetworkUpnpStatus(
+                Running: false,
+                GatewayAddress: gateway.ToString(),
+                ExternalAddress: external.ToString(),
+                HttpPort: 5000,
+                Mappings: Array.Empty<UpnpMappingSnapshot>(),
+                SsdpSearches: 0, SoapActions: 0, Rejected: 0,
+                LastError: ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// UUID estable por adaptador downstream: la Xbox reconoce la
+    /// misma gateway entre sesiones en vez de una nueva cada vez.
+    /// </summary>
+    private static string DeterministicUuid(string seed)
+    {
+        byte[] hash = System.Security.Cryptography.MD5.HashData(
+            System.Text.Encoding.UTF8.GetBytes(
+                "OpenHotspot-IGD-" + seed));
+        return new Guid(hash).ToString();
     }
 
     private void OnDriverNatFatal(string message)

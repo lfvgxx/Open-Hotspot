@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      Tests sinteticos del UPnP IGD (T012/T013): ejecutable de consola
+      con aserciones, sin NuGet, mismo patron que Nat/Dhcp.Tests.
+      net10.0 pelado: el protocolo es puro y el servidor usa sockets
+      BCL, asi que corre en Windows y en Linux (loopback).
+      Uso: dotnet run con project tests/OpenHotspot.Upnp.Tests, Release
+    -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>OpenHotspot.Upnp.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OpenHotspot.Upnp\OpenHotspot.Upnp.csproj" />
+    <ProjectReference Include="..\..\src\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+  </ItemGroup>
+
+</Project>

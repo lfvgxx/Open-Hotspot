@@ -43,6 +43,9 @@ internal sealed class ClientTracker
         public DateTimeOffset FirstSeen { get; init; }
         public DateTimeOffset LastSeen { get; set; }
         public DateTimeOffset ConnectedSince { get; set; }
+        // True si ya se registro que dejo de verse en ARP (para no
+        // repetir la linea en cada refresco).
+        public bool GoneLogged { get; set; }
     }
 
     private readonly object _gate = new();
@@ -162,9 +165,21 @@ internal sealed class ClientTracker
             {
                 if (_session.TryGetValue(mac, out SessionEntry? existing))
                 {
-                    bool reconnected = now - existing.LastSeen > ReconnectGap;
+                    TimeSpan gap = now - existing.LastSeen;
+                    bool reconnected = gap > ReconnectGap;
                     if (reconnected)
                         existing.ConnectedSince = now;
+                    // Reaparicion tras dejar de verse: queda en el log
+                    // con el hueco, para diagnosticar desconexiones
+                    // (p. ej. el telefono que se cae solo del hotspot).
+                    if (existing.GoneLogged)
+                    {
+                        log.Info(
+                            $"Cliente {mac} ({ip}) vuelve a verse en el " +
+                            $"hotspot tras {gap.TotalSeconds:0} s sin verse " +
+                            "en ARP.");
+                        existing.GoneLogged = false;
+                    }
                     existing.IpAddress = ip;
                     existing.LastSeen = now;
                     _history.NoteSeen(mac, ip, newSession: reconnected, now);
@@ -193,6 +208,27 @@ internal sealed class ClientTracker
 
                 if (ShouldResolveName(mac, ip, now))
                     toResolve.Add((mac, ip));
+            }
+
+            // Desapariciones: quien lleva mas que la ventana de
+            // "conectado" sin verse en ARP se registra una vez. ARP
+            // puede tardar en expirar entradas, asi que esto marca el
+            // "dejo de verse", no el instante exacto de desasociacion;
+            // combinado con DHCP (RELEASE/renovacion) y el AP en el
+            // log, permite reconstruir una desconexion.
+            foreach (SessionEntry entry in _session.Values)
+            {
+                if (!entry.GoneLogged
+                    && now - entry.LastSeen > ConnectedWindow)
+                {
+                    entry.GoneLogged = true;
+                    log.Info(
+                        $"Cliente {entry.MacAddress} ({entry.IpAddress}) " +
+                        $"deja de verse en el hotspot (ultima vez en ARP " +
+                        $"hace {(now - entry.LastSeen).TotalSeconds:0} s; " +
+                        "puede ser desasociacion, suspension Wi-Fi del " +
+                        "dispositivo o que cambio de red).");
+                }
             }
         }
 

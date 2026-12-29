@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      OpenHotspot.Upnp: servidor UPnP IGD (SSDP + descripcion XML +
+      WANIPConnection SOAP) para el modo red propia (T012-T014).
+      - Sin paquetes NuGet: sockets BCL y XML defensivo propio.
+      - Multi-target como OpenHotspot.Nat: net10.0-windows como el
+        resto de la solucion y net10.0 pelado para tests sinteticos
+        en cualquier sistema. No usa APIs de Windows: la seguridad
+        (solo subred del hotspot, solo mapeos para uno mismo) va en
+        el protocolo, no en el sistema operativo.
+    -->
+    <TargetFrameworks>net10.0-windows10.0.19041.0;net10.0</TargetFrameworks>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>OpenHotspot.Upnp</AssemblyName>
+    <RootNamespace>OpenHotspot.Upnp</RootNamespace>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OpenHotspot.Nat\OpenHotspot.Nat.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Solo para el gancho de tests en loopback (ver UpnpIgdOptions). -->
+    <InternalsVisibleTo Include="OpenHotspot.Upnp.Tests" />
+  </ItemGroup>
+
+</Project>
