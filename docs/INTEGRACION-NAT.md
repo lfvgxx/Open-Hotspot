@@ -172,6 +172,64 @@ Corrección (solo C#, sin tocar driver ni INF):
   en cualquier modo. No hace falta rollback manual previo para
   repetir B, aunque `ohctl rollback-ics` sigue disponible.
 
+## Incidente DHCP del escalón B (2026-12-28, ~20:08)
+
+Con la corrección de `timeBeginPeriod` ya en marcha, la red propia
+arrancó y se mantuvo (backend DriverNat, DHCP/DNS propios), pero el
+teléfono se quedó en «obteniendo IP». Evidencia del log: el teléfono
+pedía su IP anterior de ICS (192.168.138.88) y nuestro DHCP respondía
+NAK «fuera del pool» (.100–.200); en DISCOVER ofrecía .100 una y otra
+vez sin que llegara nunca el REQUEST, ni siquiera tras olvidar la red
+en el teléfono. `ohctl nat`: todo a cero, consumidos 0/0 (el driver no
+estaba comiéndose nada). La captura de `ohfilterctl` durante la
+reconexión salió casi vacía, pero eso tiene explicación propia: el
+bucle NAT drena la misma cola de captura que lee `ohfilterctl`, así
+que en red propia la captura manual compite con el servicio y no es
+diagnóstico fiable.
+
+Causa encontrada en el código (dos fallos que se sumaban):
+
+1. **El OFFER broadcast salía por la interfaz equivocada.** El
+   servidor DHCP enviaba con un `SendTo` pelado a 255.255.255.255
+   desde un socket atado a 0.0.0.0, sin fijar interfaz de salida. En
+   un PC multihomed Windows elige la salida del broadcast limitado
+   por métrica/ruta por defecto: el upstream (tethering, con puerta
+   de enlace), no el adaptador virtual del AP. El OFFER nunca llegaba
+   al teléfono, que reintentaba DISCOVER sin mandar REQUEST. El
+   formato del paquete era correcto (opciones 53/54/51/1/3/6, cookie,
+   chaddr, flag broadcast ecoado, 300 bytes) y las reglas de firewall
+   `OpenHotspot-*` solo filtran entrada; el DISCOVER sí llegaba.
+2. **NAK a la IP pedida fuera del pool.** ICS reparte en toda la /24;
+   al cambiar a red propia el cliente pide su IP de ICS (.88) y el
+   NAK «fuera del pool» lo metía en bucle.
+
+Corrección (solo C#, sin tocar driver ni INF):
+
+- Envío fijado a la interfaz downstream con `WSASendMsg` +
+  `IP_PKTINFO` (`ipi_ifindex` = downstream, `ipi_addr` = IP del
+  servidor) cuando hay `InterfaceIndex` y estamos en Windows (.NET no
+  expone SendMessage con datos de control; las estructuras se
+  construyen a mano, layout x64). Si ese envío fallara, aviso en el
+  log (máx. uno por minuto, con el código WSA) y reintento como
+  broadcast de subred (192.168.138.255), que Windows enruta por la
+  interfaz dueña de la subred.
+- IP pedida (opción 50 / ciaddr) libre dentro de la subred se acepta
+  aunque caiga fuera del pool, en DISCOVER (se ofrece) y en REQUEST
+  (ACK). Se mantiene NAK para otra subred, red/broadcast, IP del
+  servidor/gateway, cuarentena, reserva o concesión de otro. Si la
+  usa un equipo con IP estática, el DECLINE la pone en cuarentena
+  como ya pasaba con el pool.
+- Log DHCP enriquecido: OFFER/ACK/NAK registran destino del envío,
+  flag broadcast del cliente y si la salida va fijada a interfaz.
+- Tests nuevos en `tests/OpenHotspot.Dhcp.Tests` (16, enlazan las
+  fuentes DHCP reales en net10.0 pelado): regresión .88, destino
+  broadcast sin IP/con flag, ACK unicast en renovación, NAK de otra
+  subred/gateway/IP de otro, DORA completo. NAT/router sigue 90/90 y
+  la solución compila 0 errores/0 warnings. El envío fijado en sí
+  solo se puede validar en hardware Windows: es lo que prueba la
+  repetición del escalón B. T010/T011 siguen abiertas hasta que el
+  teléfono navegue en red propia.
+
 ## Riesgos honestos
 
 - El escalón B es el primer momento en que tráfico real depende de

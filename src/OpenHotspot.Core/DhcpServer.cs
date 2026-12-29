@@ -37,9 +37,24 @@
 // recibe de forma fiable el broadcast limitado en Windows) con uso
 // exclusivo de la dirección, para fallar al arrancar si otro servidor
 // DHCP (ICS) sigue ocupando el UDP 67 en vez de competir con él.
+//
+// Envío fijado a la interfaz downstream (2026-12-28, escalón B): el
+// OFFER/ACK/NAK broadcast NO puede salir con un SendTo pelado desde un
+// socket atado a 0.0.0.0. En un PC multihomed, Windows elige la
+// interfaz de salida del broadcast limitado 255.255.255.255 por
+// métrica/ruta por defecto, que en el hotspot es el upstream (tiene
+// puerta de enlace), no el adaptador virtual del AP: el OFFER salía
+// por el tethering y el teléfono se quedaba en "obteniendo IP" sin
+// mandar nunca REQUEST. Por eso, si hay InterfaceIndex y estamos en
+// Windows, la respuesta se envía con WSASendMsg + IP_PKTINFO fijando
+// ipi_ifindex al downstream y la IP origen al gateway. Si ese envío
+// fallara, se reintenta como broadcast de subred (192.168.138.255),
+// que Windows sí enruta por la interfaz dueña de la subred, y se
+// registra el aviso. Sin InterfaceIndex (tests) se envía normal.
 
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace OpenHotspot.Core;
@@ -324,6 +339,7 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     private DateTimeOffset _lastRelayLog = DateTimeOffset.MinValue;
     private DateTimeOffset _lastWrongInterfaceLog = DateTimeOffset.MinValue;
     private long _droppedByFloodLimit;
+    private long _lastPinnedSendFallbackLogTicks;
 
     /// <summary>Se concedió una IP nueva (o se recuperó una expirada).</summary>
     public event EventHandler<DhcpLeaseEventArgs>? LeaseGranted;
@@ -648,9 +664,7 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                         out DhcpOutboundPacket? response)
                     && response is not null)
                 {
-                    await socket.SendToAsync(
-                            response.Data.AsMemory(), SocketFlags.None,
-                            response.Destination)
+                    await SendResponseAsync(socket, response)
                         .ConfigureAwait(false);
                 }
             }
@@ -661,6 +675,140 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// Envía una respuesta DHCP fijando la interfaz de salida al
+    /// downstream cuando se conoce (ver nota de cabecera: sin fijarla,
+    /// Windows manda el broadcast limitado por el upstream y el cliente
+    /// sin IP nunca ve el OFFER). Camino principal en Windows:
+    /// WSASendMsg con IP_PKTINFO (ipi_ifindex = downstream, ipi_addr =
+    /// IP del servidor). Si falla, aviso en el log (limitado a uno por
+    /// minuto) y reintento como broadcast de subred, que se enruta por
+    /// la interfaz dueña de la subred. Sin índice de interfaz o fuera
+    /// de Windows, envío normal.
+    /// </summary>
+    private async Task SendResponseAsync(Socket socket, DhcpOutboundPacket response)
+    {
+        if (_options.InterfaceIndex is { } interfaceIndex
+            && OperatingSystem.IsWindows())
+        {
+            int error = TrySendPinnedToInterface(
+                socket, response.Data, response.Destination,
+                interfaceIndex, _options.ServerAddress);
+            if (error == 0)
+                return;
+
+            long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+            long last = Interlocked.Read(ref _lastPinnedSendFallbackLogTicks);
+            if (nowTicks - last > TimeSpan.TicksPerMinute
+                && Interlocked.CompareExchange(
+                       ref _lastPinnedSendFallbackLogTicks, nowTicks, last) == last)
+            {
+                _log.Warn(
+                    "Servidor DHCP: el envío fijado a la interfaz downstream " +
+                    $"({interfaceIndex}) falló (WSA {error}); se reintenta como " +
+                    "broadcast de subred. Si los clientes no obtienen IP, " +
+                    "este aviso es la pista principal.");
+            }
+
+            IPEndPoint fallback = response.Destination.Address.Equals(IPAddress.Broadcast)
+                ? new IPEndPoint(
+                    DhcpIpMath.FromUInt32(_subnetBroadcast), response.Destination.Port)
+                : response.Destination;
+            await socket.SendToAsync(
+                    response.Data.AsMemory(), SocketFlags.None, fallback)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await socket.SendToAsync(
+                response.Data.AsMemory(), SocketFlags.None, response.Destination)
+            .ConfigureAwait(false);
+    }
+
+    // WSASendMsg + IP_PKTINFO: .NET no expone SendMessage con datos de
+    // control, así que se construyen WSAMSG/WSABUF/CMSGHDR a mano en
+    // buffers fijados. Layout x64 (el proyecto es PlatformTarget x64):
+    //   WSAMSG  (56 B): name@0, namelen@8, lpBuffers@16,
+    //                   dwBufferCount@24, Control.len@32 (ULONG),
+    //                   Control.buf@40, dwFlags@48.
+    //   WSABUF  (16 B): len@0 (ULONG), buf@8.
+    //   CMSGHDR (16 B): cmsg_len@0 (SIZE_T), cmsg_level@8, cmsg_type@12,
+    //                   datos@16: in_pktinfo { ipi_addr(4), ipi_ifindex(4) }.
+    //   sockaddr_in (16 B): familia@0, puerto BE@2, dirección@4.
+    // Devuelve 0 si envió, o el código WSAGetLastError si no.
+    private static int TrySendPinnedToInterface(
+        Socket socket, byte[] data, IPEndPoint destination,
+        int interfaceIndex, IPAddress sourceAddress)
+    {
+        const int IpPktInfo = 19; // IP_PKTINFO en Windows (ws2ipdef.h)
+        const int IpProtoIp = 0;  // IPPROTO_IP
+
+        byte[] sockaddr = new byte[16];
+        sockaddr[0] = 2; // AF_INET (little-endian en memoria)
+        sockaddr[2] = (byte)(destination.Port >> 8);
+        sockaddr[3] = (byte)destination.Port;
+        destination.Address.GetAddressBytes().CopyTo(sockaddr, 4);
+
+        byte[] control = new byte[24]; // CMSGHDR (16) + in_pktinfo (8)
+        BitConverter.GetBytes((nint)24).CopyTo(control, 0);   // cmsg_len
+        BitConverter.GetBytes(IpProtoIp).CopyTo(control, 8);  // cmsg_level
+        BitConverter.GetBytes(IpPktInfo).CopyTo(control, 12); // cmsg_type
+        sourceAddress.GetAddressBytes().CopyTo(control, 16);  // ipi_addr
+        BitConverter.GetBytes(interfaceIndex).CopyTo(control, 20); // ipi_ifindex
+
+        var pins = new List<GCHandle>(4);
+        try
+        {
+            GCHandle dataPin = GCHandle.Alloc(data, GCHandleType.Pinned);
+            GCHandle sockaddrPin = GCHandle.Alloc(sockaddr, GCHandleType.Pinned);
+            GCHandle controlPin = GCHandle.Alloc(control, GCHandleType.Pinned);
+            pins.AddRange(new[] { dataPin, sockaddrPin, controlPin });
+
+            byte[] wsabuf = new byte[16];
+            BitConverter.GetBytes((uint)data.Length).CopyTo(wsabuf, 0);
+            BitConverter.GetBytes(dataPin.AddrOfPinnedObject()).CopyTo(wsabuf, 8);
+            GCHandle wsabufPin = GCHandle.Alloc(wsabuf, GCHandleType.Pinned);
+            pins.Add(wsabufPin);
+
+            byte[] msg = new byte[56];
+            BitConverter.GetBytes(sockaddrPin.AddrOfPinnedObject()).CopyTo(msg, 0);
+            BitConverter.GetBytes(16).CopyTo(msg, 8);                    // namelen
+            BitConverter.GetBytes(wsabufPin.AddrOfPinnedObject()).CopyTo(msg, 16);
+            BitConverter.GetBytes(1u).CopyTo(msg, 24);                   // dwBufferCount
+            BitConverter.GetBytes((uint)control.Length).CopyTo(msg, 32); // Control.len
+            BitConverter.GetBytes(controlPin.AddrOfPinnedObject()).CopyTo(msg, 40);
+            // dwFlags@48 = 0.
+
+            GCHandle msgPin = GCHandle.Alloc(msg, GCHandleType.Pinned);
+            pins.Add(msgPin);
+
+            int result = WsaSendMsg(
+                socket.Handle, msgPin.AddrOfPinnedObject(), 0,
+                out uint bytesSent, IntPtr.Zero, IntPtr.Zero);
+            if (result != 0)
+                return Marshal.GetLastPInvokeError();
+            return bytesSent == (uint)data.Length ? 0 : -1;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException
+                                       or EntryPointNotFoundException)
+        {
+            // Sin ws2_32 (no debería pasar en Windows): el llamador
+            // reintenta por el camino de broadcast de subred.
+            return -2;
+        }
+        finally
+        {
+            foreach (GCHandle pin in pins)
+                pin.Free();
+        }
+    }
+
+    [DllImport("ws2_32.dll", EntryPoint = "WSASendMsg",
+        ExactSpelling = true, SetLastError = true)]
+    private static extern int WsaSendMsg(
+        IntPtr socket, IntPtr msg, uint flags,
+        out uint bytesSent, IntPtr overlapped, IntPtr completionRoutine);
 
     private async Task CleanupLoopAsync(CancellationToken token)
     {
@@ -816,12 +964,16 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
 
         uint ip = candidate.Value;
         _offersByIp[ip] = new Offer(client.MacAddress, now + _options.OfferHoldTime);
-        _log.Info(
-            $"Servidor DHCP: OFFER {DhcpIpMath.FromUInt32(ip)} a " +
-            $"{client.MacAddress}{DescribeClient(client)}.");
-        return BuildResponse(
+        DhcpOutboundPacket offer = BuildResponse(
             client, DhcpMessageType.Offer, ip,
             leaseSeconds: EffectiveLeaseSeconds(client), nakMessage: null);
+        _log.Info(
+            $"Servidor DHCP: OFFER {DhcpIpMath.FromUInt32(ip)} a " +
+            $"{client.MacAddress}{DescribeClient(client)} " +
+            $"[destino {offer.Destination}, flag broadcast cliente: " +
+            $"{((client.Flags & 0x8000) != 0 ? "sí" : "no")}" +
+            $"{DescribeSendPath()}].");
+        return offer;
     }
 
     private DhcpOutboundPacket? HandleRequestLocked(
@@ -847,10 +999,14 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         string? nakReason = ValidateRequestedIpLocked(client, ip, now);
         if (nakReason is not null)
         {
+            DhcpOutboundPacket nak = BuildNak(client, nakReason);
             _log.Info(
                 $"Servidor DHCP: NAK a {client.MacAddress} por " +
-                $"{DhcpIpMath.FromUInt32(ip)}: {nakReason}.");
-            return BuildNak(client, nakReason);
+                $"{DhcpIpMath.FromUInt32(ip)}: {nakReason} " +
+                $"[destino {nak.Destination}, flag broadcast cliente: " +
+                $"{((client.Flags & 0x8000) != 0 ? "sí" : "no")}" +
+                $"{DescribeSendPath()}].");
+            return nak;
         }
 
         uint leaseSeconds = EffectiveLeaseSeconds(client);
@@ -876,11 +1032,16 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         RemoveOffersForMacLocked(client.MacAddress);
         SaveLocked();
 
+        DhcpOutboundPacket ack = BuildResponse(
+            client, DhcpMessageType.Ack, ip, leaseSeconds, nakMessage: null);
         _log.Info(
             $"Servidor DHCP: {(hadActiveLease ? "renovación" : "concesión")} " +
             $"{lease.IpAddress} a {client.MacAddress}{DescribeClient(client)} " +
             $"por {leaseSeconds / 3600.0:0.#} h" +
-            (isReservation ? " (reserva)" : "") + ".");
+            (isReservation ? " (reserva)" : "") +
+            $" [ACK a {ack.Destination}, flag broadcast cliente: " +
+            $"{((client.Flags & 0x8000) != 0 ? "sí" : "no")}" +
+            $"{DescribeSendPath()}].");
 
         pendingEvents.Add(() =>
         {
@@ -890,8 +1051,7 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 LeaseGranted?.Invoke(this, new DhcpLeaseEventArgs(lease));
         });
 
-        return BuildResponse(
-            client, DhcpMessageType.Ack, ip, leaseSeconds, nakMessage: null);
+        return ack;
     }
 
     private DhcpOutboundPacket? HandleDeclineLocked(
@@ -996,7 +1156,8 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     /// <summary>
     /// IP a ofrecer en un DISCOVER, por prioridad: reserva, concesión
     /// anterior del mismo cliente (vigente o retenida), IP pedida si
-    /// está libre en el pool, y por último la primera libre del pool.
+    /// está libre en la subred (aunque caiga fuera del pool, caso ICS),
+    /// y por último la primera libre del pool.
     /// Null si no hay ninguna (pool agotado).
     /// </summary>
     private uint? ChooseCandidateIpLocked(DhcpClientPacket client, DateTimeOffset now)
@@ -1013,21 +1174,18 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         if (_leasesByMac.TryGetValue(client.MacAddress, out LeaseEntry? entry))
         {
             uint previous = DhcpIpMath.ToUInt32(entry.Info.IpAddress);
-            bool reusable = entry.Info.IsActiveAt(now)
-                            || IsInPool(previous)
-                            || (_reservationByMac.TryGetValue(
-                                    client.MacAddress, out uint ownReserved)
-                                && ownReserved == previous);
-            if (reusable
-                && IsInSubnet(previous)
+            if (IsInSubnet(previous)
                 && IsAvailableForLocked(previous, client.MacAddress, now))
             {
                 return previous;
             }
         }
 
+        // IP pedida (opción 50) libre dentro de la subred, aunque caiga
+        // fuera del pool: ofrecerla evita el bucle al venir de ICS,
+        // que reparte en toda la /24 (ver ValidateRequestedIpLocked).
         if (client.RequestedIp is { } requested
-            && IsInPool(requested)
+            && IsInSubnet(requested)
             && IsAvailableForLocked(requested, client.MacAddress, now))
         {
             return requested;
@@ -1085,15 +1243,15 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
             return "la IP pedida está ofertada a otro cliente";
         }
 
-        bool isOwnReservation = _reservationByMac.TryGetValue(
-                                    client.MacAddress, out uint reserved)
-                                && reserved == ip;
-        bool isOwnLease = _leasesByMac.TryGetValue(
-                              client.MacAddress, out LeaseEntry? own)
-                          && DhcpIpMath.ToUInt32(own.Info.IpAddress) == ip;
-        if (!IsInPool(ip) && !isOwnReservation && !isOwnLease)
-            return "la IP pedida está fuera del pool";
-
+        // Fuera del pool pero libre dentro de la subred: se acepta.
+        // ICS reparte en toda la /24, así que un cliente que viene del
+        // modo ICS pide su IP anterior (p. ej. .88 con pool .100-.200);
+        // responder NAK lo metía en un bucle NAK/OFFER sin llegar a
+        // aceptar la oferta (escalón B, 2026-12-28). Ya se comprobó
+        // arriba que no es red/broadcast/servidor, ni está en
+        // cuarentena, reservada o concedida/ofertada a otro. Si en
+        // realidad la usa un equipo con IP estática, el cliente hará
+        // DECLINE y la IP quedará en cuarentena, como con el pool.
         return null;
     }
 
@@ -1401,6 +1559,16 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     private bool IsInSubnet(uint ip) => (ip & _mask) == _network;
 
     private bool IsInPool(uint ip) => ip >= _poolStart && ip <= _poolEnd;
+
+    /// <summary>
+    /// Cómo saldrá la respuesta, para el log: fijada a la interfaz
+    /// downstream (camino normal en producción) o sin fijar. Es la
+    /// pista que faltó en el escalón B del 2026-12-28.
+    /// </summary>
+    private string DescribeSendPath() =>
+        _options.InterfaceIndex is { } index
+            ? $", salida fijada a interfaz {index}"
+            : ", salida sin fijar interfaz";
 
     private static string DescribeClient(DhcpClientPacket client)
     {
