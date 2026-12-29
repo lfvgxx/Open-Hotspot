@@ -1,6 +1,6 @@
 /*
  * ohfilter.c - ohfilter.sys: filtro ligero NDIS 6.30 (LWF) de
- * Open Hotspot, versión 0.4 (pass-through con contadores, captura
+ * Open Hotspot, versión 0.5 (pass-through con contadores, captura
  * opcional apagada por defecto, inyección de una trama por IOCTL
  * solo a petición explícita de un administrador/SYSTEM y consumo
  * NAT opcional apagado por defecto, ver más abajo).
@@ -131,6 +131,12 @@
  * compleción tardía libera el contexto (ver OhfMacQueryComplete). */
 #define OHF_MAC_OID_TIMEOUT_100NS (-5LL * 1000LL * 1000LL * 10LL)
 
+/* Máximo de bytes que READ_CAPTURE copia por lote con el spinlock
+ * de captura tomado antes de soltarlo (M-13). Muy por encima de un
+ * registro (<= ~2 KiB) para no degradar el drenaje del NAT, y muy
+ * por debajo del 1 MiB que antes se copiaba de una vez. */
+#define OHF_CAPTURE_READ_BATCH 16384u
+
 /* Traza mínima de diagnóstico (attach/detach/errores IOCTL). Nunca en
  * la ruta de datos: un DbgPrint por paquete arruinaría el rendimiento
  * y llenaría el buffer del depurador. */
@@ -196,6 +202,14 @@ typedef struct _OHF_ADAPTER {
      * operaciones interlocked de puntero: es el mecanismo que
      * distingue nuestra petición de las originadas por protocolos. */
     PVOID volatile InternalOidRequest;
+
+    /* RequestId de esa petición (el contexto OHF_MAC_QUERY), o
+     * NULL. Solo se lee/escribe con operaciones interlocked y
+     * nunca se desreferencia desde aquí: sirve para poder
+     * cancelarla con NdisFCancelOidRequest al vencer el timeout o
+     * en Detach sin tocar la petición, que la compleción puede
+     * estar liberando en otro hilo (B-06). */
+    PVOID volatile InternalOidRequestId;
 
     /* Identidad capturada en Attach (inmutable después). Los buffers
      * de AttachParameters solo son válidos durante la llamada, por
@@ -881,8 +895,13 @@ static VOID OhfFreeInjectedNbl(PNET_BUFFER_LIST Nbl)
 {
     OHF_INJECT_CONTEXT *Context = NULL;
 
-    RtlCopyMemory(&Context, NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl),
-                  sizeof(Context));
+    /* Solo leer el contexto si el NBL trae sitio para él (con el
+     * pool corregido siempre lo trae; si no, se fuga el contexto
+     * antes que leer/escribir fuera del área reservada, C-01). */
+    if (NET_BUFFER_LIST_CONTEXT_DATA_SIZE(Nbl) >= sizeof(Context)) {
+        RtlCopyMemory(&Context, NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl),
+                      sizeof(Context));
+    }
     /* Primero el NBL (libera también su NET_BUFFER, asignado por el
      * pool con fAllocateNetBuffer); después MDL, buffer y contexto,
      * que son nuestros y NDIS no los toca. */
@@ -927,8 +946,12 @@ static NDIS_HANDLE OhfInjectEnsurePool(OHF_ADAPTER *Adapter)
     Parameters.fAllocateNetBuffer = TRUE;
     /* Contexto por NBL al asignar (16 B: múltiplo de
      * MEMORY_ALLOCATION_ALIGNMENT, como exige la documentación de
-     * NdisAllocateNetBufferAndNetBufferList; guardamos un puntero). */
-    Parameters.ContextSize = 0;
+     * NdisAllocateNetBufferAndNetBufferList; guardamos un puntero).
+     * Debe coincidir con lo pedido al asignar cada NBL: pedir más
+     * contexto del reservado en el pool viola el contrato de NDIS
+     * (auditoría externa 2026-12-28, C-01: aquí decía 16 en el
+     * comentario pero el código ponía 0). */
+    Parameters.ContextSize = 16;
     Parameters.PoolTag = OHF_POOL_TAG;
     Parameters.DataSize = 0; /* la trama va en MDL propio, no en el pool */
 
@@ -1053,10 +1076,10 @@ static NDIS_STATUS OhfAttach(NDIS_HANDLE NdisFilterHandle,
  * puede haber referencias vivas de IOCTL/work item/OID interno: se
  * retira de la lista (ningún IOCTL nuevo lo verá), se suelta la
  * referencia del módulo y se espera el rundown antes de liberar.
- * PASSIVE_LEVEL, esperar es legal. Si un miniport nunca completara
- * nuestro OID de MAC, esta espera sería larga; es preferible a un
- * use-after-free, y NDIS tendría el mismo problema con cualquier
- * OID de protocolo pendiente en ese adaptador. */
+ * PASSIVE_LEVEL, esperar es legal. Si queda un OID interno de MAC
+ * en vuelo se cancela (B-06) para que complete ya; aun así la
+ * espera no se abandona liberando memoria, porque eso sería un
+ * use-after-free si la compleción llega tarde. */
 static VOID OhfDetach(NDIS_HANDLE FilterModuleContext)
 {
     OHF_ADAPTER *Adapter = (OHF_ADAPTER *)FilterModuleContext;
@@ -1075,9 +1098,50 @@ static VOID OhfDetach(NDIS_HANDLE FilterModuleContext)
               OhfAtomicRead64(&Adapter->RxPackets),
               OhfAtomicRead64(&Adapter->RxBytes));
 
+    /* Si queda un OID interno de MAC en vuelo, cancelarlo para que
+     * complete ya en vez de esperar a un miniport que quizá nunca
+     * responda (B-06). El RequestId se lee atómicamente y nunca se
+     * desreferencia: la compleción puede estar liberando el
+     * contexto en otro hilo, y cancelar un id ya completado es un
+     * no-op. */
+    {
+        PVOID RequestId = InterlockedCompareExchangePointer(
+            &Adapter->InternalOidRequestId, NULL, NULL);
+
+        if (RequestId != NULL) {
+            NdisFCancelOidRequest(Adapter->FilterHandle, RequestId);
+        }
+    }
+
     if (!OhfDereferenceAdapter(Adapter)) {
-        KeWaitForSingleObject(&Adapter->RundownEvent, Executive,
-                              KernelMode, FALSE, NULL);
+        /* Esperar el rundown en plazos acotados, re-cancelando el
+         * OID interno en cada plazo. No se libera el adaptador al
+         * vencer un plazo: la compleción tardía lo tocaría
+         * (use-after-free) y el driver podría descargarse con la
+         * compleción aún por entrar en nuestro código. La
+         * cancelación es lo que acota la espera en la práctica,
+         * porque obliga a NDIS/miniport a completar la petición. */
+        for (;;) {
+            LARGE_INTEGER WaitTimeout;
+            NTSTATUS WaitStatus;
+            PVOID RequestId;
+
+            WaitTimeout.QuadPart = OHF_MAC_OID_TIMEOUT_100NS;
+            WaitStatus = KeWaitForSingleObject(&Adapter->RundownEvent,
+                                               Executive, KernelMode,
+                                               FALSE, &WaitTimeout);
+            if (WaitStatus != STATUS_TIMEOUT) {
+                break;
+            }
+            OHF_TRACE("detach %ws esperando rundown; re-cancelando "
+                      "OID interno si sigue en vuelo\n",
+                      Adapter->InstanceName);
+            RequestId = InterlockedCompareExchangePointer(
+                &Adapter->InternalOidRequestId, NULL, NULL);
+            if (RequestId != NULL) {
+                NdisFCancelOidRequest(Adapter->FilterHandle, RequestId);
+            }
+        }
     }
     /* Tras el rundown nadie más puede inyectar en este adaptador y
      * Pause ya drenó las inyecciones en vuelo: el pool propio (si
@@ -1571,6 +1635,9 @@ static VOID OhfOidRequestComplete(NDIS_HANDLE FilterModuleContext,
         OHF_MAC_QUERY *Query;
         ULONG BytesWritten;
 
+        InterlockedExchangePointer(&Adapter->InternalOidRequestId,
+                                   NULL);
+
         RtlCopyMemory(&Query, OidRequest->SourceReserved,
                       sizeof(Query));
         BytesWritten = OidRequest->DATA.QUERY_INFORMATION.BytesWritten;
@@ -1783,6 +1850,7 @@ static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter)
         ExFreePoolWithTag(Query, OHF_POOL_TAG);
         return;
     }
+    InterlockedExchangePointer(&Adapter->InternalOidRequestId, Query);
 
     Status = NdisFOidRequest(Adapter->FilterHandle, Query->Request);
     if (Status != NDIS_STATUS_PENDING) {
@@ -1794,6 +1862,8 @@ static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter)
         if (InterlockedCompareExchangePointer(
                 &Adapter->InternalOidRequest, NULL, Query->Request) ==
             Query->Request) {
+            InterlockedExchangePointer(&Adapter->InternalOidRequestId,
+                                       NULL);
             OhfMacQueryComplete(
                 Query, Status,
                 Query->Request->DATA.QUERY_INFORMATION.BytesWritten);
@@ -1806,13 +1876,26 @@ static VOID OhfQueryMacAddress(OHF_ADAPTER *Adapter)
     Status = KeWaitForSingleObject(&Query->Event, Executive, KernelMode,
                                    FALSE, &Timeout);
     if (Status == STATUS_TIMEOUT) {
-        /* Abandonamos la espera, no la petición: el contexto y la
-         * referencia al adaptador siguen vivos en manos de la
-         * compleción, que liberará todo cuando el miniport responda.
-         * Detach esperará ese rundown si llega antes. */
-        OHF_TRACE("timeout OID MAC en %ws; complecion tardia "
-                  "liberara el contexto\n",
+        /* Cancelar la petición en vez de abandonarla en vuelo
+         * (B-06): NdisFCancelOidRequest pide a NDIS/miniport que la
+         * completen ya (con error), y esperamos otro plazo a que
+         * la compleción señalice. El RequestId es Query, que sigue
+         * vivo por nuestra referencia de emisor. Si aun así no
+         * completa, abandonamos la espera, no la petición: el
+         * contexto y la referencia al adaptador siguen vivos en
+         * manos de la compleción, y Detach cancelará de nuevo y
+         * esperará ese rundown. */
+        OHF_TRACE("timeout OID MAC en %ws; cancelando la peticion\n",
                   Adapter->InstanceName);
+        NdisFCancelOidRequest(Adapter->FilterHandle, Query);
+        Timeout.QuadPart = OHF_MAC_OID_TIMEOUT_100NS;
+        Status = KeWaitForSingleObject(&Query->Event, Executive,
+                                       KernelMode, FALSE, &Timeout);
+        if (Status == STATUS_TIMEOUT) {
+            OHF_TRACE("OID MAC en %ws sin completar tras cancelar; "
+                      "la complecion tardia liberara el contexto\n",
+                      Adapter->InstanceName);
+        }
     }
     OhfMacQueryDereference(Query); /* referencia del emisor */
 }
@@ -2175,44 +2258,100 @@ static NTSTATUS OhfIoctlReadCapture(PVOID SystemBuffer,
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* Drenar bajo el lock copiando al SystemBuffer (memoria del
-     * I/O manager, no de user-mode). La copia está acotada por
-     * OutputLength (<= 1 MiB) y en la práctica ohfilterctl usa
-     * 256 KiB; mientras dura, la ruta de datos espera el lock solo
-     * si la captura está encendida. */
-    KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
-    OhfCaptureFillStatus(Status);
+    /* Drenar copiando al SystemBuffer (memoria del I/O manager, no
+     * de user-mode) en lotes acotados, soltando el spinlock entre
+     * lote y lote: copiar hasta 1 MiB con el lock global tomado
+     * dejaba la ruta de datos esperando a DISPATCH_LEVEL durante
+     * milisegundos (auditoría externa 2026-12-28, M-13). Cada lote
+     * copia como mucho OHF_CAPTURE_READ_BATCH bytes (y siempre al
+     * menos un registro, para progresar); entre lotes la captura
+     * puede apagarse/liberarse o entrar tráfico nuevo, y todo se
+     * re-comprueba al retomar el lock. Los registros se retiran de
+     * la cola solo al copiarlos bajo el lock, así ninguno se pierde
+     * ni se duplica aunque otro lector compita. */
     Out = (UCHAR *)SystemBuffer + sizeof(OHFILTER_CAPTURE_STATUS);
     Remaining = OutputLength - sizeof(OHFILTER_CAPTURE_STATUS);
-    while (g_Ohf.CaptureQueue != NULL &&
-           g_Ohf.CaptureQueue->Count != 0) {
-        OHF_CAPTURE_QUEUE *Queue = g_Ohf.CaptureQueue;
-        OHF_CAPTURE_SLOT *Slot = &Queue->Slots[Queue->Head];
-        ULONG RecordSize = Slot->Header.RecordSize;
 
-        if (RecordSize > Remaining) {
+    KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+    OhfCaptureFillStatus(Status);
+    KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+
+    for (;;) {
+        ULONG BatchBytes = 0;
+        BOOLEAN Done = FALSE;
+
+        KeAcquireSpinLock(&g_Ohf.CaptureLock, &OldIrql);
+        while (g_Ohf.CaptureQueue != NULL &&
+               g_Ohf.CaptureQueue->Count != 0) {
+            OHF_CAPTURE_QUEUE *Queue = g_Ohf.CaptureQueue;
+            OHF_CAPTURE_SLOT *Slot = &Queue->Slots[Queue->Head];
+            ULONG RecordSize = Slot->Header.RecordSize;
+
+            if (RecordSize > Remaining) {
+                Done = TRUE;
+                break;
+            }
+            if (BatchBytes != 0 &&
+                BatchBytes + RecordSize > OHF_CAPTURE_READ_BATCH) {
+                break; /* soltar el lock y seguir en el próximo lote */
+            }
+            RtlCopyMemory(Out, &Slot->Header,
+                          sizeof(OHFILTER_CAPTURE_RECORD));
+            if (Slot->Header.CapturedLength != 0) {
+                RtlCopyMemory(Out + sizeof(OHFILTER_CAPTURE_RECORD),
+                              Slot->Data, Slot->Header.CapturedLength);
+            }
+            Out += RecordSize;
+            Remaining -= RecordSize;
+            BatchBytes += RecordSize;
+            Status->PacketCount++;
+            Queue->Head = (Queue->Head + 1) % OHFILTER_CAPTURE_CAPACITY;
+            Queue->Count--;
+        }
+        if (g_Ohf.CaptureQueue == NULL ||
+            g_Ohf.CaptureQueue->Count == 0) {
+            Done = TRUE;
+        }
+        Status->Queued = (g_Ohf.CaptureQueue != NULL)
+            ? g_Ohf.CaptureQueue->Count : 0u;
+        KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
+
+        if (Done || BatchBytes == 0) {
             break;
         }
-        RtlCopyMemory(Out, &Slot->Header,
-                      sizeof(OHFILTER_CAPTURE_RECORD));
-        if (Slot->Header.CapturedLength != 0) {
-            RtlCopyMemory(Out + sizeof(OHFILTER_CAPTURE_RECORD),
-                          Slot->Data, Slot->Header.CapturedLength);
-        }
-        Out += RecordSize;
-        Remaining -= RecordSize;
-        Status->PacketCount++;
-        Queue->Head = (Queue->Head + 1) % OHFILTER_CAPTURE_CAPACITY;
-        Queue->Count--;
+        /* Soltar el lock entre lotes ya deja entrar a la ruta de
+         * datos (que espera a DISPATCH_LEVEL); no hace falta ceder
+         * el procesador ni dormir, que añadiría latencia al drenaje
+         * del NAT. */
     }
-    Status->Queued = (g_Ohf.CaptureQueue != NULL)
-        ? g_Ohf.CaptureQueue->Count : 0u;
+
     Status->BytesUsed = OutputLength - Remaining;
     *Information = Status->BytesUsed;
-    KeReleaseSpinLock(&g_Ohf.CaptureLock, OldIrql);
     return STATUS_SUCCESS;
 }
 
+
+/* ¿Sigue este adaptador en la lista global? El llamante debe traer
+ * una referencia tomada (la memoria no se libera mientras tanto);
+ * Detach lo retira de la lista antes de soltar su referencia. */
+static BOOLEAN OhfAdapterStillListed(OHF_ADAPTER *Adapter)
+{
+    PLIST_ENTRY Entry;
+    BOOLEAN Found = FALSE;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&g_Ohf.AdapterListLock, &OldIrql);
+    for (Entry = g_Ohf.AdapterList.Flink;
+         Entry != &g_Ohf.AdapterList;
+         Entry = Entry->Flink) {
+        if (CONTAINING_RECORD(Entry, OHF_ADAPTER, Link) == Adapter) {
+            Found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_Ohf.AdapterListLock, OldIrql);
+    return Found;
+}
 
 /* Busca un adaptador por IfIndex y/o NetLuid y devuelve una
  * referencia tomada, o NULL si no existe. Al menos uno de los dos
@@ -2321,6 +2460,14 @@ static NTSTATUS OhfIoctlInject(PVOID SystemBuffer,
     Nbl = NdisAllocateNetBufferAndNetBufferList(
         Pool, 16, 0, Context->Mdl, 0, Request.FrameLength);
     if (Nbl == NULL) {
+        goto FailResources;
+    }
+    if (NET_BUFFER_LIST_CONTEXT_DATA_SIZE(Nbl) < sizeof(Context)) {
+        /* No debería ocurrir con ContextSize=16 en el pool (C-01);
+         * si ocurriera, liberar el NBL sin tocar su contexto y
+         * dejar Context en nuestras manos para FailResources. */
+        NdisFreeNetBufferList(Nbl);
+        Nbl = NULL;
         goto FailResources;
     }
     RtlCopyMemory(NET_BUFFER_LIST_CONTEXT_DATA_START(Nbl), &Context,
@@ -2493,9 +2640,14 @@ static NTSTATUS OhfIoctlSetConsume(PVOID SystemBuffer,
             Config.UpstreamNetLuid == 0 ||
             (Config.DownstreamIfIndex == Config.UpstreamIfIndex &&
              Config.DownstreamNetLuid == Config.UpstreamNetLuid) ||
+            /* Rango sin desbordamiento (M-14): antes
+             * PortRangeStart+1023 desbordaba con Start cercano a
+             * 2^32 y se aceptaba un rango imposible Start>End. */
             Config.PortRangeStart < 1024 ||
+            Config.PortRangeStart > 65535 ||
             Config.PortRangeEnd > 65535 ||
-            Config.PortRangeEnd < Config.PortRangeStart + 1023) {
+            Config.PortRangeEnd < Config.PortRangeStart ||
+            (Config.PortRangeEnd - Config.PortRangeStart) < 1023) {
             return STATUS_INVALID_PARAMETER;
         }
 
@@ -2515,15 +2667,37 @@ static NTSTATUS OhfIoctlSetConsume(PVOID SystemBuffer,
             OhfDereferenceAdapter(Upstream);
             return STATUS_INVALID_PARAMETER;
         }
+
+        /* Retener las referencias hasta publicar (B-05): antes se
+         * soltaban aquí y la configuración se publicaba después,
+         * con una ventana en la que un adaptador podía
+         * desadjuntarse entre la validación y la publicación.
+         * Revalidar justo antes de publicar que ambos siguen en la
+         * lista global y no están en Detach; la configuración es
+         * numérica (IfIndex/NetLuid), así que un detach posterior
+         * a la publicación simplemente deja el consumo sin
+         * adaptador que case, nunca un puntero colgando. */
+        if (!OhfAdapterStillListed(Downstream) ||
+            !OhfAdapterStillListed(Upstream) ||
+            OhfAtomicRead(&Downstream->State) ==
+                OHFILTER_STATE_DETACHING ||
+            OhfAtomicRead(&Upstream->State) ==
+                OHFILTER_STATE_DETACHING) {
+            OhfDereferenceAdapter(Downstream);
+            OhfDereferenceAdapter(Upstream);
+            return STATUS_NOT_FOUND;
+        }
+
+        KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
+        RtlCopyMemory(&g_Ohf.ConsumeConfig, &Config, sizeof(Config));
+        InterlockedExchange(&g_Ohf.ConsumeEnabled, 1);
+        OhfConsumeFillStatus(Status);
+        KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
+
         OhfDereferenceAdapter(Downstream);
         OhfDereferenceAdapter(Upstream);
     }
 
-    KeAcquireSpinLock(&g_Ohf.ConsumeLock, &OldIrql);
-    RtlCopyMemory(&g_Ohf.ConsumeConfig, &Config, sizeof(Config));
-    InterlockedExchange(&g_Ohf.ConsumeEnabled, 1);
-    OhfConsumeFillStatus(Status);
-    KeReleaseSpinLock(&g_Ohf.ConsumeLock, OldIrql);
     OHF_TRACE("consumo NAT encendido (downstream IfIndex %u, "
               "upstream IfIndex %u, puertos %u-%u)\n",
               Config.DownstreamIfIndex, Config.UpstreamIfIndex,

@@ -2,10 +2,17 @@
 # una conversion CRLF en checkout Windows invalida el paquete entero
 # (paso el 2026-12-24: ohfilter.inf llego con 6392 B en vez de 6243 B
 # y Windows rechazo la firma). Forzar LF exacto y binarios intactos.
-driver/ohfilter/package/*.inf text eol=lf
-driver/ohfilter/package/*.sys binary
-driver/ohfilter/package/*.cat binary
-driver/ohfilter/package/*.cer binary
+# La ruta versionada real es driver/ohfilter/ohfilter.inf (B-13 de
+# la auditoria externa 2026-12-28: antes la regla apuntaba a
+# driver/ohfilter/package/*.inf, que no esta versionado, y el INF
+# real quedaba sin proteccion).
+driver/ohfilter/ohfilter.inf text eol=lf
+driver/**/*.sys binary
+driver/**/*.cat binary
+driver/**/*.cer binary
+# Paquetes firmados en base64: LF exacto para que el zip decodificado
+# y su SHA-256 sean los mismos en cualquier checkout.
+driver/packages/*.zip.b64 text eol=lf
 # Scripts: sin conversion, para que lo sincronizado sea lo ejecutado.
 scripts/**/*.ps1 text eol=lf
 *.ps1 text eol=lf

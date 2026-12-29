@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Compila ohfilter.sys (full, driver 0.3 con captura e inyeccion) con MSVC (cl/link) real + WDK.
+  Compila ohfilter.sys (full, driver 0.5 con captura, inyeccion y consumo NAT) con MSVC (cl/link) real + WDK.
 .DESCRIPTION
   Ruta principal desde 2026-12-24: las imagenes del cross clang/lld de la
   VM dan ERROR 487 al cargar en el MiniOS 19045 de Leo (matriz min1..min6,
@@ -73,18 +73,30 @@ $targets = @(
     # completo (full RUNNING) y los defines de biseccion se retiraron
     # del codigo al entrar en la fase de captura, asi que la variante
     # min-oid2 ya no existe como build distinto.
-    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";        Libs = $ohlibs; Defs = "" }
+    @{ Src = "driver\ohfilter\ohfilter.c";         Out = "ohfilter.sys";        Libs = $ohlibs; Defs = ""; Rc = "driver\ohfilter\ohfilter.rc" }
 )
+# Recurso de version del .sys (B-08 parcial): rc.exe viene en el
+# paquete NuGet del SDK ya descargado; el INF no se toca.
+$rcExe = Join-Path $Sdk "bin\$KV\x64\rc.exe"
 foreach ($t in $targets) {
     $obj = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($t.Out) + ".obj")
     $sys = Join-Path $OutDir $t.Out
     $pdb = [IO.Path]::ChangeExtension($sys, ".pdb")
     $src = Join-Path $Repo $t.Src
+    $resArg = ""
+    if ($t.Rc) {
+        if (-not (Test-Path $rcExe)) { throw "Falta rc.exe en $rcExe tras desempaquetar NuGet" }
+        $res = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($t.Out) + ".res")
+        $rcSrc = Join-Path $Repo $t.Rc
+        & $rcExe /nologo /I "$Sdk\Include\$KV\um" /I "$Sdk\Include\$KV\shared" /fo $res $rcSrc
+        if ($LASTEXITCODE -ne 0) { throw "rc.exe fallo: $($t.Rc) (exit $LASTEXITCODE)" }
+        $resArg = " `"$res`""
+    }
     $cmd = "call `"$vcvars`" >nul && " +
            "cl $cflags $($t.Defs) $includes /Fo:`"$obj`" `"$src`" && " +
            "link /nologo /driver /subsystem:native,10.0 /entry:GsDriverEntry " +
            "/machine:x64 /nodefaultlib /integritycheck /guard:cf /debug " +
-           "/pdb:`"$pdb`" /libpath:`"$libpath`" /out:`"$sys`" `"$obj`" $($t.Libs)"
+           "/pdb:`"$pdb`" /libpath:`"$libpath`" /out:`"$sys`" `"$obj`"$resArg $($t.Libs)"
     Write-Host "== $($t.Out) =="
     & cmd.exe /c $cmd
     if ($LASTEXITCODE -ne 0) { throw "Build fallo: $($t.Out) (exit $LASTEXITCODE)" }

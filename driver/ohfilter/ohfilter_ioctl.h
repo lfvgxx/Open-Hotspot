@@ -68,9 +68,18 @@ extern "C" {
  * upstream), para que la pila no responda RST/ICMP unreachable a
  * paquetes que no son suyos. La copia de captura se hace igual.
  * Sin configuración, o al cerrarse el último handle, pass-through
- * exacto como en 0.3 (fail-open). */
+ * exacto como en 0.3 (fail-open).
+ * 0.5 = 0.4 + correcciones de la auditoría externa 2026-12-28
+ * (Fase 1, solo driver): pool NBL de inyección con ContextSize
+ * reservado de verdad (C-01), READ_CAPTURE troceado para no copiar
+ * hasta 1 MiB con el spinlock global tomado (M-13), validación del
+ * rango de puertos de SET_CONSUME sin desbordamiento (M-14),
+ * referencias a los adaptadores retenidas hasta publicar la
+ * configuración de consumo (B-05) y cancelación del OID interno de
+ * MAC al vencer el timeout y en Detach (B-06). Sin cambios de
+ * protocolo ni de capacidades: mismo contrato v1 que 0.4. */
 #define OHFILTER_DRIVER_MAJOR       0u
-#define OHFILTER_DRIVER_MINOR       4u
+#define OHFILTER_DRIVER_MINOR       5u
 
 /* Capacidades (OHFILTER_VERSION_INFO.Features). Aditivas dentro del
  * protocolo v1: un cliente viejo ignora el campo y un driver viejo

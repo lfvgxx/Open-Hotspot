@@ -314,3 +314,61 @@ diagnóstico nuevo dirá qué petición precede a la caída.
 Verificación de esta pasada: compilación Release 0/0; NAT 104,
 DHCP/DNS/settings/clientes-RT/IPC 62 (17 nuevos), UPnP 56. Driver e
 INF intactos (INF 6.564 bytes). T014 sigue abierta.
+
+## Seguimiento 2026-12-28 noche (3): auditoría externa, Fase 1 (driver 0.5)
+
+Leo trajo una auditoría externa completa (1 crítico, 15 altos, 17
+medios, 12 bajos; informe en su poder) y autorizó corregir en el
+orden recomendado: «si sigue corrigiendo el driver en mi repo».
+Fase 1 = solo driver. Verificado cada hallazgo contra el código
+antes de corregirlo:
+
+- **C-01 (crítico) corregido**: el pool NBL de inyección se creaba
+  con `ContextSize = 0` (el comentario decía 16) pero INJECT pedía
+  16 bytes y escribía el puntero de contexto en
+  `NET_BUFFER_LIST_CONTEXT_DATA_START`, violando el contrato de
+  NDIS. En el PC de Leo la inyección funcionaba (miles de paquetes
+  sin fallos en 0.4), pero era riesgo de corrupción de memoria del
+  kernel. Ahora `ContextSize = 16`, INJECT comprueba
+  `NET_BUFFER_LIST_CONTEXT_DATA_SIZE >= sizeof(PVOID)` antes de
+  escribir y `OhfFreeInjectedNbl` solo lee el contexto si hay sitio.
+- **M-13 corregido**: `READ_CAPTURE` copiaba hasta 1 MiB con el
+  spinlock global de captura tomado. Ahora copia en lotes de
+  16 KiB soltando el lock entre lotes y re-comprobando la cola al
+  retomarlo; los registros se retiran solo al copiarlos bajo el
+  lock, así ninguno se pierde ni se duplica. Sin dormir ni ceder el
+  procesador, para no añadir latencia al drenaje del NAT.
+- **M-14 corregido**: la validación del rango de puertos de
+  `SET_CONSUME` desbordaba (`PortRangeStart + 1023` con Start
+  cercano a 2^32 aceptaba un rango imposible Start>End). Ahora se
+  valida Start/End <= 65535, End >= Start y la resta sin
+  desbordamiento.
+- **B-05 corregido**: `SET_CONSUME` soltaba las referencias a los
+  adaptadores antes de publicar la configuración. Ahora las retiene
+  hasta publicar y revalida justo antes que ambos siguen en la lista
+  global y no están en Detach.
+- **B-06 corregido**: el OID interno de MAC se abandonaba al vencer
+  el timeout y Detach esperaba el rundown sin cancelar. Ahora al
+  vencer se cancela con `NdisFCancelOidRequest` y se espera otro
+  plazo; Detach cancela antes de esperar y re-cancela en cada plazo
+  acotado de espera. No se libera el adaptador al vencer un plazo:
+  la compleción tardía lo tocaría (use-after-free) y el driver
+  podría descargarse con la compleción aún por entrar.
+- **B-08 parcial**: recurso de versión 0.5.0.0 en el `.sys`
+  (`driver/ohfilter/ohfilter.rc`, compilado con el `rc.exe` del
+  NuGet del SDK en el build MSVC). El `DriverVer` del INF **no se
+  toca**: cambiarlo invalidaría el catálogo firmado byte a byte;
+  queda para la fase de distribución con firma oficial.
+- **B-13 corregido**: `.gitattributes` protegía
+  `driver/ohfilter/package/*.inf` (no versionado) y dejaba el INF
+  real sin `eol=lf`. Ahora protege `driver/ohfilter/ohfilter.inf`,
+  binarios `driver/**/*.sys|cat|cer` y
+  `driver/packages/*.zip.b64`. Verificado con `git check-attr`; los
+  bytes del INF no se tocaron (6.564 bytes, mismo SHA-256).
+
+Versión del driver subida a 0.5 (`OHFILTER_DRIVER_MINOR`), sin
+cambios de protocolo ni capacidades. Pendiente de esta fase al
+escribir esto: build MSVC en Actions, firma del paquete 0.5 con
+rollback 0.4 y prueba en el PC de Leo. Las fases 2-4 (seguridad
+IPC/ACL/scripts, fiabilidad del servicio, medios/bajos restantes)
+siguen en el orden del informe externo. T014 sigue abierta.
