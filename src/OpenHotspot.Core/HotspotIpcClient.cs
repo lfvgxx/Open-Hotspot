@@ -251,8 +251,21 @@ public sealed class HotspotIpcClient
         timeoutCts.CancelAfter(timeout);
         CancellationToken ct = timeoutCts.Token;
 
+        // OJO (segunda regresion fase 2, 2026-12-28): sin nivel de
+        // impersonacion explicito, .NET usa TokenImpersonationLevel.None
+        // (SECURITY_ANONYMOUS) y el servidor, al impersonar al cliente
+        // para autenticarlo (A-02), solo ve un token anonimo: ni el SID
+        // propietario ni la elevacion de administrador llegan, y todo
+        // cliente -incluido el propietario elevado- era rechazado como
+        // "no propietario". Impersonation (no Delegation) permite al
+        // servicio local leer SID/sesion/elevacion del cliente; la
+        // identidad del servidor se verifica antes de enviar la
+        // peticion (VerifyServerIdentity) y la primera instancia del
+        // pipe impide que otro proceso ocupe el nombre con el servicio
+        // en marcha.
         using var pipe = new NamedPipeClientStream(
-            ".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            ".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Impersonation);
 
         try
         {

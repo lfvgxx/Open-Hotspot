@@ -7,6 +7,9 @@
 //    se autentica impersonando al cliente (SID + sesión + elevación) y
 //    cada método se autoriza con SecurityPolicy: solo el propietario
 //    registrado (OwnerSidStore), un administrador elevado o SYSTEM pueden
+//    (el cliente debe conceder TokenImpersonationLevel.Impersonation al
+//    conectar; con el None por defecto de .NET el token impersonado es
+//    anonimo y ni propietario ni administrador se reconocen)
 //    controlar el hotspot o ver la clave Wi-Fi; otro usuario interactivo
 //    solo puede hacer ping. Así el cambio rápido de usuario ya no da el
 //    control a cualquier sesión.
@@ -471,13 +474,15 @@ public sealed class HotspotIpcServer : IDisposable
         {
             _log.Warn(
                 $"IPC: no se pudo autenticar al cliente PID {clientPid} " +
-                $"({ex.GetType().Name}); se le niega todo salvo nada.");
+                $"({ex.GetType().Name}: {ex.Message}); se le niega todo.");
             return IpcCallerContext.Unknown with { ProcessId = clientPid };
         }
 
+        IReadOnlyList<string> ownerSids = OwnerSidStore.ReadOwnerSids(_log);
         IpcCallerKind kind = SecurityPolicy.ClassifyIpcCaller(
-            userSid, isSystem, isElevatedAdmin, OwnerSidStore.ReadOwnerSids(_log));
-        return new IpcCallerContext(kind, userSid, sessionId, clientPid);
+            userSid, isSystem, isElevatedAdmin, ownerSids);
+        return new IpcCallerContext(
+            kind, userSid, sessionId, clientPid, isElevatedAdmin, ownerSids);
     }
 
     private static bool IsTokenElevated(WindowsIdentity identity)
@@ -589,10 +594,20 @@ public sealed class HotspotIpcServer : IDisposable
                 if (!SecurityPolicy.AuthorizeIpcMethod(
                         method, effectiveCaller.Kind))
                 {
+                    // Diagnostico completo del rechazo (sin secretos):
+                    // SID cliente, sesion, elevacion, propietario
+                    // registrado y motivo exacto. La segunda regresion
+                    // de la fase 2 (propietario elevado rechazado) no se
+                    // pudo diagnosticar desde el log porque solo salia
+                    // el tipo de cliente.
                     _log.Warn(
                         $"IPC {method}: denegado a cliente " +
                         $"{effectiveCaller.Kind} PID {caller.ProcessId} " +
-                        $"sesión {caller.SessionId?.ToString() ?? "?"}.");
+                        $"sesión {caller.SessionId?.ToString() ?? "?"}; " +
+                        SecurityPolicy.DescribeIpcDenial(
+                            effectiveCaller.Kind, caller.UserSid,
+                            caller.IsElevatedAdministrator,
+                            caller.OwnerSids) + ".");
                     return ErrorResponse(id, "AccessDenied",
                         "Tu sesión no es la propietaria de Open Hotspot en " +
                         "este PC, así que no puede controlar el hotspot ni " +

@@ -44,7 +44,9 @@ public sealed record IpcCallerContext(
     IpcCallerKind Kind,
     string? UserSid,
     int? SessionId,
-    int ProcessId)
+    int ProcessId,
+    bool IsElevatedAdministrator = false,
+    IReadOnlyList<string>? OwnerSids = null)
 {
     public static readonly IpcCallerContext Unknown =
         new(IpcCallerKind.Unknown, null, null, -1);
@@ -82,6 +84,9 @@ public static class SecurityPolicy
     /// los SID propietarios registrados (archivo owner-sid.txt del
     /// instalador y/o ACE de usuario concreto en settings.json).
     /// </summary>
+    /// <summary>SID de ANONYMOUS LOGON: token sin identidad del cliente.</summary>
+    public const string AnonymousLogonSid = "S-1-5-7";
+
     public static IpcCallerKind ClassifyIpcCaller(
         string? userSid,
         bool isSystem,
@@ -90,16 +95,80 @@ public static class SecurityPolicy
     {
         if (isSystem)
             return IpcCallerKind.System;
-        if (string.IsNullOrWhiteSpace(userSid))
+        string? sid = userSid?.Trim();
+        // Sin SID, o token anonimo (cliente que conecto sin conceder
+        // impersonacion: el servidor no puede saber quien es), no hay
+        // autenticacion posible. Falla cerrado, ni ping.
+        if (string.IsNullOrWhiteSpace(sid)
+            || string.Equals(sid, AnonymousLogonSid,
+                StringComparison.OrdinalIgnoreCase))
+        {
             return IpcCallerKind.Unknown;
-        if (isElevatedAdministrator)
-            return IpcCallerKind.Administrator;
+        }
+        // Propietario antes que administrador: el propietario elevado
+        // sigue siendo el propietario (mismos permisos, log mas claro).
         foreach (string owner in ownerSids)
         {
-            if (string.Equals(owner, userSid, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(owner.Trim(), sid,
+                    StringComparison.OrdinalIgnoreCase))
                 return IpcCallerKind.Owner;
         }
+        if (isElevatedAdministrator)
+            return IpcCallerKind.Administrator;
         return IpcCallerKind.OtherInteractive;
+    }
+
+    /// <summary>
+    /// Parsea las lineas de owner-sid.txt: tolera BOM, CRLF, espacios y
+    /// lineas vacias o invalidas, y deduplica sin importar mayusculas.
+    /// Solo cuentas de usuario concretas (IsPreservableUserSid).
+    /// </summary>
+    public static IReadOnlyList<string> ParseOwnerSids(
+        IEnumerable<string> lines)
+    {
+        var sids = new List<string>();
+        foreach (string line in lines)
+        {
+            string sid = line.Trim(' ', '\t', '\r', '\n', '\uFEFF');
+            if (IsPreservableUserSid(sid)
+                && !sids.Contains(sid, StringComparer.OrdinalIgnoreCase))
+            {
+                sids.Add(sid);
+            }
+        }
+        return sids;
+    }
+
+    /// <summary>
+    /// Motivo exacto de un rechazo IPC, para el log diagnostico del
+    /// servidor (sin secretos: solo SIDs y banderas de autenticacion).
+    /// </summary>
+    public static string DescribeIpcDenial(
+        IpcCallerKind kind, string? userSid, bool isElevatedAdministrator,
+        IReadOnlyList<string>? ownerSids)
+    {
+        string owners = ownerSids is { Count: > 0 }
+            ? string.Join(", ", ownerSids)
+            : "(ninguno registrado)";
+        string sid = string.IsNullOrWhiteSpace(userSid)
+            ? "(sin SID)" : userSid.Trim();
+        string motivo = kind switch
+        {
+            IpcCallerKind.Unknown when string.Equals(
+                sid, AnonymousLogonSid, StringComparison.OrdinalIgnoreCase) =>
+                "cliente anonimo: el pipe no concedio impersonacion " +
+                "(app/ohctl antiguos sin TokenImpersonationLevel." +
+                "Impersonation); actualiza app/ohctl",
+            IpcCallerKind.Unknown =>
+                "sin SID autenticable del cliente",
+            IpcCallerKind.OtherInteractive =>
+                "el SID cliente no coincide con el propietario " +
+                "registrado ni es administrador elevado",
+            _ => "metodo no autorizado para este tipo de cliente",
+        };
+        return $"motivo: {motivo}; SID cliente {sid}; administrador " +
+            $"elevado: {(isElevatedAdministrator ? "si" : "no")}; " +
+            $"propietario(s) registrado(s): {owners}";
     }
 
     /// <summary>

@@ -519,3 +519,47 @@ Verificacion: solucion Release 0 errores, 0 avisos; tests NAT 104,
 DHCP/DNS/etc 77 (3 nuevos del escaneo P/Invoke), UPnP 56. Driver e
 INF intactos. Pendiente: reinstalar servicio en el PC de Leo y
 confirmar IPC (start/status/clients y app/ohctl sin administrador).
+
+### Segunda regresion de la fase 2 y correccion (2026-12-28, noche)
+
+Corregido el IPC muerto, el pipe respondia pero `ohctl start/status/
+clients` devolvian "Tu sesion no es la propietaria..." incluso en
+consola de administrador con el mismo usuario que instalo, con
+`owner-sid.txt` registrando su SID (S-1-5-21-...-1001, ASCII).
+
+Causa: el cliente IPC creaba el `NamedPipeClientStream` sin nivel de
+impersonacion. El valor por defecto de .NET es
+`TokenImpersonationLevel.None` (SECURITY_ANONYMOUS), asi que al
+impersonar al cliente para autenticarlo (A-02) el servidor solo veia
+un token anonimo: ni el SID propietario ni la elevacion de
+administrador llegaban, la clasificacion nunca era Owner ni
+Administrator, y hasta la reclamacion de propietario fallaba (el SID
+anonimo no es cuenta preservable). El instalador, el formato de
+`owner-sid.txt` (ASCII, parseo con Trim) y el orden de comprobaciones
+de `SecurityPolicy` eran correctos; el fallo era de transporte de
+identidad, no de politica.
+
+Correccion:
+- Cliente: `TokenImpersonationLevel.Impersonation` al conectar (no
+  Delegation; el servidor se sigue verificando por PID antes de
+  enviar la peticion y la primera instancia impide ocupar el nombre
+  con el servicio en marcha).
+- `ClassifyIpcCaller`: propietario antes que administrador (el
+  propietario elevado es Owner), SID anonimo S-1-5-7 = Unknown
+  (falla cerrado, ni ping: clientes antiguos sin impersonacion no
+  pasan), comparacion con Trim.
+- `ParseOwnerSids` puro: tolera BOM/CRLF/espacios/duplicados en
+  `owner-sid.txt`; lo usa `OwnerSidStore`.
+- Logging diagnostico en cada rechazo IPC: tipo, PID, sesion, SID
+  cliente, administrador elevado si/no, propietario(s) registrado(s)
+  y motivo exacto (`DescribeIpcDenial`), sin secretos.
+- Tests: propietario elevado/no elevado pasa, administrador elevado
+  no propietario pasa, otro usuario solo ping, token anonimo falla
+  cerrado, parseo owner-sid con BOM/CRLF/espacios, motivo de rechazo,
+  y escaneo de fuentes que exige `TokenImpersonationLevel.
+  Impersonation` en el cliente IPC.
+
+Verificacion: solucion Release 0 errores, 0 avisos; tests NAT 104,
+DHCP/DNS/etc 85 (8 nuevos), UPnP 56. Driver e INF intactos.
+Pendiente: reinstalar servicio en el PC de Leo y confirmar
+start/status/clients como administrador y sin administrador.

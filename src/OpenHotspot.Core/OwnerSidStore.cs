@@ -28,15 +28,11 @@ internal static class OwnerSidStore
         {
             if (File.Exists(AppPaths.OwnerSidPath))
             {
-                foreach (string line in File.ReadLines(AppPaths.OwnerSidPath))
-                {
-                    string sid = line.Trim();
-                    if (SecurityPolicy.IsPreservableUserSid(sid)
-                        && !sids.Contains(sid, StringComparer.OrdinalIgnoreCase))
-                    {
-                        sids.Add(sid);
-                    }
-                }
+                // ParseOwnerSids tolera BOM/CRLF/espacios: el instalador
+                // escribe ASCII, pero un archivo tocado a mano no debe
+                // dejar al propietario fuera por formato.
+                sids.AddRange(SecurityPolicy.ParseOwnerSids(
+                    File.ReadLines(AppPaths.OwnerSidPath)));
             }
         }
         catch (Exception ex) when (

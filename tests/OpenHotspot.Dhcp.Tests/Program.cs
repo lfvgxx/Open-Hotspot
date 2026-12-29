@@ -789,6 +789,64 @@ const string Other = "AA:BB:CC:DD:EE:FF";
             "S-1-5-21-1-2-3-1002", false, true,
             Array.Empty<string>()) == IpcCallerKind.Administrator,
         "IPC auth: clasificacion propietario/otro/desconocido/admin");
+    // Segunda regresion fase 2: propietario elevado rechazado porque el
+    // cliente conectaba sin nivel de impersonacion (token anonimo).
+    string ownerSid = "S-1-5-21-499848717-2311127186-3261802251-1001";
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            ownerSid, false, true, new[] { ownerSid })
+            == IpcCallerKind.Owner
+        && SecurityPolicy.AuthorizeIpcMethod("start",
+            SecurityPolicy.ClassifyIpcCaller(
+                ownerSid, false, true, new[] { ownerSid })),
+        "IPC auth: propietario elevado pasa como propietario");
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            ownerSid, false, false, new[] { ownerSid })
+            == IpcCallerKind.Owner
+        && SecurityPolicy.AuthorizeIpcMethod("status",
+            IpcCallerKind.Owner),
+        "IPC auth: propietario no elevado pasa");
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            "S-1-5-21-1-2-3-1002", false, true, new[] { ownerSid })
+            == IpcCallerKind.Administrator
+        && SecurityPolicy.AuthorizeIpcMethod("start",
+            IpcCallerKind.Administrator),
+        "IPC auth: administrador elevado no propietario pasa");
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            "S-1-5-21-1-2-3-1002", false, false, new[] { ownerSid })
+            == IpcCallerKind.OtherInteractive
+        && !SecurityPolicy.AuthorizeIpcMethod("status",
+            IpcCallerKind.OtherInteractive)
+        && SecurityPolicy.AuthorizeIpcMethod("ping",
+            IpcCallerKind.OtherInteractive),
+        "IPC auth: otro usuario solo ping");
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            SecurityPolicy.AnonymousLogonSid, false, false,
+            new[] { ownerSid }) == IpcCallerKind.Unknown
+        && !SecurityPolicy.AuthorizeIpcMethod("ping",
+            IpcCallerKind.Unknown),
+        "IPC auth: token anonimo (sin impersonacion) falla cerrado");
+    IReadOnlyList<string> parsedOwners = SecurityPolicy.ParseOwnerSids(
+        new[]
+        {
+            "\uFEFF  " + ownerSid + " \r",
+            "",
+            "no-es-un-sid",
+            ownerSid.ToLowerInvariant(),
+            "\tS-1-5-21-1-2-3-1002\t",
+            "S-1-1-0",
+        });
+    Check(parsedOwners.Count == 2
+        && parsedOwners[0] == ownerSid
+        && SecurityPolicy.ClassifyIpcCaller(
+            ownerSid, false, false, parsedOwners) == IpcCallerKind.Owner,
+        "IPC auth: owner-sid con BOM/CRLF/espacios/duplicados se parsea");
+    string denial = SecurityPolicy.DescribeIpcDenial(
+        IpcCallerKind.OtherInteractive, "S-1-5-21-1-2-3-1002", false,
+        new[] { ownerSid });
+    Check(denial.Contains("S-1-5-21-1-2-3-1002")
+        && denial.Contains(ownerSid)
+        && denial.Contains("administrador elevado: no"),
+        "IPC auth: el motivo de rechazo lleva SID cliente y propietario");
     Check(SecurityPolicy.IsPreservableUserSid("S-1-5-21-1-2-3-1001")
         && !SecurityPolicy.IsPreservableUserSid("S-1-1-0")
         && !SecurityPolicy.IsPreservableUserSid("S-1-5-11")
@@ -931,6 +989,14 @@ const string Other = "AA:BB:CC:DD:EE:FF";
             "P/Invoke: ningun Unicode+ExactSpelling sin EntryPoint W"
             + (offenders.Count > 0
                 ? " -> " + string.Join("; ", offenders) : ""));
+        // Segunda regresion fase 2: el cliente IPC conectaba sin nivel
+        // de impersonacion (None por defecto en .NET = token anonimo) y
+        // el servidor no reconocia ni al propietario elevado.
+        string ipcClientSource = File.ReadAllText(Path.Combine(
+            repoRoot, "src", "OpenHotspot.Core", "HotspotIpcClient.cs"));
+        Check(ipcClientSource.Contains(
+                "TokenImpersonationLevel.Impersonation"),
+            "IPC: el cliente concede impersonacion para autenticarse");
     }
 }
 
