@@ -18,7 +18,10 @@
 //    código estable, sin tumbar la conexión ni el servidor.
 //  - Logs sin secretos: se registra método, duración y código de error,
 //    NUNCA parámetros ni resultados (getSettings/saveSettings llevan la
-//    clave Wi-Fi).
+//    clave Wi-Fi). El éxito solo se registra en métodos que cambian
+//    estado (IpcProtocol.ShouldLogSuccess) y no hay líneas de
+//    conectado/desconectado: el refresco de la app cada 1 s generaba
+//    8-12 líneas IPC por segundo que tapaban el log (2026-12-28).
 //  - Concurrencia: varias conexiones a la vez (status responde mientras un
 //    start tarda en otra conexión); el motor serializa start/stop.
 
@@ -223,7 +226,9 @@ public sealed class HotspotIpcServer : IDisposable
     {
         int clientPid = TryGetClientProcessId(pipe);
         var reader = new BoundedLineReader(pipe);
-        _log.Info($"IPC: cliente conectado (PID {clientPid}).");
+        // Sin línea de conectado/desconectado: una conexión por llamada
+        // y refresco de la app cada 1 s = ruido que tapa el log. El PID
+        // sigue saliendo en los avisos/errores de esta conexión.
         try
         {
             while (pipe.IsConnected && !shutdownToken.IsCancellationRequested)
@@ -285,7 +290,6 @@ public sealed class HotspotIpcServer : IDisposable
         finally
         {
             pipe.Dispose();
-            _log.Info($"IPC: cliente desconectado (PID {clientPid}).");
         }
     }
 
@@ -377,7 +381,11 @@ public sealed class HotspotIpcServer : IDisposable
                         "La respuesta es demasiado grande para el protocolo IPC.");
                 }
 
-                _log.Info($"IPC {method}: ok en {stopwatch.ElapsedMilliseconds} ms.");
+                if (IpcProtocol.ShouldLogSuccess(method))
+                {
+                    _log.Info(
+                        $"IPC {method}: ok en {stopwatch.ElapsedMilliseconds} ms.");
+                }
                 return json;
             }
         }

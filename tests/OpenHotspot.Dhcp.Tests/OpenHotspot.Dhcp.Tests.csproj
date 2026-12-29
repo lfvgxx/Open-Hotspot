@@ -38,6 +38,7 @@
     <Compile Include="..\..\src\OpenHotspot.Core\DnsServer.cs" Link="DnsServer.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\ClientTracker.cs" Link="ClientTracker.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\ClientHistoryStore.cs" Link="ClientHistoryStore.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\IpcProtocol.cs" Link="IpcProtocol.cs" />
   </ItemGroup>
 
 </Project>

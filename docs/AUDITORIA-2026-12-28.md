@@ -249,3 +249,68 @@ justificadas y logging que ate la próxima caída:
 Verificación de esta pasada: compilación Release 0/0; NAT 104,
 DHCP/DNS/settings/clientes-RT 45, UPnP 56. Driver e INF intactos.
 T014 sigue abierta (validación en la laptop de casa por cable).
+
+## Seguimiento 2026-12-28 noche (2): ¿es el servidor DHCP?
+
+Corrección de Leo: el teléfono que da tethering USB **no** es el
+mismo que se conecta al hotspot. Las secciones anteriores que hablan
+de «bucle cliente=fuente» quedan superadas en ese punto.
+
+Con la versión 06980b4 el ciclo siguió: en reposo caída a los 2:14
+(timeout UDP ya en 300 s), y con tráfico activo renovaciones DHCP a
+las 21:59:31 y 21:59:59 sin desasociación y reasociación a las
+22:00:49. Leo sospechó del DHCP. Revisión con evidencia de código:
+
+- **Contenido del ACK/OFFER**: opciones exactas 53, 54, 51
+  (86400 s), 58 (43200), 59 (75600), 1, 3, 6, 15 (`home.arpa`) y
+  28, con yiaddr/siaddr correctos. Sin 114/160 (captive portal),
+  sin 252 (WPAD), sin 42 (NTP), sin 26 (MTU) ni 43: nada que haga
+  creer a Android que hay portal o proxy. Comparado con RFC
+  2131/2132 y con lo que entrega ICS, no falta ni sobra nada que
+  explique un reaprovisionamiento. Test nuevo que fija el conjunto
+  exacto de opciones y valores, pidiendo el cliente también
+  26/42/114/160/252 en su lista 55.
+- **Destino del ACK**: el log decía broadcast con flag cliente
+  «no». En código eso solo pasa si el REQUEST viene con ciaddr=0
+  (init-reboot/selecting): un cliente sin IP no recibe unicast de
+  forma fiable y RFC 2131 contempla broadcast ahí. Con ciaddr
+  presente y sin flag (RENEW) el ACK ya va unicast a ciaddr
+  (test existente). Conclusión incómoda pero útil: las
+  «renovaciones» de las 21:59:31/21:59:59 eran, por el destino
+  broadcast, REQUEST con ciaddr=0 — el teléfono ya creía no tener
+  IP antes de pedir. El servidor respondió al instante con la
+  misma IP; el reaprovisionamiento lo inicia el cliente.
+- **Validación de internet**: DNS sin errores ni SERVFAIL en la
+  sesión de Leo, hosts estáticos solo `gateway/hotspot.home.arpa`,
+  blocklist a 0 dominios, NAT sin captura perdida ni inyección
+  fallida. Nada nuestro responde mal a
+  `connectivitycheck.gstatic.com/generate_204` por DNS. Blindaje
+  añadido: las sondas de conectividad (Android/Apple/Windows)
+  quedan exentas de la blocklist para que una lista futura no las
+  NXDOMAINee y Android marque «sin internet» (test nuevo).
+- **Logging diagnóstico DHCP**: cada mensaje entrante se registra
+  con estado clasificado (DISCOVER / REQUEST selecting /
+  init-reboot / renew / rebind / DECLINE / RELEASE / INFORM),
+  ciaddr, IP pedida, servidor elegido, giaddr, flag broadcast,
+  xid, secs, lease pedido y lista 55. La próxima caída se ata a la
+  petición exacta: si antes de caer hay init-reboot repetidos, el
+  cliente pierde su configuración; si hay RELEASE, se va él; si no
+  hay nada y deja de responder ARP, es radio/AP.
+- **Ruido IPC**: fuera las líneas conectado/desconectado y el
+  «ok» de lecturas rutinarias (status/clients/leases/dnsStats/
+  ping…); quedan errores siempre y éxito solo en métodos que
+  cambian estado (`IpcProtocol.ShouldLogSuccess`, test nuevo).
+
+Veredicto: **no se encontró causa en nuestro DHCP**; el ACK es
+correcto y el cliente inicia el reaprovisionamiento. Quedan como
+sospechosas la suspensión/validación del Samsung cliente y el AP
+Wi-Fi Direct legacy de Windows expulsando o perdiendo al cliente.
+La prueba que lo separa en el PC de Leo: mismo teléfono, mismo
+reposo y misma actividad, en modo ICS (hotspot Windows) frente a
+red propia; y Xbox sola en reposo en red propia. Si en ICS también
+cae, es teléfono/AP de Windows; si solo cae en red propia, el log
+diagnóstico nuevo dirá qué petición precede a la caída.
+
+Verificación de esta pasada: compilación Release 0/0; NAT 104,
+DHCP/DNS/settings/clientes-RT/IPC 62 (17 nuevos), UPnP 56. Driver e
+INF intactos (INF 6.564 bytes). T014 sigue abierta.

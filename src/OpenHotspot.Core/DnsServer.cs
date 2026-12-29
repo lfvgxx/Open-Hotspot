@@ -1055,8 +1055,14 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
             return BuildStaticResponse(query, staticAddresses, udpLimit);
         }
 
-        // 2) Bloqueo por lista/memoria (dominio y subdominios).
+        // 2) Bloqueo por lista/memoria (dominio y subdominios). Las
+        // sondas de validación de conectividad nunca se bloquean: si
+        // una lista futura trajera connectivitycheck.gstatic.com, el
+        // NXDOMAIN haría que Android marcara la red «sin internet» y
+        // reaprovisionara en ciclo aunque todo lo demás funcionara.
+        // No son dominios de publicidad; son el generate_204 del SO.
         if (_blockingEnabled
+            && !IsConnectivityProbeDomain(query.Name)
             && (_fileBlocklist.IsBlocked(query.Name)
                 || _extraBlocked.IsBlocked(query.Name)))
         {
@@ -1773,6 +1779,21 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
             return window.Count <= _maxQueriesPerSecondPerClient;
         }
     }
+
+    /// <summary>
+    /// Dominios de sonda de conectividad de los SO clientes
+    /// (generate_204 de Android, captive de Apple, NCSI de Windows).
+    /// Exentos de la blocklist: bloquearlos no quita publicidad, solo
+    /// hace que el cliente declare la red sin internet. El nombre ya
+    /// viene en minúsculas del parser.
+    /// </summary>
+    internal static bool IsConnectivityProbeDomain(string name) =>
+        name is "connectivitycheck.gstatic.com"
+            or "connectivitycheck.android.com"
+            or "clients3.google.com"
+            or "captive.apple.com"
+            or "www.msftconnecttest.com"
+            or "www.msftncsi.com";
 
     private void LogBlockedThrottled(ParsedQuery query, IPEndPoint client)
     {

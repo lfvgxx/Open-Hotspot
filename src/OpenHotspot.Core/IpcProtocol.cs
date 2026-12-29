@@ -108,6 +108,27 @@ public static class IpcProtocol
         "reloadDnsBlocklist", "natStats", "upnpStats", "setUpnpEnabled",
     };
 
+    /// <summary>
+    /// Métodos que cambian estado. Solo estos dejan línea de éxito en
+    /// el log del servicio: la app refresca status/clients/leases/
+    /// dnsStats cada 1 s y registrar cada lectura rutinaria (más
+    /// conectado/desconectado por conexión) tapaba el log entero
+    /// (2026-12-28: 8-12 líneas IPC por segundo escondían la caída
+    /// del teléfono). Los errores se registran siempre, sean del
+    /// método que sean.
+    /// </summary>
+    public static readonly IReadOnlySet<string> StateChangingMethods =
+        new HashSet<string>
+        {
+            "saveSettings", "start", "stop", "renameClient",
+            "reserveClient", "unreserveClient", "reloadDnsBlocklist",
+            "setUpnpEnabled",
+        };
+
+    /// <summary>True si el éxito de este método merece línea en el log.</summary>
+    public static bool ShouldLogSuccess(string method) =>
+        StateChangingMethods.Contains(method);
+
     /// <summary>Opciones JSON compartidas por servidor y cliente.</summary>
     public static JsonSerializerOptions JsonOptions { get; } = CreateJsonOptions();
 

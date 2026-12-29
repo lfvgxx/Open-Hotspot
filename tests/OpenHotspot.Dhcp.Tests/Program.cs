@@ -50,7 +50,10 @@ static byte[] ClientPacket(
     string? requestedIp = null,
     string? serverId = null,
     string? ciaddr = null,
-    uint xid = 0x12345678)
+    uint xid = 0x12345678,
+    byte[]? parameterRequestList = null,
+    string? vendorClass = null,
+    uint? requestedLeaseSeconds = null)
 {
     var packet = new List<byte> { 1, 1, 6, 0 };
     packet.AddRange(BitConverter.GetBytes(xid).Reverse()); // xid BE
@@ -81,6 +84,12 @@ static byte[] ClientPacket(
         Option(50, IPAddress.Parse(requestedIp).GetAddressBytes());
     if (serverId is not null)
         Option(54, IPAddress.Parse(serverId).GetAddressBytes());
+    if (requestedLeaseSeconds is { } lease)
+        Option(51, BitConverter.GetBytes(lease).Reverse().ToArray());
+    if (parameterRequestList is not null)
+        Option(55, parameterRequestList);
+    if (vendorClass is not null)
+        Option(60, System.Text.Encoding.ASCII.GetBytes(vendorClass));
     Option(12, "Samsung-Galaxy-S21-Ultra-5G"u8.ToArray());
     packet.Add(255);
     return packet.ToArray();
@@ -585,6 +594,167 @@ const string Other = "AA:BB:CC:DD:EE:FF";
     tracker.NoteDisconnected(mac, "DHCP Released", log);
     Check(!tracker.Snapshot(hotspotActive: true)[0].IsConnected,
         "Clientes RT: RELEASE desconecta al instante, sin ventana");
+}
+
+// ---------- reaprovisionamiento Samsung 2026-12-28 ----------
+// Contenido exacto del ACK, clasificacion de REQUEST y sondas DNS.
+{
+    static uint U32(byte[] bytes) =>
+        ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16)
+        | ((uint)bytes[2] << 8) | bytes[3];
+
+    // ACK init-reboot estilo Android: ciaddr=0, opcion 50, flag
+    // broadcast=no, PRL pidiendo tambien 26/42/114/160/252.
+    using DhcpServer server = NewServer();
+    server.TryHandlePacket(
+        ClientPacket(3, Phone, broadcastFlag: false,
+            requestedIp: "192.168.138.100",
+            parameterRequestList: new byte[]
+                { 1, 3, 6, 15, 26, 28, 42, 43, 51, 58, 59, 114, 160, 252 },
+            vendorClass: "android-dhcp-15"),
+        null, 0, out DhcpServer.DhcpOutboundPacket? ack);
+    Check(ack is not null && TypeOf(ack.Data) == 5,
+        "Samsung: REQUEST init-reboot -> ACK");
+    Dictionary<int, byte[]> options = OptionsOf(ack!.Data);
+    Check(options.Keys.Order().SequenceEqual(
+            new[] { 1, 3, 6, 15, 28, 51, 53, 54, 58, 59 }),
+        "ACK: opciones exactas 1/3/6/15/28/51/53/54/58/59, nada mas");
+    Check(!options.ContainsKey(114) && !options.ContainsKey(160)
+        && !options.ContainsKey(252) && !options.ContainsKey(42)
+        && !options.ContainsKey(26) && !options.ContainsKey(43),
+        "ACK: sin captive portal (114/160), WPAD (252), NTP ni MTU inventados");
+    Check(U32(options[51]) == 86400 && U32(options[58]) == 43200
+        && U32(options[59]) == 75600,
+        "ACK: lease 24 h, T1 12 h, T2 21 h (no ~2 min)");
+    Check(new IPAddress(options[1]).ToString() == "255.255.255.0"
+        && new IPAddress(options[3]).ToString() == "192.168.138.1"
+        && new IPAddress(options[6]).ToString() == "192.168.138.1"
+        && new IPAddress(options[28]).ToString() == "192.168.138.255"
+        && new IPAddress(options[54]).ToString() == "192.168.138.1"
+        && System.Text.Encoding.ASCII.GetString(options[15]) == "home.arpa",
+        "ACK: mascara/gateway/DNS/broadcast/servidor/dominio correctos");
+    Check(YiaddrOf(ack.Data) == "192.168.138.100"
+        && new IPAddress(ack.Data.AsSpan(20, 4)).ToString()
+            == "192.168.138.1"
+        && ack.Destination.Address.Equals(IPAddress.Broadcast),
+        "ACK init-reboot: yiaddr .100, siaddr gateway, destino broadcast");
+    Check(ack.Data[10] == 0 && ack.Data[11] == 0,
+        "ACK init-reboot: flag broadcast ecoado en no, como pidio el cliente");
+
+    // Clasificacion: el log debe distinguir renew de init-reboot.
+    DhcpClientPacketParser.TryParse(
+        ClientPacket(3, Phone, broadcastFlag: false,
+            requestedIp: "192.168.138.100",
+            parameterRequestList: new byte[] { 1, 3, 6, 51 },
+            vendorClass: "android-dhcp-15"),
+        out DhcpClientPacket? initReboot);
+    Check(initReboot is not null
+        && DhcpServer.ClassifyInboundState(initReboot)
+            == "REQUEST init-reboot",
+        "Diagnostico: ciaddr=0 + opcion 50 = init-reboot, no renovacion");
+    string line = DhcpServer.DescribeInboundPacket(initReboot!);
+    Check(line.Contains("ciaddr -") && line.Contains("IP pedida 192.168.138.100")
+        && line.Contains("flag broadcast no")
+        && line.Contains("opciones pedidas (55): 1,3,6,51")
+        && line.Contains("android-dhcp-15"),
+        "Diagnostico: la linea lleva ciaddr/IP pedida/flag/PRL/vendor");
+
+    DhcpClientPacketParser.TryParse(
+        ClientPacket(3, Phone, broadcastFlag: false,
+            ciaddr: "192.168.138.100"),
+        out DhcpClientPacket? renew);
+    Check(renew is not null
+        && DhcpServer.ClassifyInboundState(renew) == "REQUEST renew",
+        "Diagnostico: ciaddr sin flag = renew (ACK unicast)");
+    DhcpClientPacketParser.TryParse(
+        ClientPacket(3, Phone, broadcastFlag: true,
+            ciaddr: "192.168.138.100"),
+        out DhcpClientPacket? rebind);
+    Check(rebind is not null
+        && DhcpServer.ClassifyInboundState(rebind) == "REQUEST rebind",
+        "Diagnostico: ciaddr con flag broadcast = rebind");
+    DhcpClientPacketParser.TryParse(
+        ClientPacket(3, Phone, requestedIp: "192.168.138.100",
+            serverId: "192.168.138.1"),
+        out DhcpClientPacket? selecting);
+    Check(selecting is not null
+        && DhcpServer.ClassifyInboundState(selecting)
+            == "REQUEST selecting",
+        "Diagnostico: opcion 54 = selecting");
+}
+
+// IPC: el exito rutinario no se registra; el que cambia estado, si.
+{
+    Check(!IpcProtocol.ShouldLogSuccess("status")
+        && !IpcProtocol.ShouldLogSuccess("clients")
+        && !IpcProtocol.ShouldLogSuccess("leases")
+        && !IpcProtocol.ShouldLogSuccess("dnsStats")
+        && !IpcProtocol.ShouldLogSuccess("ping"),
+        "IPC: lecturas rutinarias sin linea de exito en el log");
+    Check(IpcProtocol.ShouldLogSuccess("start")
+        && IpcProtocol.ShouldLogSuccess("stop")
+        && IpcProtocol.ShouldLogSuccess("saveSettings")
+        && IpcProtocol.ShouldLogSuccess("setUpnpEnabled"),
+        "IPC: operaciones que cambian estado si se registran");
+}
+
+// DNS: la sonda de Android nunca cae en la blocklist; el resto, si.
+{
+    static byte[] Query(ushort id, string name)
+    {
+        var packet = new List<byte>
+        {
+            (byte)(id >> 8), (byte)id, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+        };
+        foreach (string label in name.Split('.'))
+        {
+            packet.Add((byte)label.Length);
+            packet.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+        }
+        packet.Add(0);
+        packet.AddRange(new byte[] { 0, 1, 0, 1 });
+        return packet.ToArray();
+    }
+
+    int upstreamQueries = 0;
+    using DnsServer server = new(new DnsServerOptions
+    {
+        ListenAddress = IPAddress.Parse("192.168.138.1"),
+        ListenPort = 0,
+        EnableTcp = false,
+        BlockingEnabled = true,
+        BlockedDomains = new[]
+            { "gstatic.com", "ejemplo-bloqueado.test" },
+        Upstreams = new[] { new IPEndPoint(IPAddress.Parse("10.9.0.1"), 53) },
+        UpstreamQueryOverride = (upstream, forwarded, _, _) =>
+        {
+            Interlocked.Increment(ref upstreamQueries);
+            var response = new List<byte>(forwarded);
+            response[2] = 0x81; response[3] = 0x80;
+            response[6] = 0; response[7] = 1;
+            response.AddRange(new byte[]
+                { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 9 });
+            return Task.FromResult<byte[]?>(response.ToArray());
+        },
+    });
+
+    byte[]? probe = await server.HandleQueryForTestsAsync(
+        Query(0x7777, "connectivitycheck.gstatic.com"),
+        IPAddress.Parse("192.168.138.100"));
+    Check(probe is not null && (probe[3] & 0x0F) == 0
+        && upstreamQueries == 1,
+        "DNS: connectivitycheck.gstatic.com se reenvia aunque gstatic este en la lista");
+
+    byte[]? blocked = await server.HandleQueryForTestsAsync(
+        Query(0x7778, "ejemplo-bloqueado.test"),
+        IPAddress.Parse("192.168.138.100"));
+    Check(blocked is not null && (blocked[3] & 0x0F) == 3
+        && upstreamQueries == 1,
+        "DNS: el resto de la blocklist sigue bloqueando (NXDOMAIN)");
+    Check(DnsServer.IsConnectivityProbeDomain("captive.apple.com")
+        && DnsServer.IsConnectivityProbeDomain("www.msftconnecttest.com")
+        && !DnsServer.IsConnectivityProbeDomain("ejemplo.test"),
+        "DNS: sondas Apple/Windows tambien exentas, resto no");
 }
 
 Console.WriteLine();

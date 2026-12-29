@@ -15,10 +15,17 @@
 //     rebind), RELEASE, DECLINE (cuarentena de la IP), INFORM.
 //   - Opciones enviadas: 1 máscara, 3 gateway, 6 DNS, 15 dominio,
 //     28 broadcast de subred, 51 lease, 53 tipo, 54 servidor, 58 T1,
-//     59 T2 y 56 mensaje en el NAK. Leídas: 12 hostname, 43 vendor
-//     specific (solo se registra su tamaño), 50 IP pedida, 51 lease
-//     pedido (se respeta con tope), 53, 54, 55 y 60 vendor class
-//     (se registra junto a la concesión).
+//     59 T2 y 56 mensaje en el NAK. Nunca 114 (captive portal), 160,
+//     252 (WPAD), 42 (NTP) ni 26 (MTU): no hay portal ni proxy que
+//     anunciar y la MTU por defecto del enlace es la correcta;
+//     inventarlas solo puede hacer creer a Android que hay portal.
+//     Leídas: 12 hostname, 43 vendor specific (solo se registra su
+//     tamaño), 50 IP pedida, 51 lease pedido (se respeta con tope),
+//     53, 54, 55 y 60 vendor class. Cada mensaje entrante se registra
+//     con tipo/estado, ciaddr, IP pedida, flag broadcast, xid, secs y
+//     lista 55 (diagnóstico del ciclo de reaprovisionamiento Samsung
+//     del 2026-12-28: sin eso no se distingue un RENEW unicast de un
+//     init-reboot con ciaddr=0, y la diferencia es la pista).
 //   - Sin relay: giaddr ≠ 0 se ignora (con aviso limitado en el log).
 //   - Identidad del cliente = MAC (chaddr), como el resto del
 //     historial; la opción 61 client identifier se ignora.
@@ -928,6 +935,14 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 if (!CheckMacRateLimitLocked(client.MacAddress, now))
                     return false;
 
+                // Diagnóstico: cada mensaje entrante con su estado
+                // exacto. Un REQUEST con ciaddr y sin opción 50/54 es
+                // un RENEW (ACK unicast); con ciaddr=0 y opción 50 es
+                // init-reboot/selecting (ACK broadcast), es decir el
+                // cliente cree que no tiene IP. Confundirlos en el log
+                // («renovación» a secas) tapó esa pista el 2026-12-28.
+                _log.Info(DescribeInboundPacket(client));
+
                 if (CleanupLocked(now, pendingEvents))
                     SaveLocked();
 
@@ -1653,6 +1668,58 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
             ? $", salida fijada a interfaz {index}"
             : ", salida sin fijar interfaz";
 
+    /// <summary>
+    /// Estado DHCP del mensaje según RFC 2131 §4.3.2/§4.4: para un
+    /// REQUEST distingue selecting (opción 54), init-reboot (opción 50
+    /// sin 54 y ciaddr=0: el cliente cree que no tiene IP), renew
+    /// (ciaddr, sin 50/54, sin flag broadcast: unicast al servidor) y
+    /// rebind (ciaddr con flag broadcast). Es la distinción que decide
+    /// si un «renueva cada 30 s» es el cliente reaprovisionándose o
+    /// una renovación normal.
+    /// </summary>
+    internal static string ClassifyInboundState(DhcpClientPacket client) =>
+        client.MessageType switch
+        {
+            DhcpMessageType.Discover => "DISCOVER",
+            DhcpMessageType.Request when client.ServerId is not null =>
+                "REQUEST selecting",
+            DhcpMessageType.Request when client.Ciaddr != 0
+                && (client.Flags & 0x8000) != 0 => "REQUEST rebind",
+            DhcpMessageType.Request when client.Ciaddr != 0 =>
+                "REQUEST renew",
+            DhcpMessageType.Request => "REQUEST init-reboot",
+            DhcpMessageType.Decline => "DECLINE",
+            DhcpMessageType.Release => "RELEASE",
+            DhcpMessageType.Inform => "INFORM",
+            _ => $"tipo {client.MessageType}",
+        };
+
+    /// <summary>
+    /// Línea de diagnóstico por mensaje entrante: tipo/estado, MAC,
+    /// ciaddr, IP pedida (50), servidor elegido (54), giaddr, flag
+    /// broadcast, xid, secs, lease pedido (51) y parámetros pedidos
+    /// (55). Sin secretos: es lo mismo que viaja en claro por el aire.
+    /// </summary>
+    internal static string DescribeInboundPacket(DhcpClientPacket client)
+    {
+        string Ip(uint? value) =>
+            value is { } ip ? DhcpIpMath.FromUInt32(ip).ToString() : "-";
+        string prl = client.ParameterRequestList is { Length: > 0 } list
+            ? string.Join(",", list)
+            : "-";
+        return
+            $"DHCP entrante: {ClassifyInboundState(client)} de " +
+            $"{client.MacAddress}{DescribeClient(client)} " +
+            $"[ciaddr {Ip(client.Ciaddr == 0 ? null : client.Ciaddr)}, " +
+            $"IP pedida {Ip(client.RequestedIp)}, " +
+            $"servidor elegido {Ip(client.ServerId)}, " +
+            $"giaddr {Ip(client.Giaddr == 0 ? null : client.Giaddr)}, " +
+            $"flag broadcast {((client.Flags & 0x8000) != 0 ? "sí" : "no")}, " +
+            $"xid 0x{client.Xid:X8}, secs {client.Secs}, " +
+            $"lease pedido {(client.RequestedLeaseSeconds is { } lease ? lease + " s" : "-")}, " +
+            $"opciones pedidas (55): {prl}].";
+    }
+
     private static string DescribeClient(DhcpClientPacket client)
     {
         var parts = new List<string>();
@@ -2033,6 +2100,7 @@ internal static class DhcpMessageType
 internal sealed record DhcpClientPacket(
     int MessageType,
     uint Xid,
+    ushort Secs,
     ushort Flags,
     uint Ciaddr,
     uint Giaddr,
@@ -2094,6 +2162,7 @@ internal static class DhcpClientPacketParser
         string mac = string.Join(
             ":", macBytes.ToArray().Select(b => b.ToString("X2")));
         uint xid = ReadUInt32(packet, 4);
+        ushort secs = (ushort)((packet[8] << 8) | packet[9]);
         ushort flags = (ushort)((packet[10] << 8) | packet[11]);
         uint ciaddr = ReadUInt32(packet, 12);
         uint giaddr = ReadUInt32(packet, 24);
@@ -2177,6 +2246,7 @@ internal static class DhcpClientPacketParser
         client = new DhcpClientPacket(
             MessageType: messageType,
             Xid: xid,
+            Secs: secs,
             Flags: flags,
             Ciaddr: ciaddr,
             Giaddr: giaddr,
