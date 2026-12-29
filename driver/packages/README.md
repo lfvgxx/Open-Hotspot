@@ -1,13 +1,24 @@
-# Paquetes firmados de prueba — driver ohfilter (fase 3, consumo NAT 0.4)
+# Paquetes firmados de prueba — driver ohfilter (0.5, auditoría externa Fase 1)
 
-Paquete de prueba del driver NDIS `ohfilter.sys` 0.4 (pass-through +
+Paquete de prueba del driver NDIS `ohfilter.sys` 0.5 (pass-through +
 captura/consumo NAT apagados por defecto + inyección a petición
 explícita), compilado con MSVC/WDK en GitHub Actions (commit
-`3580252`, run en verde) y
-firmado con
-**test-signing**. Solo cargan en un PC con Secure Boot desactivado y
-test-signing activado. No son builds de distribución: la firma oficial
+`31c39d6`, run `52433074812` en verde) y firmado con
+**test-signing**. Solo carga en un PC con Secure Boot desactivado y
+test-signing activado. No es build de distribución: la firma oficial
 es de la fase 5.
+
+El 0.5 corrige la Fase 1 (solo driver) de la auditoría externa del
+2026-12-28: C-01 (pool NBL de inyección con `ContextSize` reservado
+de verdad), M-13 (`READ_CAPTURE` troceado, sin copiar 1 MiB con el
+spinlock global), M-14 (validación del rango de puertos de
+`SET_CONSUME` sin desbordamiento), B-05 (referencias a adaptadores
+retenidas hasta publicar el consumo), B-06 (cancelación del OID
+interno de MAC al vencer y en Detach), B-08 parcial (recurso de
+versión 0.5.0.0 en el `.sys`; el `DriverVer` del INF no se toca
+para no invalidar el catálogo) y B-13 (`.gitattributes` protege el
+INF real). Mismo protocolo IOCTL v1 y mismas capacidades que el 0.4.
+Detalle en `docs/AUDITORIA-2026-12-28.md`.
 
 Cada paquete contiene: `ohfilter.sys` firmado, `ohfilter.inf`,
 `ohfilter.cat`, los certificados públicos de prueba (`ohfilter.cer`,
@@ -23,19 +34,13 @@ Cada paquete contiene: `ohfilter.sys` firmado, `ohfilter.inf`,
 
 ## Paquete vigente
 
-La escalera de bisección se completó el 2026-12-28 y captura (0.2) e
-inyección (0.3, «Inyección verificada») se validaron ese mismo día en
-la PC de Leo sin pantallazos. El 0.4 añade el consumo NAT de la
-integración captura → NAT → inyección (`docs/INTEGRACION-NAT.md`).
-Queda un solo paquete:
-
 | Paquete | Qué es | Estado |
 |---|---|---|
-| `ohfilter-full-package.zip` | Driver 0.4 completo: pass-through + captura/consumo NAT apagados por defecto + inyección (`ohfilterctl capture` / `inject-test` / `nat-dry-run`) | ⏳ Pendiente de prueba en la PC de Leo (0.2 captura y 0.3 inyección validados el 2026-12-28) |
+| `ohfilter-full-package.zip` | Driver 0.5 completo: pass-through + captura/consumo NAT apagados por defecto + inyección (`ohfilterctl capture` / `inject-test` / `nat-dry-run`), con las correcciones de la Fase 1 | ⏳ Pendiente de prueba en la PC de Leo (0.4 validado el 2026-12-28 con red propia, NAT y Xbox) |
 
 > **Rollback**: antes de desempaquetar, guarda una copia de tu
-> `driver\packages\listos\package-full` actual (driver 0.3 probado)
-> con otro nombre, p. ej. `package-full-0.3`. Si el 0.4 diera
+> `driver\packages\listos\package-full` actual (driver 0.4 probado)
+> con otro nombre, p. ej. `package-full-0.4`. Si el 0.5 diera
 > problemas, desinstálalo e instala ese.
 
 ## Cómo probar
@@ -48,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File .\driver\packages\desempaquetar.ps1
 Eso deja la carpeta `package-full\` en `driver\packages\listos\`
 (la raíz del proyecto queda limpia). Si ya hay un driver instalado,
 desinstálalo antes con su `desinstalar-driver.ps1`. Para instalar el
-0.4, en PowerShell como administrador:
+0.5, en PowerShell como administrador:
 
 ```powershell
 cd "D:\Programacion\Mis Proyectos\Open Hotspot"
@@ -59,26 +64,27 @@ sc.exe query OpenHotspotFilter
 Éxito = servicio **RUNNING**, red intacta y, tras compilar la
 solución (`build.ps1`; para el servicio `OpenHotspot` antes si el
 hotspot está en marcha, porque bloquea la DLL), `ohfilterctl
-version` anunciando captura, inyección y consumo NAT. Escalera de
-prueba de la integración (A en seco con ICS → B red propia) en
-`docs/INTEGRACION-NAT.md`. Captura y consumo van apagados por
-defecto: instalar el 0.4 sin activar red propia ejercita casi solo
-el camino 0.3 ya probado.
+version` anunciando driver **0.5** con captura, inyección y consumo
+NAT, e `ohfilterctl inject-test` verificando inyección en las dos
+direcciones. Captura y consumo van apagados por defecto: instalar el
+0.5 sin activar red propia ejercita casi solo el camino ya probado;
+el consumo se ejercita al activar el modo red propia.
 
 ## Aviso de riesgo
 
 Instalar sin clientes conectados al hotspot (puede haber un corte de
-red de unos segundos al enlazar el filtro). Es un driver de prueba con
-test-signing: captura (0.2) e inyección (0.3) ya se validaron en el
-PC de pruebas; el código nuevo del 0.4 es el consumo en Receive
-(parseo de cabeceras y separación de cadenas), que solo se ejercita
-al activar el modo red propia (escalón B), no al instalar ni en el
-escalón A en seco. Si diera pantallazo azul, anotar el código de
-parada, desinstalar con `desinstalar-driver.ps1` y volver al paquete
-0.3 guardado. El modo ICS no se toca en ningún paso.
+red de unos segundos al enlazar el filtro). Es un driver de prueba
+con test-signing y código kernel nuevo en las rutas corregidas
+(pool de inyección, lectura de captura, publicación de consumo,
+cancelación de OID en Detach): el riesgo de pantallazo azul no es
+cero, aunque cada cambio es pequeño y el 0.4 ya cargaba y trabajaba
+en este PC. Si diera pantallazo, anotar el código de parada,
+desinstalar con `desinstalar-driver.ps1` y volver al paquete 0.4
+guardado (`package-full-0.4`). El modo ICS no se toca en ningún paso
+y `ohctl rollback-ics` sigue siendo la salida en un comando.
 
 ## SHA-256 de los zip
 
 | Archivo | Bytes | SHA-256 |
 |---|---:|---|
-| ohfilter-full-package.zip | 44.965 | `b251258bdf3b032e81aeb6605eff5baeafbe4d4cf64c1f5e1a3f7934999265eb` |
+| ohfilter-full-package.zip | 45.865 | `ae8b07f33737f8bfe4e9ca2dea73ad6db00200ee558bcbbbe65993361b2f3b72` |

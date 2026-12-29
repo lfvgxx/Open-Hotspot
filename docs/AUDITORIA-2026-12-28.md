@@ -367,8 +367,21 @@ antes de corregirlo:
   bytes del INF no se tocaron (6.564 bytes, mismo SHA-256).
 
 Versión del driver subida a 0.5 (`OHFILTER_DRIVER_MINOR`), sin
-cambios de protocolo ni capacidades. Pendiente de esta fase al
-escribir esto: build MSVC en Actions, firma del paquete 0.5 con
-rollback 0.4 y prueba en el PC de Leo. Las fases 2-4 (seguridad
+cambios de protocolo ni capacidades. Build MSVC/WDK en GitHub
+Actions en verde (commit `31c39d6`, run `52433074812`, artefacto
+`ohfilter-msvc-unsigned`); cross-compile de comprobación en la VM
+OK (solo avisos de cabeceras del kit) y recurso de versión
+verificado en el binario. Paquete 0.5 firmado en la VM con
+osslsigncode (`verify` OK, cadena hoja+raíz) y catálogo v2 con
+`make-cat.py` (`VERIFY OK`, miembros SHA-256+SHA-1 de INF y SYS);
+INF intacto (6.564 bytes, SHA-256
+`497409bf101d9b2244e39ae2096665c7c75d873fe226ee5e0a9c92993ad9b155`).
+Zip del paquete: 45.865 bytes, SHA-256
+`ae8b07f33737f8bfe4e9ca2dea73ad6db00200ee558bcbbbe65993361b2f3b72`.
+Solución C# Release 0/0 y tests NAT 104, DHCP/DNS/etc 62, UPnP 56.
+Pendiente: prueba en el PC de Leo (guardar el paquete 0.4 como
+rollback `package-full-0.4`, instalar 0.5, `ohfilterctl version`
+debe decir 0.5, `inject-test`, red propia con teléfono/Xbox). Las
+fases 2-4 (seguridad
 IPC/ACL/scripts, fiabilidad del servicio, medios/bajos restantes)
 siguen en el orden del informe externo. T014 sigue abierta.
