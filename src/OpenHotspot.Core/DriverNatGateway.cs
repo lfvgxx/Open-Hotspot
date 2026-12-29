@@ -11,10 +11,12 @@
 //    instante), drenaje breve, captura OFF y cierre del handle. Si
 //    el proceso muere sin parar, el driver apaga ambos solo al
 //    cerrarse el ultimo handle.
-//  - Si el bucle muere por un error de IOCTL, apaga consumo/captura,
-//    registra el error y avisa al motor para que detenga el hotspot
-//    limpio: nunca queda la red a medias en silencio. El rollback a
-//    ICS es un comando (ohctl rollback-ics).
+//  - Si el bucle muere por cualquier error (IOCTL o inesperado),
+//    apaga consumo/captura, registra el error con detalle y avisa
+//    al motor para que detenga el hotspot limpio: ninguna excepcion
+//    del hilo del bucle puede escapar y matar el servicio, y nunca
+//    queda la red a medias en silencio. El rollback a ICS es un
+//    comando (ohctl rollback-ics).
 //
 // Rendimiento honesto de este escalon: un IOCTL por trama inyectada y
 // drenaje por polling (1 ms con resolucion de temporizador subida).
@@ -300,11 +302,21 @@ internal sealed class DriverNatGateway : IDisposable
         var batch = new List<CapturedFrame>(512);
         DateTimeOffset nextExpire = DateTimeOffset.UtcNow.AddSeconds(10);
         DateTimeOffset nextStats = DateTimeOffset.UtcNow.AddSeconds(15);
-        // Resolucion de temporizador a 1 ms para que Sleep(1) no
-        // duerma 15 ms (latencia y cola de captura llena).
-        bool timerRaised = TimeBeginPeriod(1) == 0;
+        bool timerRaised = false;
+        // NINGUNA excepcion de este hilo puede escapar: una excepcion
+        // no controlada en un hilo termina el proceso entero (paso el
+        // 2026-12-28: EntryPointNotFoundException de winmm mato el
+        // servicio a los 3 s de arrancar la red propia, sin dejar
+        // rastro en el log propio). Todo fallo va a Fatal(): log con
+        // detalle, consumo/captura apagados (fail-open) y aviso al
+        // motor para que detenga el hotspot limpio.
         try
         {
+            // Resolucion de temporizador a 1 ms para que Sleep(1) no
+            // duerma 15 ms (latencia y cola de captura llena). Si
+            // winmm no responde, se sigue sin ella: polling mas
+            // grueso, pero NAT funcionando.
+            timerRaised = TryRaiseTimerResolution();
             while (_running)
             {
                 FilterCaptureStatus status;
@@ -315,7 +327,11 @@ internal sealed class DriverNatGateway : IDisposable
                 catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
                                                or IOException)
                 {
-                    Fatal($"error leyendo la captura del driver: {ex.Message}");
+                    // Si ya nos estan parando, el fallo puede ser el
+                    // handle cerrandose: salir en silencio.
+                    if (!_running)
+                        return;
+                    Fatal($"error leyendo la captura del driver: {ex.Message}", ex);
                     return;
                 }
                 _lastCaptureStatus = status;
@@ -347,10 +363,50 @@ internal sealed class DriverNatGateway : IDisposable
                     Thread.Sleep(1);
             }
         }
+        catch (Exception ex)
+        {
+            if (_running)
+            {
+                Fatal(
+                    $"error inesperado en el bucle NAT " +
+                    $"({ex.GetType().Name}: {ex.Message})", ex);
+            }
+            else
+            {
+                _log.Warn(
+                    $"NAT propio: el bucle termino con un error durante " +
+                    $"la parada ({ex.GetType().Name}: {ex.Message}); se " +
+                    "ignora porque el hotspot ya se estaba deteniendo.");
+            }
+        }
         finally
         {
             if (timerRaised)
-                TimeEndPeriod(1);
+            {
+                try { TimeEndPeriod(1); }
+                catch (Exception ex) when (ex is EntryPointNotFoundException
+                                               or DllNotFoundException)
+                {
+                    // La resolucion vuelve sola al salir el proceso.
+                }
+            }
+        }
+    }
+
+    private bool TryRaiseTimerResolution()
+    {
+        try
+        {
+            return TimeBeginPeriod(1) == 0;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException
+                                       or DllNotFoundException)
+        {
+            _log.Warn(
+                $"NAT propio: no se pudo subir la resolucion del " +
+                $"temporizador ({ex.Message}); el drenaje por polling " +
+                "sera mas grueso y puede anadir latencia.");
+            return false;
         }
     }
 
@@ -428,13 +484,17 @@ internal sealed class DriverNatGateway : IDisposable
         }
     }
 
-    private void Fatal(string message)
+    private void Fatal(string message, Exception? exception = null)
     {
         _lastError = message;
-        _log.Error(
+        string text =
             $"NAT propio: {message}. Apagando consumo/captura (fail-open) y " +
             "avisando al motor para detener el hotspot limpio; vuelve a ICS " +
-            "con «ohctl rollback-ics».");
+            "con «ohctl rollback-ics».";
+        if (exception is not null)
+            _log.Error(text, exception);
+        else
+            _log.Error(text);
         // Apagar consumo/captura sin unirnos a nosotros mismos; el
         // motor detendra el hotspot y llamara a Stop() (idempotente).
         FilterDriverClient? driver = _driver;
@@ -444,7 +504,19 @@ internal sealed class DriverNatGateway : IDisposable
             try { driver.SetCapture(false); } catch { /* idem */ }
         }
         _running = false;
-        _onFatalError(message);
+        try
+        {
+            _onFatalError(message);
+        }
+        catch (Exception ex)
+        {
+            // Ni el aviso puede matar el servicio: consumo/captura ya
+            // estan apagados (fail-open) y el error queda en el log y
+            // en «ohctl nat» (LastError).
+            _log.Error(
+                "NAT propio: fallo avisando al motor del error fatal; " +
+                "el consumo/captura ya estan apagados.", ex);
+        }
     }
 
     // ---- vecinos (ARP) ----
@@ -468,9 +540,18 @@ internal sealed class DriverNatGateway : IDisposable
         }
         _ = Task.Run(() =>
         {
-            byte[]? mac = ResolveNeighborNow(ip);
-            if (mac is not null)
-                CacheNeighbor(ip, mac);
+            try
+            {
+                byte[]? mac = ResolveNeighborNow(ip);
+                if (mac is not null)
+                    CacheNeighbor(ip, mac);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn(
+                    $"NAT propio: no se pudo resolver por ARP el vecino " +
+                    $"{ip} ({ex.Message}).");
+            }
         });
         return null;
     }
@@ -516,9 +597,17 @@ internal sealed class DriverNatGateway : IDisposable
     private static extern int SendARP(
         uint destIp, uint srcIp, byte[] macAddress, ref int macAddressLength);
 
-    [DllImport("winmm.dll")]
+    // OJO: las exportaciones reales de winmm.dll empiezan en
+    // minuscula (timeBeginPeriod/timeEndPeriod). Declararlas con
+    // mayuscula compila, pero en ejecucion lanza
+    // EntryPointNotFoundException: fue el fallo del 2026-12-28 que
+    // mato el servicio en el primer escalon B. EntryPoint +
+    // ExactSpelling fijan el nombre real.
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod",
+               ExactSpelling = true)]
     private static extern uint TimeBeginPeriod(uint period);
 
-    [DllImport("winmm.dll")]
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod",
+               ExactSpelling = true)]
     private static extern uint TimeEndPeriod(uint period);
 }

@@ -1,7 +1,9 @@
 # Integración captura → NAT → inyección (T010/T011)
 
-**Estado**: implementada el 2026-12-28, pendiente de la prueba en la
-PC de Leo (escalera A → B de abajo). Driver 0.4 (consumo NAT),
+**Estado**: implementada el 2026-12-28. Escalón A validado en la PC
+de Leo esa noche (ver «Incidente del primer escalón B»); escalón B
+pendiente de repetir tras la corrección. T010/T011 siguen abiertas.
+Driver 0.4 (consumo NAT),
 servicio con puerta NAT propia, `ohfilterctl nat-dry-run` (escalón A)
 y `ohctl nat` / `ohctl rollback-ics`. ICS sigue siendo el modo por
 defecto y no se toca; el modo red propia usa este NAT si el driver
@@ -122,6 +124,53 @@ y captura perdida a cero (o explicada). Vuelta a ICS en un comando:
 ```powershell
 ohctl rollback-ics
 ```
+
+## Incidente del primer escalón B (2026-12-28, noche)
+
+Escalón A validado en la PC de Leo: 477 paquetes de cliente
+clasificados y «habría inyectado» upstream, 22 mapeos, 0 descartes
+NAT y 0 captura perdida en 30 s de navegación real del teléfono.
+Ojo: hubo que forzar `--downstream-if 16 --upstream-if 20` porque la
+autodetección del dry-run eligió el adaptador virtual equivocado
+(if18 en vez del if16 del AP real, habiendo dos adaptadores Wi-Fi
+Direct virtuales). **Pendiente de corregir**: la autodetección de
+`nat-dry-run` debe elegir el adaptador virtual que tiene la IP
+gateway / tráfico de cliente, no el primero que casa por nombre. El
+servicio en el escalón B no depende de esa adivinanza (él crea el AP
+y conoce su adaptador), así que no bloquea B.
+
+El primer escalón B arrancó bien (AP, DHCP, DNS y NAT propio en
+marcha según el log) pero el servicio murió a los ~3 s sin dejar
+error en el log propio. El Visor de eventos dio la causa:
+`EntryPointNotFoundException: Unable to find an entry point named
+'TimeBeginPeriod' in DLL 'winmm.dll'`, en el hilo del bucle NAT
+(`DriverNatGateway.Loop`). Las exportaciones reales de winmm.dll
+empiezan en minúscula (`timeBeginPeriod`/`timeEndPeriod`); el
+P/Invoke las declaraba con mayúscula, compila pero no resuelve en
+ejecución, y la excepción escapó del hilo y .NET terminó el proceso.
+
+Corrección (solo C#, sin tocar driver ni INF):
+
+- P/Invoke con `EntryPoint = "timeBeginPeriod"` /
+  `"timeEndPeriod"` y `ExactSpelling = true`. Revisados el resto de
+  P/Invoke del repo: los demás nombres son correctos (los
+  `CharSet.Unicode` resuelven a la variante `W`, `SendARP` y los
+  `ExactSpelling` ya casaban con la exportación real).
+- El bucle NAT queda envuelto entero en try/catch: ninguna
+  excepción de su hilo puede matar el servicio. Todo fallo se
+  registra con detalle en el log propio, apaga consumo/captura
+  (fail-open) y avisa al motor, que detiene el hotspot limpio
+  (`OnDriverNatFatal` → `StopAsync` fuera del hilo del bucle). El
+  error queda visible en `ohctl nat` (`LastError`). Si winmm no
+  respondiera, el bucle sigue sin resolución de 1 ms en vez de
+  morir.
+- Recuperación del estado sucio: la sesión muerta dejó SharedAccess
+  parado y `own-network-state.json` guardado. Al arrancar el
+  servicio, `ReconcileOwnNetworkStateAsync` deshace la sesión
+  huérfana (reglas de firewall, IP gateway y restauración de
+  SharedAccess); `ohctl start` también reconcilia antes de arrancar
+  en cualquier modo. No hace falta rollback manual previo para
+  repetir B, aunque `ohctl rollback-ics` sigue disponible.
 
 ## Riesgos honestos
 
