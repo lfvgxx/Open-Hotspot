@@ -39,6 +39,18 @@ public static class AppPaths
 
     public static string StopRequestPath => Path.Combine(BaseDirectory, "stop-request");
 
-    /// <summary>Crea la carpeta base si no existe. Puede lanzar si no hay permiso.</summary>
-    public static void EnsureBaseDirectory() => Directory.CreateDirectory(BaseDirectory);
+    /// <summary>
+    /// owner-sid.txt: SID del usuario propietario (lo escribe el
+    /// instalador del servicio; ver OwnerSidStore).
+    /// </summary>
+    public static string OwnerSidPath => Path.Combine(BaseDirectory, "owner-sid.txt");
+
+    /// <summary>
+    /// Crea la carpeta base si no existe y le aplica DACL restrictiva
+    /// (SYSTEM + Administradores + propietario/usuario concreto, sin
+    /// herencia de %ProgramData%). Puede lanzar si no hay permiso o si
+    /// la ruta es un junction plantado.
+    /// </summary>
+    public static void EnsureBaseDirectory() =>
+        OwnerSidStore.EnsureBaseDirectoryForOwners();
 }

@@ -20,6 +20,8 @@ public static class HotspotValidation
             return "El nombre de la red (SSID) no puede estar vacío.";
         if (ssid.Length > 32)
             return $"El nombre de la red (SSID) tiene {ssid.Length} caracteres y el máximo es 32. Acórtalo un poco.";
+        if (SecurityPolicy.ContainsControlCharacters(ssid))
+            return "El nombre de la red (SSID) contiene caracteres de control no válidos.";
         return null;
     }
 
@@ -32,6 +34,8 @@ public static class HotspotValidation
             return $"La clave Wi-Fi tiene {password.Length} caracteres y WPA2 pide al menos 8.";
         if (password.Length > 63)
             return $"La clave Wi-Fi tiene {password.Length} caracteres y WPA2 permite como máximo 63.";
+        if (SecurityPolicy.ContainsControlCharacters(password))
+            return "La clave Wi-Fi contiene caracteres de control no válidos.";
         return null;
     }
 
@@ -153,6 +157,8 @@ public static class HotspotValidation
             }
             if (reservation.Name is { Length: > 64 })
                 return $"El nombre de la reserva de {mac} es demasiado largo (máximo 64 caracteres).";
+            if (SecurityPolicy.ContainsControlCharacters(reservation.Name))
+                return $"El nombre de la reserva de {mac} contiene caracteres de control no válidos.";
         }
 
         if (!settings.DnsUpstreamAuto)
@@ -198,6 +204,18 @@ public static class HotspotValidation
                        "archivo local (no una ruta de red UNC ni un " +
                        "dispositivo). Copia la lista a este PC y apunta " +
                        "a esa copia.";
+            }
+            // Un junction en cualquier componente puede redirigir una
+            // ruta local a un UNC ajeno: el servicio SYSTEM acabaria
+            // conectando por SMB con la cuenta de maquina (A-06). La
+            // comprobacion definitiva (destino real del handle) se hace
+            // al cargar, en DnsBlocklist.TryLoad.
+            if (DnsBlocklist.PathHasReparseComponent(trimmedPath))
+            {
+                return "La ruta de la lista de bloqueo DNS pasa por un " +
+                       "enlace/junction y no se acepta: podria apuntar " +
+                       "a una ruta de red. Apunta directamente al " +
+                       "archivo local real.";
             }
         }
 

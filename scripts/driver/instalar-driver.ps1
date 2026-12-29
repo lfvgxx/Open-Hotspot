@@ -45,11 +45,21 @@ param(
     [string]$RutaCertificado,
     # Ruta a ohfilterctl.exe si no esta en la ruta habitual de build.
     [string]$RutaCtl,
+    # Huella esperada del certificado raiz de prueba. Por defecto la del
+    # proyecto; solo cambiarla si el certificado se rota a proposito.
+    [string]$HuellaCertificadoRaiz = '901939E87172F757C6B1D46569B415E1AF0725C8',
+    [string]$HuellaCertificadoHoja = 'BC630D74058B6342DCDC9DAF48B9FF6C46BF5658',
     # No pedir confirmaciones (los cambios de arranque incluidos).
     [switch]$Si
 )
 
 $ErrorActionPreference = 'Stop'
+$script:System32 = Join-Path $env:SystemRoot 'System32'
+$script:Bcdedit = Join-Path $script:System32 'bcdedit.exe'
+$script:Pnputil = Join-Path $script:System32 'pnputil.exe'
+$script:Netcfg = Join-Path $script:System32 'netcfg.exe'
+$script:Sc = Join-Path $script:System32 'sc.exe'
+$script:Ipconfig = Join-Path $script:System32 'ipconfig.exe'
 $script:CarpetaScript = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:Raiz = Split-Path -Parent (Split-Path -Parent $script:CarpetaScript)
 
@@ -72,6 +82,103 @@ function Confirmar([string]$pregunta) {
     return ($respuesta -match '^(s|si|y|yes)$')
 }
 
+# --- Certificado de prueba: validacion estricta (A-07) ------------------------
+# Antes se importaba en Raiz de confianza cualquier .cer que hubiera junto
+# al INF, sin huella esperada ni confirmacion efectiva, leyendolo dos
+# veces (TOCTOU). Ahora: se lee una sola vez a memoria, se exige la huella
+# esperada del proyecto, sujeto/emisor y EKU coherentes, se pide
+# confirmacion explicita antes de tocar Raiz, y se importa el objeto ya
+# validado (X509Store.Add), nunca releyendo el archivo.
+
+function Leer-CertificadoValidado([string]$ruta, [string]$huellaEsperada,
+                                  [string]$sujetoEsperado, [string]$emisorEsperado,
+                                  [bool]$debeSerCa) {
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path $ruta).Path)
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+        (,$bytes))
+    $huella = ($huellaEsperada -replace '\s', '').ToUpperInvariant()
+    if ($cert.Thumbprint -ne $huella) {
+        Salir-ConError ("la huella del certificado $ruta es $($cert.Thumbprint) y no " +
+            "la esperada del proyecto ($huella). No se importa nada: o el " +
+            'archivo fue sustituido o el certificado se roto sin actualizar ' +
+            'el script (-HuellaCertificadoRaiz/-HuellaCertificadoHoja).')
+    }
+    if ($cert.Subject -ne $sujetoEsperado -or $cert.Issuer -ne $emisorEsperado) {
+        Salir-ConError ("el certificado $ruta no tiene el sujeto/emisor esperado " +
+            "(sujeto $($cert.Subject), emisor $($cert.Issuer)). No se importa.")
+    }
+    $esCa = $false
+    $eku = @()
+    foreach ($ext in $cert.Extensions) {
+        if ($ext -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]) {
+            $esCa = $ext.CertificateAuthority
+        }
+        if ($ext -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+            $eku = @($ext.EnhancedKeyUsages | ForEach-Object { $_.Value })
+        }
+    }
+    if ($debeSerCa -and -not $esCa) {
+        Salir-ConError "el certificado raiz $ruta no es una CA (basic constraints). No se importa."
+    }
+    if (-not $debeSerCa -and $eku.Count -gt 0 -and
+        $eku -notcontains '1.3.6.1.5.5.7.3.3' -and
+        $eku -notcontains '1.3.6.1.4.1.311.10.3.6') {
+        Salir-ConError "el certificado hoja $ruta no tiene EKU de firma de codigo/kernel. No se importa."
+    }
+    return $cert
+}
+
+function Instalar-CertificadoValidado($cert, [string]$almacenNombre) {
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+        $almacenNombre, 'LocalMachine')
+    try {
+        $store.Open('ReadWrite')
+        $yaEsta = @($store.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })
+        if ($yaEsta.Count -gt 0) {
+            Write-Host "  Ya estaba en LocalMachine\$almacenNombre (no se duplica)."
+            return
+        }
+        if (-not $WhatIfPreference) {
+            $store.Add($cert)
+            Write-Host "  Instalado en LocalMachine\$almacenNombre."
+        }
+    } finally {
+        $store.Close()
+    }
+}
+
+# Copia un artefacto a ProgramFiles (DACL solo administradores) verificando
+# el hash, para no ejecutar/instalar elevado desde el arbol del proyecto
+# escribible por el usuario (A-01). Devuelve la ruta staged.
+function Publicar-EnProgramFiles([string]$rutaOrigen, [string]$subcarpeta) {
+    $destinoDir = Join-Path (Join-Path $env:ProgramFiles 'OpenHotspot') $subcarpeta
+    if (-not (Test-Path $destinoDir)) {
+        New-Item -ItemType Directory -Path $destinoDir -Force | Out-Null
+    }
+    $destino = Join-Path $destinoDir (Split-Path -Leaf $rutaOrigen)
+    if ((Resolve-Path $rutaOrigen).Path -ine $destino) {
+        Copy-Item -Path $rutaOrigen -Destination $destino -Force
+        $h1 = (Get-FileHash -Path $rutaOrigen -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash -Path $destino -Algorithm SHA256).Hash
+        if ($h1 -ne $h2) {
+            Salir-ConError "el hash de $rutaOrigen no coincide tras copiar a ProgramFiles."
+        }
+    }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $herencia = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($sidTexto in @('S-1-5-18', 'S-1-5-32-544')) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($sidTexto)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid, 'FullControl', $herencia, 'None', 'Allow')))
+    }
+    $sidUsuarios = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        $sidUsuarios, 'ReadAndExecute', $herencia, 'None', 'Allow')))
+    Set-Acl -Path $destinoDir -AclObject $acl
+    return $destino
+}
+
 function Obtener-EstadoSecureBoot {
     try {
         $valor = Confirm-SecureBootUEFI -ErrorAction Stop
@@ -87,7 +194,7 @@ function Obtener-EstadoSecureBoot {
 
 function Obtener-TestSigning {
     try {
-        $salida = & bcdedit.exe /enum '{current}' 2>$null
+        $salida = & $script:Bcdedit /enum '{current}' 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
         foreach ($linea in $salida) {
             if ($linea -match '^\s*testsigning\s+(\S+)') {
@@ -110,7 +217,7 @@ function Obtener-ServicioDriver {
 
 function Obtener-PaquetesDriver {
     try {
-        $salida = & pnputil.exe /enum-drivers 2>$null
+        $salida = & $script:Pnputil /enum-drivers 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
     } catch {
         return $null
@@ -169,7 +276,7 @@ function Obtener-FotoRed {
         } catch { }
     } else {
         $lineas += '  (Get-NetAdapter no disponible; salida de ipconfig:)'
-        $lineas += (& ipconfig.exe | ForEach-Object { "  $_" })
+        $lineas += (& $script:Ipconfig | ForEach-Object { "  $_" })
     }
     return $lineas
 }
@@ -270,7 +377,7 @@ if ($null -eq $testSigning) {
         exit 1
     }
     if ($PSCmdlet.ShouldProcess('arranque de Windows', 'bcdedit /set testsigning on')) {
-        & bcdedit.exe /set testsigning on
+        & $script:Bcdedit /set testsigning on
         if ($LASTEXITCODE -ne 0) {
             Salir-ConError ("bcdedit fallo (codigo $LASTEXITCODE). Comprueba que eres administrador " +
                 'y que Secure Boot esta desactivado.')
@@ -331,36 +438,46 @@ if ($RutaCertificado) {
     if (-not (Test-Path $RutaCertificado)) {
         Salir-ConError "no existe el certificado indicado: $RutaCertificado"
     }
-    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path $RutaCertificado).Path)
-    Write-Host ("Certificado: {0} (huella {1})" -f $cert.Subject, $cert.Thumbprint)
-    foreach ($almacen in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
-        $yaEsta = Get-ChildItem $almacen -ErrorAction SilentlyContinue |
-            Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
-        if ($yaEsta) {
-            Write-Host "  Ya estaba en $almacen (no se duplica)."
-        } elseif ($PSCmdlet.ShouldProcess($almacen, "instalar certificado de prueba $($cert.Thumbprint)")) {
-            Import-Certificate -FilePath (Resolve-Path $RutaCertificado).Path -CertStoreLocation $almacen | Out-Null
-            Write-Host "  Instalado en $almacen."
+    $cert = Leer-CertificadoValidado $RutaCertificado $HuellaCertificadoRaiz `
+        'CN=Open Hotspot Test Root CA' 'CN=Open Hotspot Test Root CA' $true
+    Write-Host ("Certificado raiz validado: {0} (huella {1})" -f $cert.Subject, $cert.Thumbprint)
+    $yaEnRaiz = @(Get-ChildItem 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count -gt 0
+    if (-not $yaEnRaiz) {
+        Write-Host 'Instalarlo en Raiz de confianza de la maquina lo convierte en'
+        Write-Host 'ancla de confianza para drivers de prueba firmados por el.'
+        if (-not (Confirmar 'Instalar el certificado raiz validado en Raiz/Editores de confianza?')) {
+            Salir-ConError 'cancelado por el usuario; no se ha instalado el certificado ni el driver.'
         }
     }
+    Instalar-CertificadoValidado $cert 'Root'
+    Instalar-CertificadoValidado $cert 'TrustedPublisher'
     $cerHoja = Join-Path (Split-Path -Parent $rutaInf) 'ohfilter-leaf.cer'
     if (Test-Path $cerHoja) {
-        $hoja = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path $cerHoja).Path)
-        Write-Host ("Certificado hoja: {0} (huella {1})" -f $hoja.Subject, $hoja.Thumbprint)
-        $yaEsta = Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Thumbprint -eq $hoja.Thumbprint }
-        if ($yaEsta) {
-            Write-Host '  Ya estaba en TrustedPublisher (no se duplica).'
-        } elseif ($PSCmdlet.ShouldProcess('Cert:\LocalMachine\TrustedPublisher', "instalar certificado hoja $($hoja.Thumbprint)")) {
-            Import-Certificate -FilePath (Resolve-Path $cerHoja).Path -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
-            Write-Host '  Instalado en TrustedPublisher.'
-        }
+        $hoja = Leer-CertificadoValidado $cerHoja $HuellaCertificadoHoja `
+            'CN=Open Hotspot Test Signing' 'CN=Open Hotspot Test Root CA' $false
+        Write-Host ("Certificado hoja validado: {0} (huella {1})" -f $hoja.Subject, $hoja.Thumbprint)
+        Instalar-CertificadoValidado $hoja 'TrustedPublisher'
     }
 } else {
     Write-Host 'AVISO: sin certificado de prueba. Si el paquete esta firmado con uno que'
     Write-Host 'este PC aun no conoce, netcfg fallara o pedira confirmacion. Pasa'
     Write-Host '-RutaCertificado C:\ruta\ohfilter-test.cer si tienes el .cer.'
 }
+
+# Staging en ProgramFiles (A-01): netcfg instala desde la copia con DACL
+# de administradores, no desde el arbol del proyecto escribible. Se copian
+# INF/SYS/CAT/CER del paquete y se verifica el hash de cada uno.
+$carpetaPaquete = Split-Path -Parent $rutaInf
+foreach ($nombre in @('ohfilter.inf', 'ohfilter.sys', 'ohfilter.cat',
+                      'ohfilter.cer', 'ohfilter-leaf.cer')) {
+    $origen = Join-Path $carpetaPaquete $nombre
+    if (Test-Path $origen) {
+        $staged = Publicar-EnProgramFiles $origen 'DriverPackage'
+        if ($nombre -eq 'ohfilter.inf') { $rutaInf = $staged }
+    }
+}
+Write-Host "Paquete staged en ProgramFiles; INF a instalar: $rutaInf"
 
 # --- Instalar con netcfg (INetCfg) ----------------------------------------------------
 # Un filtro ligero NDIS es un componente NetService: Microsoft indica
@@ -370,7 +487,7 @@ if ($RutaCertificado) {
 Write-Host ''
 $yaInstalado = $false
 try {
-    $consulta = & netcfg.exe -q nt_ohfilter 2>&1
+    $consulta = & $script:Netcfg -q nt_ohfilter 2>&1
     if ($LASTEXITCODE -eq 0) { $yaInstalado = $true }
 } catch { }
 if ($yaInstalado -and -not (Obtener-ServicioDriver)) {
@@ -383,7 +500,7 @@ if ($yaInstalado -and -not (Obtener-ServicioDriver)) {
     Write-Host 'servicio OpenHotspotFilter: es una instalacion a medias.'
     Write-Host 'Se desinstala el componente y se reinstala limpio ahora.'
     if ($PSCmdlet.ShouldProcess('nt_ohfilter', 'netcfg -u nt_ohfilter (reparar instalacion a medias)')) {
-        $salidaDes = & netcfg.exe -v -u nt_ohfilter 2>&1
+        $salidaDes = & $script:Netcfg -v -u nt_ohfilter 2>&1
         $codigoDes = $LASTEXITCODE
         $salidaDes | ForEach-Object { Write-Host "  $_" }
         if ($codigoDes -ne 0) {
@@ -398,7 +515,7 @@ if ($yaInstalado) {
     Write-Host 'Para actualizar el .sys, desinstala primero con desinstalar-driver.ps1 y repite.'
 } elseif ($PSCmdlet.ShouldProcess($rutaInf, 'netcfg -l ohfilter.inf -c s -i nt_ohfilter')) {
     Write-Host 'Instalando el componente de red (netcfg)...'
-    $salidaNetcfg = & netcfg.exe -v -l $rutaInf -c s -i nt_ohfilter 2>&1
+    $salidaNetcfg = & $script:Netcfg -v -l $rutaInf -c s -i nt_ohfilter 2>&1
     $codigoNetcfg = $LASTEXITCODE
     $salidaNetcfg | ForEach-Object { Write-Host "  $_" }
     if ($codigoNetcfg -ne 0) {
@@ -422,7 +539,7 @@ if ($servicio) {
     if ($servicio.Status -ne 'Running') {
         if ($PSCmdlet.ShouldProcess($servicio.Name, 'arrancar el servicio del driver')) {
             Write-Host '  Arrancando el servicio del driver...'
-            $salidaStart = & sc.exe start $servicio.Name 2>&1
+            $salidaStart = & $script:Sc start $servicio.Name 2>&1
             $codigoStart = $LASTEXITCODE
             if ($codigoStart -ne 0) {
                 $salidaStart | ForEach-Object { Write-Host "    $_" }
@@ -458,6 +575,20 @@ if ($servicio) {
 
 $ctl = Buscar-OhfilterCtl $RutaCtl
 if ($ctl) {
+    # No ejecutar elevado desde el arbol del proyecto (A-01): copiar a
+    # ProgramFiles con hash verificado y ejecutar esa copia. Las DLL que
+    # acompanan al exe viajan con el.
+    $carpetaCtl = Split-Path -Parent $ctl
+    foreach ($dll in @(Get-ChildItem -Path $carpetaCtl -Filter '*.dll' -File -ErrorAction SilentlyContinue)) {
+        Publicar-EnProgramFiles $dll.FullName 'Tools' | Out-Null
+    }
+    foreach ($extra in @('ohfilterctl.deps.json', 'ohfilterctl.runtimeconfig.json')) {
+        $rutaExtra = Join-Path $carpetaCtl $extra
+        if (Test-Path $rutaExtra) {
+            Publicar-EnProgramFiles $rutaExtra 'Tools' | Out-Null
+        }
+    }
+    $ctl = Publicar-EnProgramFiles $ctl 'Tools'
     Write-Host "  ohfilterctl version ($ctl):"
     $salidaVersion = & $ctl version 2>&1
     $codigoCtl = $LASTEXITCODE

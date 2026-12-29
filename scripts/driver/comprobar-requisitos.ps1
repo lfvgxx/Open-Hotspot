@@ -19,6 +19,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:System32 = Join-Path $env:SystemRoot 'System32'
+$script:Bcdedit = Join-Path $script:System32 'bcdedit.exe'
+$script:Pnputil = Join-Path $script:System32 'pnputil.exe'
+$script:Netcfg = Join-Path $script:System32 'netcfg.exe'
+$script:Sc = Join-Path $script:System32 'sc.exe'
+$script:Ipconfig = Join-Path $script:System32 'ipconfig.exe'
 $script:CarpetaScript = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Es-Administrador {
@@ -47,7 +53,7 @@ function Obtener-TestSigning {
     # Devuelve $true, $false o $null si no se pudo leer el BCD
     # (suele ser porque falta administrador).
     try {
-        $salida = & bcdedit.exe /enum '{current}' 2>$null
+        $salida = & $script:Bcdedit /enum '{current}' 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
         foreach ($linea in $salida) {
             if ($linea -match '^\s*testsigning\s+(\S+)') {
@@ -73,7 +79,7 @@ function Obtener-PaquetesDriver {
     # si pnputil no se pudo ejecutar. Se parsea por bloques para que
     # funcione sea cual sea el idioma de Windows.
     try {
-        $salida = & pnputil.exe /enum-drivers 2>$null
+        $salida = & $script:Pnputil /enum-drivers 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
     } catch {
         return $null
@@ -132,7 +138,7 @@ function Mostrar-FotoRed {
         } catch { }
     } else {
         Write-Host '  (Get-NetAdapter no disponible en este Windows; salida de ipconfig:)'
-        & ipconfig.exe | ForEach-Object { Write-Host "  $_" }
+        & $script:Ipconfig | ForEach-Object { Write-Host "  $_" }
     }
 }
 

@@ -48,6 +48,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:System32 = Join-Path $env:SystemRoot 'System32'
+$script:Bcdedit = Join-Path $script:System32 'bcdedit.exe'
+$script:Pnputil = Join-Path $script:System32 'pnputil.exe'
+$script:Netcfg = Join-Path $script:System32 'netcfg.exe'
+$script:Sc = Join-Path $script:System32 'sc.exe'
+$script:Ipconfig = Join-Path $script:System32 'ipconfig.exe'
 $script:CarpetaScript = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:Raiz = Split-Path -Parent (Split-Path -Parent $script:CarpetaScript)
 
@@ -72,7 +78,7 @@ function Confirmar([string]$pregunta) {
 
 function Obtener-TestSigning {
     try {
-        $salida = & bcdedit.exe /enum '{current}' 2>$null
+        $salida = & $script:Bcdedit /enum '{current}' 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
         foreach ($linea in $salida) {
             if ($linea -match '^\s*testsigning\s+(\S+)') {
@@ -98,7 +104,7 @@ function Obtener-PaquetesDriver {
     # si pnputil no se pudo ejecutar. Parseo por bloques: funciona sea
     # cual sea el idioma de Windows.
     try {
-        $salida = & pnputil.exe /enum-drivers 2>$null
+        $salida = & $script:Pnputil /enum-drivers 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $salida) { return $null }
     } catch {
         return $null
@@ -157,7 +163,7 @@ function Obtener-FotoRed {
         } catch { }
     } else {
         $lineas += '  (Get-NetAdapter no disponible; salida de ipconfig:)'
-        $lineas += (& ipconfig.exe | ForEach-Object { "  $_" })
+        $lineas += (& $script:Ipconfig | ForEach-Object { "  $_" })
     }
     return $lineas
 }
@@ -213,7 +219,7 @@ if ($null -eq $paquetes) {
 
 $componenteInstalado = $false
 try {
-    $consulta = & netcfg.exe -q nt_ohfilter 2>&1
+    $consulta = & $script:Netcfg -q nt_ohfilter 2>&1
     if ($LASTEXITCODE -eq 0) { $componenteInstalado = $true }
 } catch { }
 Write-Host ("Componente red    : {0}" -f $(if ($componenteInstalado) { 'nt_ohfilter instalado' } else { 'no instalado' }))
@@ -250,7 +256,7 @@ $reinicioNecesario = $false
 if ($servicio -and $servicio.Status -ne 'Stopped') {
     if ($PSCmdlet.ShouldProcess($servicio.Name, 'parar el servicio del driver')) {
         Write-Host "Parando el servicio $($servicio.Name)..."
-        & sc.exe stop $servicio.Name | Out-Null
+        & $script:Sc stop $servicio.Name | Out-Null
         Start-Sleep -Seconds 2
         $servicio.Refresh()
         if ($servicio.Status -ne 'Stopped') {
@@ -263,7 +269,7 @@ if ($servicio -and $servicio.Status -ne 'Stopped') {
 if ($componenteInstalado) {
     if ($PSCmdlet.ShouldProcess('nt_ohfilter', 'netcfg -u nt_ohfilter')) {
         Write-Host 'Desinstalando el componente de red (netcfg -u nt_ohfilter)...'
-        $salidaNetcfg = & netcfg.exe -v -u nt_ohfilter 2>&1
+        $salidaNetcfg = & $script:Netcfg -v -u nt_ohfilter 2>&1
         $codigoNetcfg = $LASTEXITCODE
         $salidaNetcfg | ForEach-Object { Write-Host "  $_" }
         if ($codigoNetcfg -ne 0) {
@@ -279,7 +285,7 @@ if ($paquetes -and $paquetes.Count -gt 0) {
     foreach ($paquete in $paquetes) {
         if ($PSCmdlet.ShouldProcess($paquete, 'pnputil /delete-driver /uninstall /force')) {
             Write-Host "Borrando el paquete $paquete del almacen de drivers..."
-            $salidaPnputil = & pnputil.exe /delete-driver $paquete /uninstall /force 2>&1
+            $salidaPnputil = & $script:Pnputil /delete-driver $paquete /uninstall /force 2>&1
             $codigoPnputil = $LASTEXITCODE
             $salidaPnputil | ForEach-Object { Write-Host "  $_" }
             if ($codigoPnputil -eq 3010) {
@@ -300,7 +306,7 @@ if ($paquetes -and $paquetes.Count -gt 0) {
     Write-Host 'Se borrara solo el servicio; puede hacer falta reiniciar para que el'
     Write-Host 'filtro se desenlace del todo.'
     if ($PSCmdlet.ShouldProcess($servicio.Name, 'sc.exe delete (servicio del driver)')) {
-        & sc.exe delete $servicio.Name | Out-Null
+        & $script:Sc delete $servicio.Name | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Salir-ConError ("sc.exe delete $($servicio.Name) fallo (codigo $LASTEXITCODE). " +
                 'Reinicia y repite este script.')
@@ -400,7 +406,7 @@ if ($QuitarTestSigning) {
         if (-not (Confirmar 'Desactivar test-signing ahora?')) {
             Write-Host 'Test-signing se deja como estaba.'
         } elseif ($PSCmdlet.ShouldProcess('arranque de Windows', 'bcdedit /set testsigning off')) {
-            & bcdedit.exe /set testsigning off
+            & $script:Bcdedit /set testsigning off
             if ($LASTEXITCODE -ne 0) {
                 Salir-ConError "bcdedit fallo (codigo $LASTEXITCODE); test-signing sigue activado."
             }
@@ -411,38 +417,50 @@ if ($QuitarTestSigning) {
 }
 
 if ($QuitarCertificado) {
-    $huella = $HuellaCertificado
+    # Por defecto quita raiz Y hoja del proyecto (huellas conocidas);
+    # con -RutaCertificado/-HuellaCertificado, solo ese certificado.
+    $huellas = @()
     if ($RutaCertificado) {
         if (-not (Test-Path $RutaCertificado)) {
             Salir-ConError "no existe el certificado indicado: $RutaCertificado"
         }
-        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path $RutaCertificado).Path)
-        $huella = $cert.Thumbprint
+        $bytes = [IO.File]::ReadAllBytes((Resolve-Path $RutaCertificado).Path)
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+            (,$bytes))
+        $huellas = @($cert.Thumbprint)
         Write-Host ''
-        Write-Host ("Certificado a quitar: {0} (huella {1})" -f $cert.Subject, $huella)
+        Write-Host ("Certificado a quitar: {0} (huella {1})" -f $cert.Subject, $cert.Thumbprint)
+    } elseif ($HuellaCertificado) {
+        $huellas = @(($HuellaCertificado -replace '\s', '').ToUpperInvariant())
+    } else {
+        $huellas = @('901939E87172F757C6B1D46569B415E1AF0725C8',
+                     'BC630D74058B6342DCDC9DAF48B9FF6C46BF5658')
+        Write-Host ''
+        Write-Host 'Certificados del proyecto a quitar (raiz y hoja de prueba).'
     }
-    $huella = ($huella -replace '\s', '').ToUpperInvariant()
     Write-Host 'AVISO: si otros drivers de prueba usan este mismo certificado,'
     Write-Host 'dejaran de poder instalarse/cargar al quitarlo.'
-    if (-not (Confirmar 'Quitar el certificado de Raiz de confianza y Editores de confianza?')) {
+    if (-not (Confirmar 'Quitar el/los certificado(s) de Raiz de confianza y Editores de confianza?')) {
         Write-Host 'El certificado se deja como estaba.'
     } else {
         $quitadoDeAlguno = $false
-        foreach ($almacen in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
-            $encontrados = @(Get-ChildItem $almacen -ErrorAction SilentlyContinue |
-                Where-Object { $_.Thumbprint -eq $huella })
-            if ($encontrados.Count -eq 0) {
-                Write-Host "  No estaba en $almacen."
-            } elseif ($PSCmdlet.ShouldProcess($almacen, "quitar certificado $huella")) {
-                foreach ($c in $encontrados) {
-                    Remove-Item -Path (Join-Path $almacen $c.Thumbprint) -Force
+        foreach ($huella in $huellas) {
+            foreach ($almacen in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
+                $encontrados = @(Get-ChildItem $almacen -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Thumbprint -eq $huella })
+                if ($encontrados.Count -eq 0) {
+                    Write-Host "  $huella no estaba en $almacen."
+                } elseif ($PSCmdlet.ShouldProcess($almacen, "quitar certificado $huella")) {
+                    foreach ($c in $encontrados) {
+                        Remove-Item -Path (Join-Path $almacen $c.Thumbprint) -Force
+                    }
+                    Write-Host "  $huella quitado de $almacen."
+                    $quitadoDeAlguno = $true
                 }
-                Write-Host "  Quitado de $almacen."
-                $quitadoDeAlguno = $true
             }
         }
         if (-not $quitadoDeAlguno -and -not $WhatIfPreference) {
-            Write-Host '  El certificado no estaba en ningun almacen; nada que quitar.'
+            Write-Host '  Ningun certificado estaba en los almacenes; nada que quitar.'
         }
     }
 }

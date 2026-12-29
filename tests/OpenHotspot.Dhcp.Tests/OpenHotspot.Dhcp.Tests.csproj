@@ -33,12 +33,13 @@
     <Compile Include="..\..\src\OpenHotspot.Core\SettingsStore.cs" Link="SettingsStore.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\HotspotValidation.cs" Link="HotspotValidation.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\PasswordGenerator.cs" Link="PasswordGenerator.cs" />
-    <Compile Include="..\..\src\OpenHotspot.Core\DpapiProtector.cs" Link="DpapiProtector.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\DnsBlocklist.cs" Link="DnsBlocklist.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\DnsServer.cs" Link="DnsServer.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\ClientTracker.cs" Link="ClientTracker.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\ClientHistoryStore.cs" Link="ClientHistoryStore.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\IpcProtocol.cs" Link="IpcProtocol.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\SecurityPolicy.cs" Link="SecurityPolicy.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\OwnerSidStore.cs" Link="OwnerSidStore.cs" />
   </ItemGroup>
 
 </Project>

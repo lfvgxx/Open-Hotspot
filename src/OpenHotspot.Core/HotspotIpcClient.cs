@@ -15,10 +15,11 @@
 //   comprueba el PID servidor (GetNamedPipeServerProcessId): si el SCM dice
 //   que el servicio OpenHotspot está corriendo, el PID debe ser exactamente
 //   el del servicio; si no, ServiceImpersonation antes de enviar nada. Si
-//   el servicio no consta corriendo (modo --console de depuración), se
-//   acepta un servidor del mismo usuario que el cliente (que ya podría leer
-//   sus propios ajustes) y se rechaza uno de otro usuario cuando el token
-//   se puede leer.
+//   el servicio no consta corriendo (modo --console de depuración), solo
+//   se acepta un servidor del mismo usuario que el cliente. Todo lo que
+//   no se pueda verificar FALLA CERRADO (A-03): antes, si no se obtenía
+//   el PID/SID del servidor, se dejaba pasar y se enviaba la petición
+//   (con la clave en un saveSettings) a un posible impostor.
 //
 // Uso típico (bloque 2):
 //   var client = new HotspotIpcClient();
@@ -448,27 +449,33 @@ public sealed class HotspotIpcClient
         if (!OperatingSystem.IsWindows())
             return;
 
-        // Comprobación fuerte: si el SCM dice que el servicio está
-        // corriendo, quien atiende el pipe tiene que ser ese proceso.
+        // Fail-closed: sin PID del servidor no hay nada que verificar y
+        // no se envía ni un byte.
         int? serverPid = TryGetServerProcessId(pipe);
-        if (serverPid is not null)
+        if (serverPid is null)
+            throw ImpersonationException();
+
+        WindowsServiceStatus service = WindowsServiceInfo.Query();
+        if (service.IsRunning || service.State == WindowsServiceState.Arrancando)
         {
-            WindowsServiceStatus service = WindowsServiceInfo.Query();
-            if (service.IsRunning && service.ProcessId is int servicePid)
+            // El SCM dice que el servicio corre/arranca: quien atiende
+            // tiene que ser exactamente ese proceso. Si el SCM no da el
+            // PID, tampoco se puede verificar: fail-closed.
+            if (service.ProcessId is not int servicePid
+                || servicePid != serverPid.Value)
             {
-                if (servicePid != serverPid.Value)
-                    throw ImpersonationException();
-                return; // es el servicio de verdad
+                throw ImpersonationException();
             }
+            return; // es el servicio de verdad
         }
 
+        // Servicio detenido/no instalado: solo puede ser el modo
+        // --console de depuración del propio usuario. SYSTEM u otro
+        // usuario atendiendo el pipe con el servicio parado es un
+        // impostor (o un resto que no debe recibir la clave).
         string? serverSid = TryGetServerUserSid(pipe);
         if (serverSid is null)
-            return; // no se pudo comprobar: ver comentario de cabecera
-
-        const string systemSid = "S-1-5-18";
-        if (string.Equals(serverSid, systemSid, StringComparison.OrdinalIgnoreCase))
-            return;
+            throw ImpersonationException();
 
         string? currentSid = null;
         try
@@ -478,11 +485,11 @@ public sealed class HotspotIpcClient
         }
         catch
         {
-            // Sin SID propio no se puede comparar; se deja pasar.
+            // Sin SID propio no se puede comparar: fail-closed.
         }
 
-        if (currentSid is not null
-            && !string.Equals(serverSid, currentSid, StringComparison.OrdinalIgnoreCase))
+        if (currentSid is null
+            || !string.Equals(serverSid, currentSid, StringComparison.OrdinalIgnoreCase))
         {
             throw ImpersonationException();
         }

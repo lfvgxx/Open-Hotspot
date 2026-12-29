@@ -21,6 +21,8 @@
 
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace OpenHotspot.Core;
 
@@ -150,30 +152,45 @@ public sealed class DnsBlocklist
 
         try
         {
-            var info = new FileInfo(path);
-            if (!info.Exists)
+            // A-06: el servicio corre como SYSTEM. Una ruta local con un
+            // junction a \\atacante\share le haria conectar por SMB con
+            // la cuenta de maquina (fuga Net-NTLM) aunque el texto de la
+            // ruta pareciera local. Se rechaza cualquier componente
+            // reparse, unidad de red y destino final UNC/dispositivo, y
+            // se lee del handle ya abierto (no reabrir por ruta).
+            if (PathHasReparseComponent(path))
             {
                 error =
-                    $"No existe la lista de bloqueo DNS \"{path}\". " +
-                    "Crea el archivo (formato hosts, un dominio por línea) " +
-                    "o quita la ruta de los ajustes; mientras tanto se " +
-                    "sigue sin bloqueo por lista.";
+                    $"La lista de bloqueo DNS \"{path}\" pasa por un " +
+                    "enlace/junction y no se carga: podria apuntar a una " +
+                    "ruta de red. Apunta directamente al archivo local real.";
                 return false;
             }
 
-            if (info.Length > MaxFileBytes)
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length > MaxFileBytes)
             {
                 error =
                     $"La lista de bloqueo DNS \"{path}\" ocupa " +
-                    $"{info.Length / (1024 * 1024)} MiB y supera el máximo " +
+                    $"{stream.Length / (1024 * 1024)} MiB y supera el máximo " +
                     $"de {MaxFileBytes / (1024 * 1024)} MiB; no se carga. " +
                     "Revisa que sea el archivo correcto.";
                 return false;
             }
+            if (!IsSafeLocalFinalPath(stream, path, out string? unsafeReason))
+            {
+                error =
+                    $"La lista de bloqueo DNS \"{path}\" no se carga: " +
+                    unsafeReason;
+                return false;
+            }
 
-            // Lectura en flujo: listas de cientos de miles de líneas no
-            // necesitan cargarse enteras en memoria como texto.
-            blocklist = Parse(File.ReadLines(path), out int skipped);
+            using var reader = new StreamReader(stream);
+            var lines = new List<string>();
+            while (reader.ReadLine() is { } line)
+                lines.Add(line);
+            blocklist = Parse(lines, out int skipped);
             if (blocklist.Count == 0)
             {
                 error =
@@ -208,6 +225,105 @@ public sealed class DnsBlocklist
             return false;
         }
     }
+
+
+    /// <summary>
+    /// True si algun componente existente de la ruta (carpetas o el
+    /// propio archivo) es un reparse point: junction o symlink. Un
+    /// usuario estandar puede crear junctions sin elevar, asi que una
+    /// ruta "local" puede redirigir a un UNC ajeno (A-06).
+    /// </summary>
+    internal static bool PathHasReparseComponent(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path.Trim());
+            string? current = Path.GetPathRoot(full);
+            if (current is null)
+                return true;
+            string rest = full[current.Length..];
+            foreach (string part in rest.Split(
+                         Path.DirectorySeparatorChar,
+                         Path.AltDirectorySeparatorChar))
+            {
+                if (part.Length == 0)
+                    continue;
+                current = Path.Combine(current, part);
+                if (!File.Exists(current) && !Directory.Exists(current))
+                    return false; // no existe: TryLoad dara el error de siempre
+                if ((File.GetAttributes(current)
+                     & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch
+        {
+            return true; // ante la duda, no cargar
+        }
+    }
+
+    /// <summary>
+    /// Destino real del handle abierto: debe ser un archivo en una
+    /// unidad local fija/extraible, nunca UNC (\\?\UNC\...), dispositivo
+    /// (\\.\...) ni unidad de red mapeada.
+    /// </summary>
+    private static bool IsSafeLocalFinalPath(
+        FileStream stream, string requestedPath, out string? reason)
+    {
+        reason = null;
+        if (!OperatingSystem.IsWindows())
+            return true;
+
+        var buffer = new StringBuilder(1024);
+        uint length = GetFinalPathNameByHandle(
+            stream.SafeFileHandle.DangerousGetHandle(),
+            buffer, (uint)buffer.Capacity, 0);
+        if (length == 0 || length >= buffer.Capacity)
+        {
+            reason = "no se pudo verificar el destino real del archivo.";
+            return false;
+        }
+        string final = buffer.ToString();
+        if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)
+            || final.StartsWith(@"\\.\", StringComparison.Ordinal)
+            || final.StartsWith(@"\\\\", StringComparison.Ordinal))
+        {
+            reason = "el destino real es una ruta de red o dispositivo.";
+            return false;
+        }
+        string local = final.StartsWith(@"\\?\", StringComparison.Ordinal)
+            ? final[4..]
+            : final;
+        string? root = Path.GetPathRoot(local);
+        if (root is null || root.Length < 2 || root[1] != ':')
+        {
+            reason = "el destino real no esta en una unidad local.";
+            return false;
+        }
+        try
+        {
+            var drive = new DriveInfo(root);
+            if (drive.DriveType == DriveType.Network)
+            {
+                reason = "el destino real esta en una unidad de red.";
+                return false;
+            }
+        }
+        catch
+        {
+            reason = "no se pudo verificar el tipo de unidad del destino.";
+            return false;
+        }
+        _ = requestedPath;
+        return true;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandle(
+        IntPtr file, StringBuilder filePath, uint filePathLength, uint flags);
 
     private static bool TryAdd(HashSet<string> domains, string candidate)
     {

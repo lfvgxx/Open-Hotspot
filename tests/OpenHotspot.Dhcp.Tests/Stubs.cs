@@ -29,11 +29,71 @@ internal static class Diagnostics
 public static class RestrictedFileSecurity
 {
     public static void WriteAllTextRestricted(
-        string path, string contents, HotspotLogger? log = null)
+        string path, string contents, HotspotLogger? log = null,
+        bool grantCurrentUser = true)
     {
         string? directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
         File.WriteAllText(path, contents);
+    }
+
+    public static void CopyRestricted(
+        string sourcePath, string destinationPath, HotspotLogger? log = null,
+        int keepNewest = 3) =>
+        File.Copy(sourcePath, destinationPath, overwrite: true);
+
+    public static void EnsureRestrictedDirectory(
+        string directory, bool grantCurrentUser = true,
+        HotspotLogger? log = null, IEnumerable<string>? extraUserSids = null) =>
+        Directory.CreateDirectory(directory);
+
+    public static void ApplyRestrictedAclToExistingFile(
+        string path, HotspotLogger? log = null)
+    {
+    }
+
+    public static IReadOnlyList<string> ReadExplicitUserSidValues(string path) =>
+        Array.Empty<string>();
+}
+
+/// <summary>
+/// Doble de DPAPI para tests en Linux: "protege" con base64 reversible.
+/// FailForTests simula que DPAPI no puede proteger (M-01 fail-closed).
+/// </summary>
+internal static class DpapiProtector
+{
+    public static bool FailForTests { get; set; }
+
+    public static bool TryProtect(string plaintext, out string? base64Blob)
+    {
+        if (FailForTests)
+        {
+            base64Blob = null;
+            return false;
+        }
+        base64Blob = Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes("test:" + plaintext));
+        return true;
+    }
+
+    public static bool TryUnprotect(string base64Blob, out string? plaintext)
+    {
+        plaintext = null;
+        if (FailForTests)
+            return false;
+        try
+        {
+            string decoded = System.Text.Encoding.UTF8.GetString(
+                Convert.FromBase64String(base64Blob));
+            if (!decoded.StartsWith("test:", StringComparison.Ordinal))
+                return false;
+            plaintext = decoded[5..];
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
     }
 }

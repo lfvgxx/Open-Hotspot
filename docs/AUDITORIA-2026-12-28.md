@@ -385,3 +385,84 @@ debe decir 0.5, `inject-test`, red propia con teléfono/Xbox). Las
 fases 2-4 (seguridad
 IPC/ACL/scripts, fiabilidad del servicio, medios/bajos restantes)
 siguen en el orden del informe externo. T014 sigue abierta.
+
+
+## Seguimiento 2026-12-28 noche (4): auditoria externa, Fase 2 (seguridad)
+
+Driver 0.5 validado en el PC de Leo (RUNNING, inject-test en ambas
+direcciones, telefono con internet en red propia). Fase 2 = IPC, ACL,
+scripts y certificado, sin tocar driver ni INF (los scripts dentro del
+zip del paquete se actualizaron a los de `scripts/driver/`; INF/SYS/CAT/
+CER del zip verificados byte a byte identicos, zip nuevo 47.686 bytes
+SHA-256 `ecb18b65431876e487c6dd8b68b0ba20b3ee1ff55ea053630dc1beb547a86597`).
+
+- **A-01 corregido**: `instalar-servicio.ps1` ya no registra el servicio
+  LocalSystem apuntando al arbol del proyecto. Publica la salida de
+  build en `%ProgramFiles%\OpenHotspot\Service` verificando SHA-256 de
+  cada archivo, DACL protegida (SYSTEM/Administradores total, Usuarios
+  lectura/ejecucion), registra el SID instalador como propietario,
+  DACL de servicio restrictiva con `sc.exe sdset` y rutas absolutas de
+  System32 en todos los scripts. `instalar-driver.ps1` hace staging del
+  paquete y de ohfilterctl en ProgramFiles (hash verificado) antes de
+  instalar/ejecutar elevado. Flujo de Leo: compilar como siempre y
+  repetir `instalar-servicio.ps1` para publicar; volver atras con
+  `desinstalar-servicio.ps1 -QuitarArchivos`.
+- **A-07 corregido**: certificado raiz/hoja leidos una sola vez a
+  memoria, huella esperada del proyecto exigida (raiz
+  `901939E8...25C8`, hoja `BC630D74...5658`, parametros para rotacion),
+  sujeto/emisor y EKU/CA validados, confirmacion explicita antes de
+  Raiz de confianza (salvo que ya este), importacion del objeto ya
+  validado con X509Store (sin TOCTOU de relectura).
+  `desinstalar-driver.ps1 -QuitarCertificado` quita por defecto raiz y
+  hoja del proyecto.
+- **A-02 corregido**: cada conexion IPC se autentica impersonando al
+  cliente (SID, sesion, elevacion) y cada metodo se autoriza con
+  `SecurityPolicy`: propietario registrado (`owner-sid.txt` del
+  instalador o ACE de usuario concreto en settings.json; migracion por
+  reclamacion del primer usuario si no hay ninguno), administrador
+  elevado o SYSTEM controlan y ven la clave; otro usuario interactivo
+  solo `ping`. `getSettings` ademas redacta la clave si el llamante no
+  puede verla. La app/ohctl de Leo sin elevar siguen funcionando como
+  propietario.
+- **A-03 corregido**: verificacion del servidor del pipe fail-closed.
+  Sin PID del servidor, SCM corriendo sin PID coincidente, o servidor
+  que no es el propio usuario con el servicio parado: no se envia nada.
+  El modo directo sin servicio se sigue ofreciendo igual.
+- **A-04/M-02 corregidos**: el temporal restringido nace ya con la DACL
+  puesta (CreateFileW con SECURITY_ATTRIBUTES, sin ventana heredada),
+  si la ACL no se puede aplicar/verificar la escritura falla y no se
+  publica, y solo se preservan cuentas concretas S-1-5-21/S-1-12-1,
+  nunca grupos amplios.
+- **A-05 corregido**: carpeta base y logs con DACL protegida propia
+  concediendo al propietario, rechazo de reparse points en rutas de
+  datos, `runtime-state.json`/`stop-request` con escritura restringida
+  y lectura acotada, `settings.json` con tope de 256 KiB y rechazo de
+  junction, y `own-network-state.json` autenticado con DPAPI y ACL solo
+  SYSTEM/Administradores (el formato antiguo en claro ya no se procesa;
+  si quedara un NAT huerfano, aviso con Get-NetNat).
+- **A-06 corregido**: blocklist DNS rechaza cualquier componente
+  junction/symlink, unidad de red y destino final UNC/dispositivo
+  verificado sobre el handle abierto (GetFinalPathNameByHandle), y lee
+  de ese handle.
+- **M-01 corregido**: sin DPAPI, Save falla cerrado y no guarda la clave
+  en claro (adios plain-fallback); copias .bak con DACL restrictiva y
+  poda a las 3 ultimas.
+- **M-03 corregido**: primera instancia del pipe con
+  FILE_FLAG_FIRST_PIPE_INSTANCE (si el nombre esta ocupado por otro
+  proceso, el servicio no se suma a su pipe), maximo 4 conexiones por
+  SID, timeout de escritura 10 s, maximo 15 min y 1000 peticiones por
+  conexion (ya existian 8 instancias y 30 s por linea).
+- **M-04 corregido (ACL y saneamiento; poda/rotacion sigue en M-12,
+  fase 4)**: logs con DACL restrictiva de carpeta y archivo, SSID/clave/
+  nombres con caracteres de control rechazados, y el logger sanea
+  controles y marca los saltos de linea como continuacion para que no
+  inyecten lineas falsas.
+
+Verificacion: solucion Release 0 errores, 0 avisos
+(EnableWindowsTargeting en la VM Linux); tests NAT 104, DHCP/DNS/etc
+74 (12 nuevos de esta fase: autorizacion IPC, SIDs preservables,
+saneamiento, blocklist por symlink, settings gigante, DPAPI
+fail-closed), UPnP 56. Sin pwsh en la VM: sintaxis PowerShell revisada
+a mano, pendiente de la prueba en el PC de Leo (reinstalar servicio
+desde ProgramFiles, app/ohctl sin administrador como propietario,
+telefono navegando). T014 sigue abierta. Fases 3-4 pendientes.

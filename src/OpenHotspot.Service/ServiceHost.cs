@@ -72,6 +72,17 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     /// </summary>
     public void Start()
     {
+        // Carpeta de datos con DACL restrictiva concediendo al
+        // propietario registrado, para no dejarlo fuera al crearla
+        // como SYSTEM (A-05).
+        try { AppPaths.EnsureBaseDirectory(); }
+        catch (Exception ex)
+        {
+            _log.Error(
+                "No se pudo asegurar la carpeta de datos con ACL " +
+                "restrictiva; se sigue y las escrituras restringidas " +
+                "fallarán cerradas si no es segura.", ex);
+        }
         lock (_settingsGate)
             _settings = SettingsStore.Load();
         _engine.NoteUpnpEnabledSetting(_settings.UpnpEnabled);
@@ -195,7 +206,8 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     // ---- Métodos IPC ----
 
     public async Task<object?> HandleAsync(
-        string method, JsonElement? parameters, CancellationToken cancellationToken)
+        string method, JsonElement? parameters, IpcCallerContext caller,
+        CancellationToken cancellationToken)
     {
         switch (method)
         {
@@ -209,8 +221,13 @@ internal sealed class ServiceHost : IHotspotIpcHandler
 
             case "getSettings":
             {
-                HotspotSettings settings = ReloadSettings();
-                return new IpcSettingsResult(Clone(settings));
+                HotspotSettings settings = Clone(ReloadSettings());
+                // Defensa en profundidad (A-02): la autorización por
+                // método ya exige propietario/admin/SYSTEM, pero la
+                // clave no sale en claro a nadie más aunque eso cambie.
+                if (!SecurityPolicy.CanSeeWifiPassword(caller.Kind))
+                    settings.Password = "";
+                return new IpcSettingsResult(settings);
             }
 
             case "saveSettings":

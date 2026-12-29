@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 
 $paquetes = @(
-    @{ Zip = 'ohfilter-full-package.zip';     Sha256 = 'ae8b07f33737f8bfe4e9ca2dea73ad6db00200ee558bcbbbe65993361b2f3b72' }
+    @{ Zip = 'ohfilter-full-package.zip';     Sha256 = 'ecb18b65431876e487c6dd8b68b0ba20b3ee1ff55ea053630dc1beb547a86597' }
 )
 
 $aqui = $PSScriptRoot

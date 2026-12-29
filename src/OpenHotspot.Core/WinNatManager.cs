@@ -748,10 +748,36 @@ internal sealed class WinNatManager
     {
         try
         {
-            if (!File.Exists(AppPaths.OwnNetworkStatePath))
+            var info = new FileInfo(AppPaths.OwnNetworkStatePath);
+            if (!info.Exists)
                 return null;
+            if (info.Length > 256 * 1024
+                || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                _log.Warn(
+                    "own-network-state.json es demasiado grande o un " +
+                    "enlace/junction; no se procesa. Si quedo un NAT " +
+                    "huerfano, revisalo con Get-NetNat.");
+                return null;
+            }
             string json = File.ReadAllText(AppPaths.OwnNetworkStatePath);
-            return JsonSerializer.Deserialize<OwnNetworkState>(json, StateJsonOptions);
+            // Autenticado con DPAPI (A-05): el servicio SYSTEM no debe
+            // ejecutar el deshacer que dicte un JSON plantado por otro
+            // usuario. El formato antiguo en claro ya no se acepta.
+            if (JsonNode.Parse(json) is JsonObject root
+                && root["ProtectedState"]?.GetValue<string>() is { } blob
+                && DpapiProtector.TryUnprotect(blob, out string? clear)
+                && clear is not null)
+            {
+                return JsonSerializer.Deserialize<OwnNetworkState>(
+                    clear, StateJsonOptions);
+            }
+            _log.Warn(
+                "own-network-state.json no esta autenticado con DPAPI " +
+                "(formato antiguo o archivo plantado); no se procesa. " +
+                "Si quedo un NAT huerfano de una sesion anterior, " +
+                "revisalo con Get-NetNat y borra el archivo a mano.");
+            return null;
         }
         catch (Exception ex) when (ex is IOException
                                        or UnauthorizedAccessException
@@ -795,8 +821,21 @@ internal sealed class WinNatManager
         try
         {
             string json = JsonSerializer.Serialize(state, StateJsonOptions);
+            if (!DpapiProtector.TryProtect(json, out string? blob)
+                || blob is null)
+            {
+                throw new IOException(
+                    "DPAPI no pudo autenticar own-network-state.json.");
+            }
+            string wrapped = new JsonObject
+            {
+                ["ProtectedState"] = blob,
+            }.ToJsonString(StateJsonOptions);
+            // Solo SYSTEM/Administradores: ni siquiera el propietario
+            // necesita escribir el estado que SYSTEM deshara.
             RestrictedFileSecurity.WriteAllTextRestricted(
-                AppPaths.OwnNetworkStatePath, json, _log);
+                AppPaths.OwnNetworkStatePath, wrapped, _log,
+                grantCurrentUser: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

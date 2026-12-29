@@ -27,7 +27,13 @@ public static class RuntimeStateStore
     {
         try
         {
-            if (!File.Exists(AppPaths.RuntimeStatePath))
+            var info = new FileInfo(AppPaths.RuntimeStatePath);
+            if (!info.Exists)
+                return null;
+            // Un runtime-state gigante plantado no debe agotar memoria.
+            if (info.Length > 64 * 1024)
+                return null;
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
                 return null;
 
             string json = File.ReadAllText(AppPaths.RuntimeStatePath);
@@ -46,8 +52,9 @@ public static class RuntimeStateStore
     /// </summary>
     public static void RequestStop()
     {
-        AppPaths.EnsureBaseDirectory();
-        File.WriteAllText(
+        // Con DACL restrictiva: solo propietario/SYSTEM/Administradores
+        // pueden pedir la parada creando este archivo (A-05).
+        RestrictedFileSecurity.WriteAllTextRestricted(
             AppPaths.StopRequestPath,
             DateTimeOffset.Now.ToString("o"));
     }
@@ -59,8 +66,7 @@ public static class RuntimeStateStore
 
     internal static void WriteState(HotspotRuntimeState state)
     {
-        AppPaths.EnsureBaseDirectory();
-        File.WriteAllText(
+        RestrictedFileSecurity.WriteAllTextRestricted(
             AppPaths.RuntimeStatePath,
             JsonSerializer.Serialize(state, JsonOptions));
     }

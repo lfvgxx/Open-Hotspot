@@ -2,15 +2,20 @@
 // formato y la lista de métodos; este archivo es el transporte seguro:
 //
 //  - ACL del pipe: SYSTEM y Administradores con control total, y el usuario
-//    interactivo local (SID S-1-5-4, "Interactive") con lectura/escritura.
-//    Nadie más puede conectar: ni otros usuarios sin sesión interactiva, ni
-//    procesos de red (el pipe es local). En un PC de un solo usuario, que es
-//    el caso de Open Hotspot, esto significa "Leo en su sesión puede
-//    controlar su hotspot sin elevar; el resto no". Matiz honesto: si hay
-//    varias sesiones interactivas a la vez (cambio rápido de usuario),
-//    cualquiera de ellas puede controlar el hotspot; es el compromiso para
-//    que la ACL no quede atada a un usuario concreto que puede no haber
-//    iniciado sesión aún cuando el servicio arranca con Windows.
+//    interactivo local (SID S-1-5-4, "Interactive") con lectura/escritura
+//    para poder conectar. Conectar no es autorizar (A-02): cada conexión
+//    se autentica impersonando al cliente (SID + sesión + elevación) y
+//    cada método se autoriza con SecurityPolicy: solo el propietario
+//    registrado (OwnerSidStore), un administrador elevado o SYSTEM pueden
+//    controlar el hotspot o ver la clave Wi-Fi; otro usuario interactivo
+//    solo puede hacer ping. Así el cambio rápido de usuario ya no da el
+//    control a cualquier sesión.
+//  - La primera instancia se crea con FILE_FLAG_FIRST_PIPE_INSTANCE: si
+//    otro proceso ya ocupó el nombre del pipe, el servicio no se suma a
+//    su pipe (fail-closed) y lo registra; el cliente además verifica que
+//    quien atiende es el PID del servicio (A-03/M-03).
+//  - Límites anti-DoS: 8 instancias, máximo 4 conexiones por SID, 30 s
+//    por línea, 10 s por escritura, 15 min y 1000 peticiones por conexión.
 //  - Líneas acotadas: petición > 64 KiB -> error MessageTooLarge y cierre.
 //    Sin esto, un cliente local podría hacer crecer la memoria sin límite
 //    mandando una "línea" infinita.
@@ -44,7 +49,8 @@ namespace OpenHotspot.Core;
 public interface IHotspotIpcHandler
 {
     Task<object?> HandleAsync(
-        string method, JsonElement? parameters, CancellationToken cancellationToken);
+        string method, JsonElement? parameters, IpcCallerContext caller,
+        CancellationToken cancellationToken);
 }
 
 public sealed class HotspotIpcServer : IDisposable
@@ -63,6 +69,14 @@ public sealed class HotspotIpcServer : IDisposable
         _connections = new();
     private long _lastAcceptWarnTicks;
     private bool _disposed;
+    private bool _firstInstanceCreated;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int>
+        _connectionsBySid = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxConnectionsPerSid = 4;
+    private const int MaxRequestsPerConnection = 1000;
+    private static readonly TimeSpan MaxConnectionDuration =
+        TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(10);
 
     public HotspotIpcServer(IHotspotIpcHandler handler, HotspotLogger? logger = null)
         : this(handler, IpcProtocol.PipeName, logger)
@@ -205,10 +219,18 @@ public sealed class HotspotIpcServer : IDisposable
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             PipeAccessRights.FullControl, AccessControlType.Allow));
-        // Usuario con sesión interactiva local (quien está delante del PC).
+        // Usuario con sesión interactiva local: puede conectar, pero la
+        // autorización por método decide qué puede hacer (ver cabecera).
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
             PipeAccessRights.ReadWrite, AccessControlType.Allow));
+
+        if (!_firstInstanceCreated && OperatingSystem.IsWindows())
+        {
+            NamedPipeServerStream first = CreateFirstPipeInstance(security);
+            _firstInstanceCreated = true;
+            return first;
+        }
 
         return NamedPipeServerStreamAcl.Create(
             _pipeName,
@@ -221,23 +243,119 @@ public sealed class HotspotIpcServer : IDisposable
             pipeSecurity: security);
     }
 
+    /// <summary>
+    /// Primera instancia con FILE_FLAG_FIRST_PIPE_INSTANCE vía
+    /// CreateNamedPipeW: si el nombre ya lo ocupó otro proceso, falla
+    /// (ERROR_ACCESS_DENIED) en vez de sumarse a un pipe ajeno que
+    /// podría cosechar la clave Wi-Fi de un saveSettings.
+    /// </summary>
+    private NamedPipeServerStream CreateFirstPipeInstance(PipeSecurity security)
+    {
+        byte[] descriptor = security.GetSecurityDescriptorBinaryForm();
+        IntPtr descriptorPtr = Marshal.AllocHGlobal(descriptor.Length);
+        try
+        {
+            Marshal.Copy(descriptor, 0, descriptorPtr, descriptor.Length);
+            var attributes = new SecurityAttributes
+            {
+                Length = Marshal.SizeOf<SecurityAttributes>(),
+                SecurityDescriptor = descriptorPtr,
+                InheritHandle = false,
+            };
+            const uint pipeAccessDuplex = 0x00000003;
+            const uint fileFlagFirstPipeInstance = 0x00080000;
+            const uint fileFlagOverlapped = 0x40000000;
+            const uint pipeTypeByte = 0x00000000;
+            const uint pipeReadModeByte = 0x00000000;
+            const uint pipeWait = 0x00000000;
+            const uint pipeRejectRemoteClients = 0x00000008;
+            Microsoft.Win32.SafeHandles.SafePipeHandle handle = CreateNamedPipe(
+                @"\\.\pipe\" + _pipeName,
+                pipeAccessDuplex | fileFlagFirstPipeInstance | fileFlagOverlapped,
+                pipeTypeByte | pipeReadModeByte | pipeWait
+                    | pipeRejectRemoteClients,
+                MaxServerInstances,
+                16 * 1024, 16 * 1024, 0, ref attributes);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new IOException(
+                    $"No se pudo crear la primera instancia del pipe IPC " +
+                    $"(error {error}). Si es ERROR_ACCESS_DENIED (5), otro " +
+                    "proceso ya ocupó el nombre del pipe: el servicio no " +
+                    "se suma a un pipe ajeno. Revisa qué programa lo usa " +
+                    "y reinicia el servicio Open Hotspot.");
+            }
+            return new NamedPipeServerStream(
+                PipeDirection.InOut, isAsync: true, isConnected: false, handle);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(descriptorPtr);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode,
+        ExactSpelling = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafePipeHandle CreateNamedPipe(
+        string name, uint openMode, uint pipeMode, uint maxInstances,
+        uint outBufferSize, uint inBufferSize, uint defaultTimeout,
+        ref SecurityAttributes securityAttributes);
+
     private async Task HandleConnectionAsync(
         NamedPipeServerStream pipe, CancellationToken shutdownToken)
     {
         int clientPid = TryGetClientProcessId(pipe);
+        IpcCallerContext caller = AuthenticateClient(pipe, clientPid);
+        string sidKey = caller.UserSid ?? $"pid:{clientPid}";
+        int sidConnections = _connectionsBySid.AddOrUpdate(
+            sidKey, 1, (_, count) => count + 1);
+        if (sidConnections > MaxConnectionsPerSid)
+        {
+            _connectionsBySid.AddOrUpdate(sidKey, 0, (_, count) => count - 1);
+            _log.Warn(
+                $"IPC: cliente PID {clientPid} supera el máximo de " +
+                $"{MaxConnectionsPerSid} conexiones simultáneas por " +
+                "usuario; se cierra.");
+            pipe.Dispose();
+            return;
+        }
         var reader = new BoundedLineReader(pipe);
         // Sin línea de conectado/desconectado: una conexión por llamada
         // y refresco de la app cada 1 s = ruido que tapa el log. El PID
         // sigue saliendo en los avisos/errores de esta conexión.
+        using var connectionCts = CancellationTokenSource
+            .CreateLinkedTokenSource(shutdownToken);
+        connectionCts.CancelAfter(MaxConnectionDuration);
+        CancellationToken connectionToken = connectionCts.Token;
+        int requestCount = 0;
         try
         {
-            while (pipe.IsConnected && !shutdownToken.IsCancellationRequested)
+            while (pipe.IsConnected && !connectionToken.IsCancellationRequested)
             {
+                if (++requestCount > MaxRequestsPerConnection)
+                {
+                    _log.Warn(
+                        $"IPC: cliente PID {clientPid} supera el máximo de " +
+                        $"{MaxRequestsPerConnection} peticiones por " +
+                        "conexión; se cierra.");
+                    break;
+                }
                 // Timeout de lectura por línea: 8 clientes ociosos que
                 // conectan y no envían agotaban las instancias del
                 // pipe y bloqueaban el control indefinidamente.
                 using var readCts = CancellationTokenSource
-                    .CreateLinkedTokenSource(shutdownToken);
+                    .CreateLinkedTokenSource(connectionToken);
                 readCts.CancelAfter(TimeSpan.FromSeconds(30));
                 BoundedLineReader.Result line;
                 try
@@ -247,7 +365,7 @@ public sealed class HotspotIpcServer : IDisposable
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
-                    when (!shutdownToken.IsCancellationRequested)
+                    when (!connectionToken.IsCancellationRequested)
                 {
                     _log.Warn(
                         $"IPC: cliente PID {clientPid} sin enviar una " +
@@ -265,13 +383,14 @@ public sealed class HotspotIpcServer : IDisposable
                         "MessageTooLarge",
                         $"La petición supera el tamaño máximo de " +
                         $"{IpcProtocol.MaxRequestBytes / 1024} KiB y se ha rechazado."),
-                        shutdownToken).ConfigureAwait(false);
+                        connectionToken).ConfigureAwait(false);
                     break; // tras un mensaje gigante no se sigue en esta conexión
                 }
 
-                string response = await DispatchAsync(line.Text!, shutdownToken)
+                string response = await DispatchAsync(
+                        line.Text!, caller, connectionToken)
                     .ConfigureAwait(false);
-                await WriteResponseAsync(pipe, response, shutdownToken)
+                await WriteResponseAsync(pipe, response, connectionToken)
                     .ConfigureAwait(false);
             }
         }
@@ -289,11 +408,98 @@ public sealed class HotspotIpcServer : IDisposable
         }
         finally
         {
+            _connectionsBySid.AddOrUpdate(sidKey, 0, (_, count) => count - 1);
             pipe.Dispose();
         }
     }
 
-    private async Task<string> DispatchAsync(string requestJson, CancellationToken ct)
+    /// <summary>
+    /// Autentica al cliente impersonándolo en el pipe: SID, sesión y si
+    /// es SYSTEM o administrador elevado. Sin SID legible queda Unknown
+    /// y la autorización le niega todo (fail-closed).
+    /// </summary>
+    private IpcCallerContext AuthenticateClient(
+        NamedPipeServerStream pipe, int clientPid)
+    {
+        string? userSid = null;
+        int? sessionId = null;
+        bool isSystem = false;
+        bool isElevatedAdmin = false;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                pipe.RunAsClient(() =>
+                {
+                    using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                    userSid = identity.User?.Value;
+                    isSystem = identity.IsSystem;
+                    var principal = new WindowsPrincipal(identity);
+                    isElevatedAdmin = IsTokenElevated(identity)
+                        && principal.IsInRole(
+                            WindowsBuiltInRole.Administrator);
+                    sessionId = TryGetTokenSessionId(identity);
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(
+                $"IPC: no se pudo autenticar al cliente PID {clientPid} " +
+                $"({ex.GetType().Name}); se le niega todo salvo nada.");
+            return IpcCallerContext.Unknown with { ProcessId = clientPid };
+        }
+
+        IpcCallerKind kind = SecurityPolicy.ClassifyIpcCaller(
+            userSid, isSystem, isElevatedAdmin, OwnerSidStore.ReadOwnerSids(_log));
+        return new IpcCallerContext(kind, userSid, sessionId, clientPid);
+    }
+
+    private static bool IsTokenElevated(WindowsIdentity identity)
+    {
+        // TokenElevation (20): TOKEN_ELEVATION { DWORD TokenIsElevated }.
+        return TryGetTokenUInt32(identity, 20, out uint elevated)
+            && elevated != 0;
+    }
+
+    private static int? TryGetTokenSessionId(WindowsIdentity identity) =>
+        TryGetTokenUInt32(identity, 12, out uint session)
+            ? (int)session
+            : null;
+
+    private static bool TryGetTokenUInt32(
+        WindowsIdentity identity, int infoClass, out uint value)
+    {
+        value = 0;
+        IntPtr buffer = Marshal.AllocHGlobal(sizeof(uint));
+        try
+        {
+            if (!GetTokenInformation(
+                    identity.Token, infoClass, buffer, sizeof(uint), out _))
+            {
+                return false;
+            }
+            value = (uint)Marshal.ReadInt32(buffer);
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle, int tokenInformationClass, IntPtr tokenInformation,
+        int tokenInformationLength, out int returnLength);
+
+    private async Task<string> DispatchAsync(
+        string requestJson, IpcCallerContext caller, CancellationToken ct)
     {
         JsonNode? id = null;
         string method = "(sin método)";
@@ -345,6 +551,30 @@ public sealed class HotspotIpcServer : IDisposable
                         string.Join(", ", IpcProtocol.Methods.Order()) + ".");
                 }
 
+                // Autorización por método (A-02). Migración: si aún no
+                // hay propietario registrado, el primer usuario
+                // interactivo que pide ajustes/arranca lo reclama.
+                IpcCallerContext effectiveCaller = caller;
+                if (caller.Kind == IpcCallerKind.OtherInteractive
+                    && method is "getSettings" or "saveSettings" or "start"
+                    && OwnerSidStore.TryClaimOwner(caller.UserSid, _log))
+                {
+                    effectiveCaller = caller with { Kind = IpcCallerKind.Owner };
+                }
+                if (!SecurityPolicy.AuthorizeIpcMethod(
+                        method, effectiveCaller.Kind))
+                {
+                    _log.Warn(
+                        $"IPC {method}: denegado a cliente " +
+                        $"{effectiveCaller.Kind} PID {caller.ProcessId} " +
+                        $"sesión {caller.SessionId?.ToString() ?? "?"}.");
+                    return ErrorResponse(id, "AccessDenied",
+                        "Tu sesión no es la propietaria de Open Hotspot en " +
+                        "este PC, así que no puede controlar el hotspot ni " +
+                        "ver su clave. Usa la sesión del usuario que lo " +
+                        "instaló o ejecuta la app como administrador.");
+                }
+
                 JsonElement? parameters = null;
                 if (root.TryGetProperty("params", out JsonElement paramsElement)
                     && paramsElement.ValueKind != JsonValueKind.Null)
@@ -359,7 +589,7 @@ public sealed class HotspotIpcServer : IDisposable
                 }
 
                 object? result = await _handler
-                    .HandleAsync(method, parameters, ct)
+                    .HandleAsync(method, parameters, effectiveCaller, ct)
                     .ConfigureAwait(false);
 
                 var response = new JsonObject
@@ -430,8 +660,12 @@ public sealed class HotspotIpcServer : IDisposable
         NamedPipeServerStream pipe, string json, CancellationToken ct)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
-        await pipe.WriteAsync(bytes, ct).ConfigureAwait(false);
-        await pipe.FlushAsync(ct).ConfigureAwait(false);
+        // Un cliente que no lee no puede ocupar la instancia para
+        // siempre: escritura con timeout propio (M-03).
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        writeCts.CancelAfter(WriteTimeout);
+        await pipe.WriteAsync(bytes, writeCts.Token).ConfigureAwait(false);
+        await pipe.FlushAsync(writeCts.Token).ConfigureAwait(false);
     }
 
     private static int TryGetClientProcessId(NamedPipeServerStream pipe)

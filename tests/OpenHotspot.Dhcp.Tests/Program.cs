@@ -757,6 +757,107 @@ const string Other = "AA:BB:CC:DD:EE:FF";
         "DNS: sondas Apple/Windows tambien exentas, resto no");
 }
 
+
+// Fase 2 auditoria: autorizacion IPC, SIDs preservables, saneamiento.
+{
+    Check(SecurityPolicy.AuthorizeIpcMethod("getSettings", IpcCallerKind.Owner)
+        && SecurityPolicy.AuthorizeIpcMethod("start", IpcCallerKind.Administrator)
+        && SecurityPolicy.AuthorizeIpcMethod("stop", IpcCallerKind.System),
+        "IPC auth: propietario/admin/SYSTEM pueden controlar");
+    Check(!SecurityPolicy.AuthorizeIpcMethod("getSettings", IpcCallerKind.OtherInteractive)
+        && !SecurityPolicy.AuthorizeIpcMethod("saveSettings", IpcCallerKind.OtherInteractive)
+        && !SecurityPolicy.AuthorizeIpcMethod("start", IpcCallerKind.OtherInteractive)
+        && !SecurityPolicy.AuthorizeIpcMethod("clients", IpcCallerKind.OtherInteractive)
+        && SecurityPolicy.AuthorizeIpcMethod("ping", IpcCallerKind.OtherInteractive),
+        "IPC auth: otro usuario interactivo solo ping, sin clave ni control");
+    Check(!SecurityPolicy.AuthorizeIpcMethod("ping", IpcCallerKind.Unknown)
+        && !SecurityPolicy.AuthorizeIpcMethod("metodoInventado", IpcCallerKind.Owner),
+        "IPC auth: desconocido/metodo desconocido falla cerrado");
+    Check(SecurityPolicy.CanSeeWifiPassword(IpcCallerKind.Owner)
+        && !SecurityPolicy.CanSeeWifiPassword(IpcCallerKind.OtherInteractive)
+        && !SecurityPolicy.CanSeeWifiPassword(IpcCallerKind.Unknown),
+        "IPC auth: la clave solo sale a propietario/admin/SYSTEM");
+    Check(SecurityPolicy.ClassifyIpcCaller(
+            "S-1-5-21-1-2-3-1001", false, false,
+            new[] { "S-1-5-21-1-2-3-1001" }) == IpcCallerKind.Owner
+        && SecurityPolicy.ClassifyIpcCaller(
+            "S-1-5-21-1-2-3-1002", false, false,
+            new[] { "S-1-5-21-1-2-3-1001" }) == IpcCallerKind.OtherInteractive
+        && SecurityPolicy.ClassifyIpcCaller(null, false, false,
+            Array.Empty<string>()) == IpcCallerKind.Unknown
+        && SecurityPolicy.ClassifyIpcCaller(
+            "S-1-5-21-1-2-3-1002", false, true,
+            Array.Empty<string>()) == IpcCallerKind.Administrator,
+        "IPC auth: clasificacion propietario/otro/desconocido/admin");
+    Check(SecurityPolicy.IsPreservableUserSid("S-1-5-21-1-2-3-1001")
+        && !SecurityPolicy.IsPreservableUserSid("S-1-1-0")
+        && !SecurityPolicy.IsPreservableUserSid("S-1-5-11")
+        && !SecurityPolicy.IsPreservableUserSid("S-1-5-32-545")
+        && !SecurityPolicy.IsPreservableUserSid("S-1-5-4")
+        && !SecurityPolicy.IsPreservableUserSid("S-1-5-18")
+        && !SecurityPolicy.IsPreservableUserSid(null),
+        "ACL: solo cuentas concretas se preservan, grupos amplios no");
+    string saneado = SecurityPolicy.SanitizeLogText(
+        "Red\r\n[2099-01-01] [INFO] linea falsa\u0007");
+    Check(!saneado.Contains("\r") && saneado.Contains("\n    | ")
+        && saneado.Contains("\\u0007"),
+        "Log: saltos/controles no inyectan lineas falsas");
+    Check(HotspotValidation.ValidateSsid("Red\nFalsa") is not null
+        && HotspotValidation.ValidateSsid("Open Hotspot") is null
+        && HotspotValidation.ValidatePassword("clave\u0001larga") is not null,
+        "Validacion: SSID/clave con controles rechazados");
+}
+
+// Fase 2: blocklist por junction y settings gigante / DPAPI fail-closed.
+{
+    string listaReal = Path.Combine(tempDir, "lista-real.txt");
+    File.WriteAllText(listaReal, "0.0.0.0 ads.ejemplo.test\n");
+    Check(DnsBlocklist.TryLoad(listaReal, out DnsBlocklist cargada, out _)
+        && cargada.IsBlocked("ads.ejemplo.test"),
+        "Blocklist: archivo local real carga");
+    string enlace = Path.Combine(tempDir, "lista-enlace.txt");
+    try
+    {
+        File.CreateSymbolicLink(enlace, listaReal);
+        Check(!DnsBlocklist.TryLoad(enlace, out _, out string? errorEnlace)
+            && errorEnlace is not null,
+            "Blocklist: symlink/junction rechazado (A-06)");
+    }
+    catch (Exception ex) when (
+        ex is IOException or UnauthorizedAccessException
+            or PlatformNotSupportedException)
+    {
+        Check(true, "Blocklist: symlink no creable en este entorno (omitido)");
+    }
+
+    string gigante = Path.Combine(tempDir, "settings-gigante.json");
+    File.WriteAllText(gigante, new string('x', 300 * 1024));
+    HotspotSettings defaults = SettingsStore.Load(gigante, new HotspotLogger(tempDir));
+    Check(defaults.Ssid.Length > 0
+        && new FileInfo(gigante).Length >= 300 * 1024,
+        "Settings: archivo gigante no se lee ni se sobrescribe");
+    {
+        // Sin DPAPI Save debe fallar cerrado, nunca guardar la clave
+        // en claro como plain-fallback.
+        DpapiProtector.FailForTests = true;
+        string destino = Path.Combine(tempDir, "settings-dpapi.json");
+        bool lanzo = false;
+        try
+        {
+            SettingsStore.Save(
+                new HotspotSettings { Password = "clave-de-prueba" },
+                destino, new HotspotLogger(tempDir));
+        }
+        catch (IOException)
+        {
+            lanzo = true;
+        }
+        DpapiProtector.FailForTests = false;
+        Check(lanzo && !File.Exists(destino),
+            "Settings: sin DPAPI no se guarda la clave en claro (M-01)");
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

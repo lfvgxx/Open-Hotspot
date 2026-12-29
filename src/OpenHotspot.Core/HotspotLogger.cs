@@ -20,7 +20,7 @@ public sealed class HotspotLogger
 
         try
         {
-            Directory.CreateDirectory(_directory);
+            RestrictedFileSecurity.EnsureRestrictedDirectory(_directory);
         }
         catch
         {
@@ -61,18 +61,33 @@ public sealed class HotspotLogger
         Write("ERROR", detail);
     }
 
+    private string? _aclAppliedForPath;
+
     private void Write(string level, string message)
     {
         try
         {
+            // Sin caracteres de control ni saltos que inyecten lineas
+            // falsas (SSID/nombres de cliente vienen de fuera).
+            string safe = SecurityPolicy.SanitizeLogText(message);
             string line =
-                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] {message}" +
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] {safe}" +
                 Environment.NewLine;
 
             lock (_gate)
             {
-                Directory.CreateDirectory(_directory);
-                File.AppendAllText(LogFilePath, line);
+                RestrictedFileSecurity.EnsureRestrictedDirectory(_directory);
+                string path = LogFilePath;
+                bool existed = File.Exists(path);
+                File.AppendAllText(path, line);
+                if (!existed || _aclAppliedForPath != path)
+                {
+                    // El log trae MAC/IP/nombres: DACL restrictiva como
+                    // el resto de datos (M-04). Una vez por archivo y
+                    // proceso basta; la carpeta ya es restrictiva.
+                    RestrictedFileSecurity.ApplyRestrictedAclToExistingFile(path);
+                    _aclAppliedForPath = path;
+                }
             }
         }
         catch

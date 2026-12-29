@@ -19,12 +19,11 @@
 // con DPAPI (best-effort: si no puede reescribir, devuelve la clave igual y
 // el próximo Save lo migra).
 //
-// Fallbacks documentados si DPAPI falla:
-//  - Al guardar: si CryptProtectData falla, se guarda la clave en claro con
-//    el campo "PasswordStorage": "plain-fallback" y un aviso en el log (sin
-//    la clave). Es preferible a perder los ajustes; la ACL restrictiva sigue
-//    aplicada. En cuanto DPAPI vuelva a funcionar, el siguiente Load/Save
-//    lo migra a protegido.
+// Si DPAPI falla al guardar: FAIL-CLOSED (auditoria 2026-12-28, M-01).
+// Ya no se guarda la clave en claro como "plain-fallback": Save lanza un
+// error accionable y settings.json queda como estaba. Un settings.json
+// antiguo con clave en claro se sigue aceptando al cargar y se migra a
+// DPAPI en cuanto este vuelve a funcionar.
 //  - Al cargar: si "PasswordProtected" existe pero no se puede descifrar
 //    (archivo copiado de otro PC, blob corrupto), se genera una clave nueva,
 //    se avisa en el log y se intenta guardar. El SSID y el resto de ajustes
@@ -37,6 +36,9 @@ namespace OpenHotspot.Core;
 
 public static class SettingsStore
 {
+    /// <summary>Tamano maximo aceptado de settings.json al cargar.</summary>
+    internal const int MaxSettingsBytes = 256 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -66,9 +68,30 @@ public static class SettingsStore
             JsonObject? root = null;
             if (File.Exists(path))
             {
+                var info = new FileInfo(path);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    // Junction/symlink plantado: no se lee ni se copia a
+                    // traves de el (podria apuntar fuera de la carpeta).
+                    existingFileUnreadable = true;
+                    log.Warn(
+                        "settings.json es un enlace/junction y no se ha " +
+                        "leido; se usan valores por defecto en memoria. " +
+                        "Quita el enlace y deja un archivo real.");
+                }
+                else if (info.Length > MaxSettingsBytes)
+                {
+                    existingFileUnreadable = true;
+                    log.Warn(
+                        $"settings.json ocupa {info.Length} bytes y supera " +
+                        $"el maximo de {MaxSettingsBytes}; no se lee (un " +
+                        "archivo gigante plantado no debe agotar memoria) " +
+                        "y queda intacto.");
+                    BackupUnreadable(path, log);
+                }
                 // Una sola lectura/parseo: antes se leia dos veces y
                 // un cambio entre lecturas podia mezclar estados.
-                if (JsonNode.Parse(File.ReadAllText(path)) is JsonObject parsed)
+                else if (JsonNode.Parse(File.ReadAllText(path)) is JsonObject parsed)
                 {
                     root = parsed;
                 }
@@ -191,7 +214,10 @@ public static class SettingsStore
                 return;
             string backup = path + ".bak-" +
                 DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            File.Copy(path, backup, overwrite: false);
+            // Con DACL restrictiva y poda a las 3 ultimas (M-01): la
+            // copia puede llevar la clave y no debe quedar legible por
+            // cualquier usuario local ni acumularse sin limite.
+            RestrictedFileSecurity.CopyRestricted(path, backup, log);
             log.Warn($"Copia del settings.json ilegible en {backup}.");
         }
         catch
@@ -253,14 +279,13 @@ public static class SettingsStore
         }
         else if (password.Length > 0)
         {
-            // Fallback documentado: DPAPI no disponible. En claro pero
-            // marcado y con ACL restrictiva; se migra solo al recuperarse.
-            root["Password"] = password;
-            root["PasswordStorage"] = "plain-fallback";
-            log.Warn(
-                "DPAPI no pudo proteger la clave Wi-Fi; se guarda en claro en " +
-                "settings.json (marcado como plain-fallback, con ACL " +
-                "restrictiva). Revisa el estado de Windows si esto se repite.");
+            // Fail-closed (M-01): sin DPAPI no se persiste la clave en
+            // claro. El archivo anterior queda intacto.
+            throw new IOException(
+                "DPAPI no pudo proteger la clave Wi-Fi, asi que los " +
+                "ajustes NO se han guardado (antes se guardaba la clave " +
+                "en claro; ya no). Revisa el estado de Windows " +
+                "(servicio de proteccion de datos) y vuelve a intentarlo.");
         }
 
         string json = root.ToJsonString(JsonOptions);

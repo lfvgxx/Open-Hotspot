@@ -13,8 +13,14 @@
 # lo lea bien sea cual sea la codificacion del archivo. Si este script
 # te llego como desinstalar-servicio.ps1.txt, renombralo quitando el .txt.
 
+param(
+    # Borra tambien la copia publicada en %ProgramFiles%\OpenHotspot.
+    [switch]$QuitarArchivos
+)
+
 $ErrorActionPreference = 'Stop'
 $nombreServicio = 'OpenHotspot'
+$sc = Join-Path $env:SystemRoot 'System32\sc.exe'
 
 function Salir-ConError([string]$mensaje) {
     Write-Host ''
@@ -43,7 +49,7 @@ if (-not $servicio) {
 # --- Parar primero (detiene el hotspot limpiamente) ---------------------------
 if ($servicio.Status -ne 'Stopped') {
     Write-Host 'Parando el servicio (esto detiene el hotspot si estaba activo, de forma limpia)...'
-    & sc.exe stop $nombreServicio | Out-Null
+    & $sc stop $nombreServicio | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Salir-ConError "sc.exe stop fallo (codigo $LASTEXITCODE); no se ha borrado nada."
     }
@@ -60,7 +66,7 @@ if ($servicio.Status -ne 'Stopped') {
 
 # --- Borrar el servicio ---------------------------------------------------------
 Write-Host 'Borrando el servicio...'
-& sc.exe delete $nombreServicio | Out-Null
+& $sc delete $nombreServicio | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Salir-ConError "sc.exe delete fallo (codigo $LASTEXITCODE)."
 }
@@ -73,6 +79,15 @@ if ($queda) {
     Write-Host 'No lo reinstales hasta que sc.exe query OpenHotspot diga que no existe (error 1060).'
 } else {
     Write-Host 'Servicio desinstalado: OpenHotspot ya no existe.'
+}
+if ($QuitarArchivos) {
+    $carpeta = Join-Path $env:ProgramFiles 'OpenHotspot'
+    if (Test-Path $carpeta) {
+        Remove-Item -Path $carpeta -Recurse -Force
+        Write-Host "Archivos de $carpeta borrados."
+    }
+} else {
+    Write-Host 'La copia de %ProgramFiles%\OpenHotspot queda en disco (usa -QuitarArchivos para borrarla).'
 }
 Write-Host 'No se han borrado los ajustes ni los logs: siguen en %ProgramData%\OpenHotspot.'
 Write-Host 'La app y ohctl ofreceran el modo directo como administrador hasta que'

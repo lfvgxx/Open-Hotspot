@@ -156,6 +156,13 @@ public sealed class ClientHistoryStore
                 $"El nombre del cliente tiene {name.Length} caracteres y el " +
                 "máximo es 64. Acórtalo un poco.");
         }
+        if (SecurityPolicy.ContainsControlCharacters(name))
+        {
+            throw new HotspotException(
+                "InvalidClientName",
+                "El nombre del cliente contiene caracteres de control " +
+                "no válidos.");
+        }
 
         lock (_gate)
         {
