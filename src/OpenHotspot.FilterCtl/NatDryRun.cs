@@ -27,10 +27,15 @@ internal static class NatDryRun
         int seconds = 30;
         uint? downstreamIf = null;
         uint? upstreamIf = null;
+        bool force = false;
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i].ToLowerInvariant();
-            if (arg is "--seconds" or "--downstream-if" or "--upstream-if")
+            if (arg == "--force")
+            {
+                force = true;
+            }
+            else if (arg is "--seconds" or "--downstream-if" or "--upstream-if")
             {
                 if (i + 1 >= args.Length
                     || !uint.TryParse(args[i + 1], out uint value) || value == 0)
@@ -53,6 +58,9 @@ internal static class NatDryRun
             }
         }
 
+        if (!NatActiveGuard.EnsureCaptureQueueFree("nat-dry-run", force))
+            return 1;
+
         using FilterDevice device = FilterDevice.Open();
         FilterVersion version = device.EnsureCompatible();
         if (!version.CaptureSupported)
@@ -65,11 +73,26 @@ internal static class NatDryRun
         }
 
         CountersSnapshot counters = device.GetCounters();
+        // Autodetección: puede haber varios adaptadores virtuales
+        // Wi-Fi Direct en marcha (en el PC de Leo, if18 sin uso e
+        // if16 con el AP real; el primero de la lista era el
+        // equivocado y el dry-run no clasificaba nada). Gana el que
+        // tiene IP IPv4 real (la gateway del hotspot, no APIPA) y,
+        // a igualdad, el de más tráfico.
         AdapterCounters? downstream = downstreamIf is { } dIf
             ? counters.Adapters.FirstOrDefault(a => a.IfIndex == dIf)
-            : counters.Adapters.FirstOrDefault(a =>
-                a.State == 1 && a.InstanceName.Contains(
-                    "Wi-Fi Direct", StringComparison.OrdinalIgnoreCase));
+            : counters.Adapters
+                .Where(a => a.State == 1 && a.InstanceName.Contains(
+                    "Wi-Fi Direct", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(a =>
+                    // State==1 es el filtro NDIS en marcha, no enlace:
+                    // el AP real tiene LinkState conectado e IP gateway.
+                    (a.LinkState == 1 ? 4 : 0)
+                    + (NicByIfIndex(a.IfIndex)?.Address is not null ? 2 : 0)
+                    + (NicByIfIndex(a.IfIndex)?.Address?.GetAddressBytes()[3]
+                        == 1 ? 1 : 0))
+                .ThenByDescending(a => a.RxPackets + a.TxPackets)
+                .FirstOrDefault();
         if (downstream is null)
         {
             Console.WriteLine(
@@ -89,7 +112,11 @@ internal static class NatDryRun
                      .Where(a => a.State == 1
                                  && a.IfIndex != downstream.IfIndex
                                  && (upstreamIf is null
-                                     || a.IfIndex == upstreamIf.Value)))
+                                     || a.IfIndex == upstreamIf.Value))
+                     .OrderByDescending(a => a.LinkState == 1)
+                     .ThenByDescending(a =>
+                         NicByIfIndex(a.IfIndex)?.Gateway is not null)
+                     .ThenByDescending(a => a.RxPackets + a.TxPackets))
         {
             NicInfo? nic = NicByIfIndex(candidate.IfIndex);
             if (nic?.Gateway is not null && nic.Address is not null)
@@ -116,8 +143,19 @@ internal static class NatDryRun
         }
 
         NicInfo? downstreamNic = NicByIfIndex(downstream.IfIndex);
-        IPAddress gateway = downstreamNic?.Address
-            ?? IPAddress.Parse("192.168.138.1");
+        if (downstreamNic?.Address is null)
+        {
+            // Sin IP gateway real en el adaptador elegido, asumir
+            // 192.168.138.1 enmascaraba elegir el adaptador equivocado.
+            Console.WriteLine(
+                $"ERROR: el adaptador downstream if{downstream.IfIndex} " +
+                $"«{downstream.DisplayName}» no tiene IPv4 (¿no es el AP " +
+                "en marcha?). Arranca el hotspot en modo ICS, mira " +
+                "«counters» y fuerza con --downstream-if N.");
+            PrintAdapters(counters);
+            return 1;
+        }
+        IPAddress gateway = downstreamNic.Address;
         IPAddress external = upstreamNic.Address;
         byte[] downstreamMac = ParseMac(downstream.MacAddress)
             ?? new byte[] { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };

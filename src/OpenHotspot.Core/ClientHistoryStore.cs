@@ -260,8 +260,10 @@ public sealed class ClientHistoryStore
             if (records is null)
                 return;
 
-            foreach (ClientHistoryRecord record in records)
+            foreach (ClientHistoryRecord? record in records)
             {
+                if (record is null)
+                    continue;
                 string? normalized = MacAddressInfo.Normalize(record.MacAddress);
                 if (normalized is null)
                     continue;

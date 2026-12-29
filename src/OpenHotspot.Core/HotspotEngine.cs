@@ -488,6 +488,7 @@ public sealed class HotspotEngine : IDisposable
         bool apStarted = false;
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_state == HotspotState.Activo)
                 return;
 
@@ -852,10 +853,12 @@ public sealed class HotspotEngine : IDisposable
             }
         }
 
-        // Si la parada sigue en curso, no disponer el semáforo que está
-        // usando; lo recogerá el GC cuando termine.
-        if (stopped)
-            _gate.Dispose();
+        // No disponer _gate nunca: un StartAsync/Reconcile en vuelo o
+        // en cola (estado aún Detenido durante el preflight) lo está
+        // usando y su Release final lanzaría ObjectDisposedException,
+        // dejando el motor inutilizable. Un SemaphoreSlim sin
+        // WaitHandle materializado lo recoge el GC sin problema.
+        _ = stopped;
     }
 
     // ------------------------------------------------------------------
@@ -1125,6 +1128,7 @@ public sealed class HotspotEngine : IDisposable
                 Upstreams = plan.DnsUpstreams
                     .Select(ip => new IPEndPoint(ip, 53))
                     .ToList(),
+                AllowedClientNetwork = plan.SubnetPrefix,
                 BlockingEnabled = settings.DnsBlockingEnabled,
                 BlockResponse = settings.DnsBlockResponse,
                 BlocklistPath = settings.DnsBlocklistPath,
@@ -1222,6 +1226,12 @@ public sealed class HotspotEngine : IDisposable
             await dhcpServer.StartAsync(CancellationToken.None)
                 .ConfigureAwait(false);
             _log.Info("Red propia: DHCP propio en marcha.");
+            // Sembrar en el NAT las concesiones recuperadas de disco:
+            // sin esto, un cliente con lease vigente que aun no
+            // renueva quedaria aprendido solo por captura (sin la
+            // proteccion anti-spoof de la MAC sembrada).
+            foreach (DhcpLeaseInfo lease in dhcpServer.GetActiveLeases())
+                LearnNatClient(lease.IpAddress, lease.MacAddress);
 
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -2106,7 +2116,20 @@ public sealed class HotspotEngine : IDisposable
                     if (_state != HotspotState.Activo)
                         return;
 
-                    if (RuntimeStateStore.StopRequested)
+                    bool stopRequested;
+                    try
+                    {
+                        stopRequested = RuntimeStateStore.StopRequested;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Un fallo leyendo el archivo no debe matar el
+                        // vigilante para el resto de la sesión.
+                        _log.Warn(
+                            $"Vigilante stop-request: {ex.Message}; se reintenta.");
+                        continue;
+                    }
+                    if (stopRequested)
                     {
                         _log.Info(
                             "Detectada petición de parada externa (stop-request, " +
@@ -2161,7 +2184,18 @@ public sealed class HotspotEngine : IDisposable
                         .ConfigureAwait(false);
                     if (_state != HotspotState.Activo)
                         return;
-                    GetClients();
+                    try
+                    {
+                        GetClients();
+                    }
+                    catch (Exception ex)
+                    {
+                        // Un fallo puntual (ARP/historial) no debe
+                        // matar el refresco para toda la sesión.
+                        _log.Warn(
+                            $"Refresco periódico de clientes: {ex.Message}; " +
+                            "se reintenta en 5 s.");
+                    }
                 }
             }
             catch (OperationCanceledException)

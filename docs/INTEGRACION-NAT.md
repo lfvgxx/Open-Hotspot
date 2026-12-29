@@ -186,7 +186,12 @@ estaba comiéndose nada). La captura de `ohfilterctl` durante la
 reconexión salió casi vacía, pero eso tiene explicación propia: el
 bucle NAT drena la misma cola de captura que lee `ohfilterctl`, así
 que en red propia la captura manual compite con el servicio y no es
-diagnóstico fiable.
+diagnóstico fiable. Desde la auditoría del 2026-12-28 el servicio
+crea el mutex `Global\OpenHotspot.DriverNatActive` mientras su NAT
+corre y `ohfilterctl capture|nat-dry-run|inject-test` se niega a
+drenar la cola en ese estado (salvo `--force` explícito); si aun así
+la captura aparece apagada con el consumo encendido, el bucle la
+reenciende y registra el hueco de secuencia.
 
 Causa encontrada en el código (dos fallos que se sumaban):
 

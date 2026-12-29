@@ -41,7 +41,7 @@ internal static class RestrictedFileSecurity
         List<SecurityIdentifier> preserved = ReadExplicitUserSids(path);
 
         string tempPath = Path.Combine(
-            directory, $".{Path.GetFileName(path)}.{Environment.ProcessId}.tmp");
+            directory, $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllText(tempPath, contents);

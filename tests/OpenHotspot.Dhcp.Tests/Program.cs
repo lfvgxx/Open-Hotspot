@@ -274,6 +274,277 @@ const string Other = "AA:BB:CC:DD:EE:FF";
         "UPnP: Clone conserva el interruptor");
 }
 
+
+// 12) DNS upstream automático: tras el DNS del upstream va la reserva
+// 1.1.1.1/8.8.8.8 (regresión auditoría 2026-12-28: antes solo iba el
+// del tethering y un timeout dejaba SERVFAIL sin segundo intento).
+{
+    var gateway = IPAddress.Parse("192.168.138.1");
+    var auto = new HotspotSettings { DnsUpstreamAuto = true };
+
+    var (servers, _) = HotspotValidation.ResolveDnsUpstreams(
+        auto, new[] { IPAddress.Parse("192.168.224.187") }, gateway);
+    Check(servers.Select(s => s.ToString()).SequenceEqual(
+            new[] { "192.168.224.187", "1.1.1.1", "8.8.8.8" }),
+        "DNS auto: upstream primero y reserva despues");
+
+    var (none, _) = HotspotValidation.ResolveDnsUpstreams(
+        auto, Array.Empty<IPAddress>(), gateway);
+    Check(none.Select(s => s.ToString()).SequenceEqual(
+            new[] { "1.1.1.1", "8.8.8.8" }),
+        "DNS auto sin DNS upstream: solo reserva");
+
+    var (dedup, _) = HotspotValidation.ResolveDnsUpstreams(
+        auto,
+        new[] { IPAddress.Parse("1.1.1.1"), gateway, IPAddress.Loopback },
+        gateway);
+    Check(dedup.Select(s => s.ToString()).SequenceEqual(
+            new[] { "1.1.1.1", "8.8.8.8" }),
+        "DNS auto: sin duplicados ni gateway/loopback");
+
+    var manual = new HotspotSettings
+    {
+        DnsUpstreamAuto = false,
+        DnsUpstreamServers = new() { "9.9.9.9" },
+    };
+    var (manualServers, _) = HotspotValidation.ResolveDnsUpstreams(
+        manual, new[] { IPAddress.Parse("192.168.224.187") }, gateway);
+    Check(manualServers.Select(s => s.ToString()).SequenceEqual(
+            new[] { "9.9.9.9" }),
+        "DNS manual: exactamente los de ajustes, sin reserva");
+}
+
+// 13) Reenvío DNS escalonado: un primer upstream lento no retrasa la
+// respuesta hasta su timeout; gana el segundo. Y un SERVFAIL rápido
+// del primero no tapa la respuesta buena del segundo.
+{
+    static byte[] DnsQuery(ushort id, string name)
+    {
+        var packet = new List<byte>
+        {
+            (byte)(id >> 8), (byte)id, 0x01, 0x00, // RD
+            0, 1, 0, 0, 0, 0, 0, 0,
+        };
+        foreach (string label in name.Split('.'))
+        {
+            packet.Add((byte)label.Length);
+            packet.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+        }
+        packet.Add(0);
+        packet.AddRange(new byte[] { 0, 1, 0, 1 }); // A IN
+        return packet.ToArray();
+    }
+
+    static byte[] DnsAnswer(byte[] query, string ip, int rcode = 0)
+    {
+        var response = new List<byte>(query);
+        response[2] = 0x81;
+        response[3] = (byte)(0x80 | rcode);
+        if (rcode == 0)
+        {
+            response[6] = 0; response[7] = 1; // ANCOUNT=1
+            response.AddRange(new byte[]
+            {
+                0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4,
+            });
+            response.AddRange(IPAddress.Parse(ip).GetAddressBytes());
+        }
+        return response.ToArray();
+    }
+
+    DnsServer NewDnsServer(
+        Func<IPEndPoint, byte[], ushort, CancellationToken,
+            Task<byte[]?>> upstreamQuery) =>
+        new(new DnsServerOptions
+        {
+            ListenAddress = IPAddress.Loopback,
+            ListenPort = 0,
+            EnableTcp = false,
+            BlockingEnabled = false,
+            Upstreams = new[]
+            {
+                new IPEndPoint(IPAddress.Parse("10.9.0.1"), 53),
+                new IPEndPoint(IPAddress.Parse("10.9.0.2"), 53),
+            },
+            UpstreamTimeout = TimeSpan.FromSeconds(2),
+            HedgeDelay = TimeSpan.FromMilliseconds(300),
+            UpstreamQueryOverride = upstreamQuery,
+        });
+
+    // Upstream lento (1,5 s) + rápido: debe ganar el rápido en <1,2 s.
+    {
+        using DnsServer server = NewDnsServer(
+            async (upstream, forwarded, _, token) =>
+            {
+                bool slow = upstream.Address.ToString() == "10.9.0.1";
+                await Task.Delay(slow ? 1500 : 0, token);
+                return DnsAnswer(forwarded, slow ? "10.0.0.1" : "10.0.0.2");
+            });
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        byte[]? response = await server.HandleQueryForTestsAsync(
+            DnsQuery(0x1111, "ejemplo.test"));
+        watch.Stop();
+        Check(response is not null
+              && response[^4..].SequenceEqual(
+                  IPAddress.Parse("10.0.0.2").GetAddressBytes())
+              && watch.ElapsedMilliseconds < 1200,
+            $"DNS escalonado: gana el upstream rapido " +
+            $"({watch.ElapsedMilliseconds} ms, sin esperar al lento)");
+    }
+
+    // SERVFAIL rápido del primero + bueno el segundo: gana el bueno.
+    {
+        using DnsServer server = NewDnsServer(
+            (upstream, forwarded, _, _) => Task.FromResult<byte[]?>(
+                upstream.Address.ToString() == "10.9.0.1"
+                    ? DnsAnswer(forwarded, "10.0.0.1", rcode: 2)
+                    : DnsAnswer(forwarded, "10.0.0.3")));
+        byte[]? response = await server.HandleQueryForTestsAsync(
+            DnsQuery(0x2222, "ejemplo.test"));
+        Check(response is not null
+              && response[^4..].SequenceEqual(
+                  IPAddress.Parse("10.0.0.3").GetAddressBytes()),
+            "DNS escalonado: SERVFAIL del primero no tapa al segundo");
+    }
+
+    // Primero rápido y bueno: no se consulta al segundo.
+    {
+        int secondQueries = 0;
+        using DnsServer server = NewDnsServer(
+            (upstream, forwarded, _, _) =>
+            {
+                if (upstream.Address.ToString() == "10.9.0.2")
+                    Interlocked.Increment(ref secondQueries);
+                return Task.FromResult<byte[]?>(
+                    DnsAnswer(forwarded, "10.0.0.4"));
+            });
+        byte[]? response = await server.HandleQueryForTestsAsync(
+            DnsQuery(0x3333, "ejemplo.test"));
+        Check(response is not null && secondQueries == 0,
+            "DNS escalonado: el primero rapido no consulta al segundo");
+    }
+}
+
+
+// 14) settings.json corrupto: Load no lo sobrescribe y deja .bak;
+// enum numérico ("999") no se acepta como modo.
+{
+    var log = new HotspotLogger(tempDir);
+    string path = Path.Combine(tempDir, "settings-corrupto.json");
+    File.WriteAllText(path, "{ esto no es json");
+    HotspotSettings loaded = SettingsStore.Load(path, log);
+    Check(File.ReadAllText(path) == "{ esto no es json",
+        "settings corrupto: Load no sobrescribe el archivo");
+    Check(Directory.GetFiles(tempDir, "settings-corrupto.json.bak-*")
+              .Length == 1,
+        "settings corrupto: queda copia .bak con fecha");
+    Check(loaded.Password.Length > 0,
+        "settings corrupto: clave en memoria para poder arrancar");
+
+    string enumPath = Path.Combine(tempDir, "settings-enum.json");
+    File.WriteAllText(enumPath,
+        "{\"Ssid\":\"Open Hotspot\",\"Password\":\"clave-de-prueba\"," +
+        "\"NetworkMode\":\"999\",\"DnsBlockResponse\":\"999\"}");
+    HotspotSettings enumLoaded = SettingsStore.Load(enumPath, log);
+    Check(enumLoaded.NetworkMode == NetworkMode.Ics
+          && enumLoaded.DnsBlockResponse == DnsBlockResponseMode.NxDomain,
+        "settings: enum numerico 999 rechazado, quedan los defectos");
+
+    string uncPath = Path.Combine(tempDir, "settings-unc.json");
+    var uncSettings = new HotspotSettings
+    {
+        NetworkMode = NetworkMode.OwnNetwork,
+        DnsBlocklistPath = @"\\servidor\share\lista.txt",
+    };
+    Check(HotspotValidation.ValidateOwnNetwork(uncSettings) is not null,
+        "blocklist UNC rechazada en validacion");
+}
+
+
+// 15) Auditoria 2026-12-28: limite de clientes nuevos (rotar chaddr
+// no agota el pool en 1 s) y renovaciones sin limite.
+{
+    using DhcpServer server = new(
+        new DhcpServerOptions
+        {
+            ServerAddress = IPAddress.Parse("192.168.138.1"),
+            SubnetMask = IPAddress.Parse("255.255.255.0"),
+            PoolStart = IPAddress.Parse("192.168.138.100"),
+            PoolEnd = IPAddress.Parse("192.168.138.200"),
+            DnsServers = new[] { IPAddress.Parse("192.168.138.1") },
+            LeaseStorePath = Path.Combine(tempDir, Guid.NewGuid() + ".json"),
+            MaxNewClientsPerMinute = 2,
+        },
+        new HotspotLogger(tempDir));
+    bool first = server.TryHandlePacket(
+        ClientPacket(1, "02:00:00:00:00:01"), null, 0, out _);
+    bool second = server.TryHandlePacket(
+        ClientPacket(1, "02:00:00:00:00:02"), null, 0, out _);
+    bool third = server.TryHandlePacket(
+        ClientPacket(1, "02:00:00:00:00:03"), null, 0,
+        out DhcpServer.DhcpOutboundPacket? thirdResponse);
+    Check(first && second && !third && thirdResponse is null,
+        "DHCP: tercer cliente nuevo en el minuto espera (anti starvation)");
+    bool again = server.TryHandlePacket(
+        ClientPacket(1, "02:00:00:00:00:01"), null, 0, out _);
+    Check(again, "DHCP: cliente ya admitido repite DISCOVER sin gastar hueco");
+}
+
+// 16) Auditoria 2026-12-28: DNS solo subred de clientes, ANY
+// rechazado sin reenviar y limite global.
+{
+    static byte[] Query(ushort id, ushort type)
+    {
+        var packet = new List<byte>
+        {
+            (byte)(id >> 8), (byte)id, 0x01, 0x00,
+            0, 1, 0, 0, 0, 0, 0, 0,
+        };
+        foreach (string label in "ejemplo.test".Split('.'))
+        {
+            packet.Add((byte)label.Length);
+            packet.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+        }
+        packet.Add(0);
+        packet.Add((byte)(type >> 8)); packet.Add((byte)type);
+        packet.AddRange(new byte[] { 0, 1 });
+        return packet.ToArray();
+    }
+
+    int upstreamQueries = 0;
+    using DnsServer server = new(new DnsServerOptions
+    {
+        ListenAddress = IPAddress.Parse("192.168.138.1"),
+        ListenPort = 0,
+        EnableTcp = false,
+        BlockingEnabled = false,
+        AllowedClientNetwork = "192.168.138.0/24",
+        Upstreams = new[] { new IPEndPoint(IPAddress.Parse("10.9.0.1"), 53) },
+        UpstreamQueryOverride = (upstream, forwarded, _, _) =>
+        {
+            Interlocked.Increment(ref upstreamQueries);
+            var response = new List<byte>(forwarded);
+            response[2] = 0x81; response[3] = 0x80;
+            return Task.FromResult<byte[]?>(response.ToArray());
+        },
+    });
+
+    byte[]? spoofed = await server.HandleQueryForTestsAsync(
+        Query(0x4444, 1), IPAddress.Parse("192.168.224.50"));
+    Check(spoofed is null && upstreamQueries == 0,
+        "DNS: origen fuera de la subred descartado sin reenviar");
+
+    byte[]? any = await server.HandleQueryForTestsAsync(
+        Query(0x5555, 255), IPAddress.Parse("192.168.138.100"));
+    Check(any is not null && (any[3] & 0x0F) == 5 && upstreamQueries == 0,
+        "DNS: ANY respondido REFUSED sin reenviar (anti amplificacion)");
+
+    byte[]? normal = await server.HandleQueryForTestsAsync(
+        Query(0x6666, 1), IPAddress.Parse("192.168.138.100"));
+    Check(normal is not null && upstreamQueries == 1,
+        "DNS: cliente de la subred resuelve normal");
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

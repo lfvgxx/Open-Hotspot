@@ -94,6 +94,28 @@ public sealed class DnsServerOptions
     /// <summary>Timeout por intento contra cada upstream.</summary>
     public TimeSpan UpstreamTimeout { get; set; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// Reenvío escalonado: si un upstream no ha respondido en este
+    /// tiempo, se lanza el siguiente sin esperar a su timeout completo
+    /// y gana la primera respuesta útil. Sin esto, un primer upstream
+    /// lento (el DNS del teléfono en tethering tarda a veces más de
+    /// 2 s) retrasaba cada consulta hasta el timeout y la validación
+    /// de conectividad de Android marcaba la red «sin internet»,
+    /// desconectando y reconectando el cliente en ciclo. El orden de
+    /// preferencia se respeta en el caso normal: el siguiente solo se
+    /// consulta si el anterior tarda. 0 = todos en paralelo.
+    /// </summary>
+    public TimeSpan HedgeDelay { get; set; } =
+        TimeSpan.FromMilliseconds(700);
+
+    /// <summary>
+    /// Costura solo para tests: sustituye la consulta UDP real al
+    /// upstream (upstream, paquete reenviado, id, token) por una
+    /// función en memoria. Null en producción.
+    /// </summary>
+    internal Func<IPEndPoint, byte[], ushort, CancellationToken,
+        Task<byte[]?>>? UpstreamQueryOverride { get; set; }
+
     /// <summary>Activar el bloqueo por lista/domnios configurados.</summary>
     public bool BlockingEnabled { get; set; } = true;
 
@@ -168,6 +190,22 @@ public sealed class DnsServerOptions
     /// el exceso se descarta sin responder. 0 = sin límite.
     /// </summary>
     public int MaxQueriesPerSecondPerClient { get; set; } = 300;
+
+    /// <summary>
+    /// Red de clientes permitida en CIDR ("192.168.138.0/24"). Si se
+    /// define, consultas con origen fuera de ella (spoof hacia la LAN
+    /// upstream u otros clientes) se descartan en silencio: el DNS
+    /// escucha en la gateway, pero eso no basta contra un cliente que
+    /// falsifica su IP origen para usarlo de reflector. La propia IP
+    /// de escucha siempre puede consultar. Null = sin filtro (tests).
+    /// </summary>
+    public string? AllowedClientNetwork { get; set; }
+
+    /// <summary>
+    /// Tope global de consultas por segundo (rotar IP origen no debe
+    /// saltarse el limite por cliente). 0 = sin limite.
+    /// </summary>
+    public int MaxQueriesPerSecondGlobal { get; set; } = 1000;
 
     /// <summary>
     /// Intervalo mínimo entre líneas de log de bloqueo (muestreo). El
@@ -256,6 +294,9 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
     private readonly bool _enableTcp;
     private readonly IPEndPoint[] _upstreams;
     private readonly TimeSpan _upstreamTimeout;
+    private readonly TimeSpan _hedgeDelay;
+    private readonly Func<IPEndPoint, byte[], ushort, CancellationToken,
+        Task<byte[]?>>? _upstreamQueryOverride;
     private readonly bool _blockingEnabled;
     private readonly DnsBlockResponseMode _blockResponse;
     private readonly string? _blocklistPath;
@@ -268,6 +309,9 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
     private readonly uint _maxNegativeCacheTtl;
     private readonly uint _negativeWithoutSoa;
     private readonly int _maxQueriesPerSecondPerClient;
+    private readonly int _maxQueriesPerSecondGlobal;
+    private readonly uint? _allowedNetwork;
+    private readonly uint _allowedMask;
     private readonly TimeSpan _blockedLogMinInterval;
     private readonly TimeProvider _time;
 
@@ -294,6 +338,7 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
     // Anti-flood por IP: ventana fija de 1 segundo.
     private readonly object _rateGate = new();
     private readonly Dictionary<IPAddress, RateWindow> _rateWindows = new();
+    private RateWindow? _globalRateWindow;
 
     // Muestreo de logs.
     private readonly object _logGate = new();
@@ -353,6 +398,10 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
         }
 
         _upstreamTimeout = options.UpstreamTimeout;
+        _hedgeDelay = options.HedgeDelay < TimeSpan.Zero
+            ? TimeSpan.Zero
+            : options.HedgeDelay;
+        _upstreamQueryOverride = options.UpstreamQueryOverride;
         _blockingEnabled = options.BlockingEnabled;
         _blockResponse = options.BlockResponse;
         _blocklistPath = string.IsNullOrWhiteSpace(options.BlocklistPath)
@@ -366,6 +415,24 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
         _negativeWithoutSoa = options.NegativeCacheWithoutSoaSeconds;
         _maxQueriesPerSecondPerClient =
             Math.Max(0, options.MaxQueriesPerSecondPerClient);
+        _maxQueriesPerSecondGlobal =
+            Math.Max(0, options.MaxQueriesPerSecondGlobal);
+        if (!string.IsNullOrWhiteSpace(options.AllowedClientNetwork))
+        {
+            string[] parts = options.AllowedClientNetwork.Split('/');
+            if (parts.Length != 2
+                || !IPAddress.TryParse(parts[0], out IPAddress? network)
+                || network.AddressFamily != AddressFamily.InterNetwork
+                || !int.TryParse(parts[1], out int bits)
+                || bits is < 0 or > 32)
+            {
+                throw new ArgumentException(
+                    $"AllowedClientNetwork invalido: {options.AllowedClientNetwork}",
+                    nameof(options));
+            }
+            _allowedMask = bits == 0 ? 0u : 0xFFFFFFFFu << (32 - bits);
+            _allowedNetwork = ToUInt32(network) & _allowedMask;
+        }
         _blockedLogMinInterval = options.BlockedLogMinInterval < TimeSpan.Zero
             ? TimeSpan.Zero
             : options.BlockedLogMinInterval;
@@ -714,6 +781,14 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
                 LogErrorThrottled(
                     $"Error de socket recibiendo DNS UDP: " +
                     $"{ex.SocketErrorCode}: {ex.Message}");
+                // Pausa breve: un error persistente no debe girar en
+                // vacío quemando CPU en el servicio.
+                try
+                {
+                    await Task.Delay(250, stopToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { return; }
                 continue;
             }
 
@@ -799,6 +874,12 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
                 LogErrorThrottled(
                     $"Error aceptando conexión DNS TCP: " +
                     $"{ex.SocketErrorCode}: {ex.Message}");
+                try
+                {
+                    await Task.Delay(250, stopToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { return; }
                 continue;
             }
 
@@ -917,11 +998,25 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
     /// hay que descartarlo en silencio (malformado sin ID utilizable,
     /// anti-flood, o era una respuesta y no una consulta).
     /// </summary>
+    /// <summary>Solo tests: procesa una consulta sin socket.</summary>
+    internal Task<byte[]?> HandleQueryForTestsAsync(byte[] packet) =>
+        HandleQueryForTestsAsync(
+            packet, IPAddress.Parse("192.168.138.100"));
+
+    internal Task<byte[]?> HandleQueryForTestsAsync(
+        byte[] packet, IPAddress clientAddress) =>
+        HandleQueryAsync(
+            packet,
+            new IPEndPoint(clientAddress, 12345),
+            viaTcp: false,
+            CancellationToken.None);
+
     private async Task<byte[]?> HandleQueryAsync(
         byte[] packet, IPEndPoint client, bool viaTcp,
         CancellationToken stopToken)
     {
-        if (!IsWithinRateLimit(client.Address))
+        if (!IsAllowedClient(client.Address)
+            || !IsWithinRateLimit(client.Address))
         {
             Interlocked.Increment(ref _dropped);
             return null;
@@ -968,6 +1063,18 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
             Interlocked.Increment(ref _blocked);
             LogBlockedThrottled(query, client);
             return BuildBlockedResponse(query, udpLimit);
+        }
+
+        // ANY no se reenvia: es el vector clasico de amplificacion
+        // (consulta pequena, respuesta enorme). REFUSED es lo que
+        // recomienda RFC 8482 para quien no lo sirve.
+        if (query.Type == TypeAny)
+        {
+            return BuildResponse(
+                query, RcodeRefused,
+                Array.Empty<DnsRecord>(), Array.Empty<DnsRecord>(),
+                Array.Empty<DnsRecord>(),
+                authoritative: false, authenticatedData: false, udpLimit);
         }
 
         // 3) Caché (no para ANY ni DNSSEC DO/CD).
@@ -1105,78 +1212,115 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
         Interlocked.Increment(ref _forwarded);
         byte[]? lastErrorResponse = null;
 
-        foreach (IPEndPoint upstream in _upstreams)
-        {
-            if (stopToken.IsCancellationRequested)
-                return null;
+        // Reenvío escalonado (ver HedgeDelay): se lanza el primer
+        // upstream y, si tarda más que el retardo, el siguiente sin
+        // esperar a su timeout; gana la primera respuesta útil y los
+        // demás intentos se cancelan. Un fallo o un SERVFAIL/REFUSED
+        // lanza el siguiente al instante, como en el bucle secuencial.
+        using var winnerCts = CancellationTokenSource
+            .CreateLinkedTokenSource(stopToken);
+        var pending = new List<Task<UpstreamAttempt>>();
+        int nextUpstream = 0;
 
+        void LaunchNext()
+        {
+            IPEndPoint upstream = _upstreams[nextUpstream++];
             Interlocked.Increment(ref _upstreamAttempts);
             ushort upstreamId = (ushort)Random.Shared.Next(65536);
             byte[] forwarded = (byte[])packet.Clone();
             forwarded[0] = (byte)(upstreamId >> 8);
             forwarded[1] = (byte)upstreamId;
             forwarded[2] |= 0x01; // RD=1: pedimos recursión al upstream.
+            pending.Add(RunAttemptAsync(
+                upstream, forwarded, upstreamId, query, winnerCts.Token));
+        }
 
-            byte[]? response;
-            try
-            {
-                response = await QueryUpstreamUdpAsync(
-                        upstream, forwarded, upstreamId, query, stopToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-                when (stopToken.IsCancellationRequested)
-            {
+        LaunchNext();
+        while (pending.Count > 0)
+        {
+            if (stopToken.IsCancellationRequested)
                 return null;
+
+            Task<UpstreamAttempt> finished;
+            if (nextUpstream < _upstreams.Length)
+            {
+                Task hedgeTimer = Task.Delay(_hedgeDelay, stopToken);
+                Task first = await Task.WhenAny(
+                        pending.Cast<Task>().Append(hedgeTimer))
+                    .ConfigureAwait(false);
+                if (first == hedgeTimer)
+                {
+                    if (stopToken.IsCancellationRequested)
+                        return null;
+                    LaunchNext();
+                    continue;
+                }
+                finished = (Task<UpstreamAttempt>)first;
             }
-            catch (Exception ex) when (
-                ex is SocketException or IOException
-                    or OperationCanceledException)
+            else
+            {
+                finished = await Task.WhenAny(pending).ConfigureAwait(false);
+            }
+            pending.Remove(finished);
+            UpstreamAttempt attempt = await finished.ConfigureAwait(false);
+
+            if (attempt.Cancelled)
+                continue;
+            if (attempt.Error is { } error)
             {
                 Interlocked.Increment(ref _errors);
                 LogErrorThrottled(
-                    $"Upstream DNS {upstream} sin respuesta " +
-                    $"({ex.GetType().Name}: {ex.Message}); " +
+                    $"Upstream DNS {attempt.Upstream} sin respuesta " +
+                    $"({error.GetType().Name}: {error.Message}); " +
                     "se prueba el siguiente.");
+                if (nextUpstream < _upstreams.Length)
+                    LaunchNext();
                 continue;
             }
-
-            if (response is null)
+            if (attempt.Response is null)
             {
                 Interlocked.Increment(ref _errors);
                 LogErrorThrottled(
-                    $"Upstream DNS {upstream} no respondió en " +
+                    $"Upstream DNS {attempt.Upstream} no respondió en " +
                     $"{_upstreamTimeout.TotalSeconds:0.#} s o devolvió " +
                     "una respuesta inválida; se prueba el siguiente.");
+                if (nextUpstream < _upstreams.Length)
+                    LaunchNext();
                 continue;
             }
 
+            byte[] response = attempt.Response;
             int flags = ReadU16(response, 2);
             int rcode = flags & 0x000F;
             bool truncated = (flags & 0x0200) != 0;
-
-            if (truncated)
-            {
-                // Reintento TCP contra el mismo upstream para entregar la
-                // respuesta completa en vez de pasar el TC al cliente.
-                byte[]? tcpResponse = await TryQueryUpstreamTcpAsync(
-                        upstream, forwarded, upstreamId, query, stopToken)
-                    .ConfigureAwait(false);
-                if (tcpResponse is not null)
-                {
-                    response = tcpResponse;
-                    flags = ReadU16(response, 2);
-                    rcode = flags & 0x000F;
-                    truncated = (flags & 0x0200) != 0;
-                }
-            }
 
             if (rcode is RcodeServFail or RcodeRefused)
             {
                 // Otro upstream puede resolverlo; guardar por si es el
                 // último y hay que devolver algo coherente.
                 lastErrorResponse = response;
+                if (nextUpstream < _upstreams.Length)
+                    LaunchNext();
                 continue;
+            }
+
+            // Ganador: cancelar los intentos que sigan en vuelo.
+            winnerCts.Cancel();
+
+            if (truncated)
+            {
+                // Reintento TCP contra el mismo upstream para entregar la
+                // respuesta completa en vez de pasar el TC al cliente.
+                byte[]? tcpResponse = await TryQueryUpstreamTcpAsync(
+                        attempt.Upstream, attempt.Forwarded,
+                        attempt.UpstreamId, query, stopToken)
+                    .ConfigureAwait(false);
+                if (tcpResponse is not null)
+                {
+                    response = tcpResponse;
+                    flags = ReadU16(response, 2);
+                    truncated = (flags & 0x0200) != 0;
+                }
             }
 
             if (!truncated)
@@ -1197,6 +1341,46 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
             Array.Empty<DnsRecord>(), Array.Empty<DnsRecord>(),
             Array.Empty<DnsRecord>(),
             authoritative: false, authenticatedData: false, udpLimit);
+    }
+
+    /// <summary>Resultado de un intento contra un upstream.</summary>
+    private sealed record UpstreamAttempt(
+        IPEndPoint Upstream,
+        byte[] Forwarded,
+        ushort UpstreamId,
+        byte[]? Response,
+        Exception? Error,
+        bool Cancelled);
+
+    private async Task<UpstreamAttempt> RunAttemptAsync(
+        IPEndPoint upstream, byte[] forwarded, ushort upstreamId,
+        ParsedQuery query, CancellationToken token)
+    {
+        try
+        {
+            byte[]? response = _upstreamQueryOverride is { } over
+                ? await over(upstream, forwarded, upstreamId, token)
+                    .ConfigureAwait(false)
+                : await QueryUpstreamUdpAsync(
+                        upstream, forwarded, upstreamId, query, token)
+                    .ConfigureAwait(false);
+            return new UpstreamAttempt(
+                upstream, forwarded, upstreamId, response, null, false);
+        }
+        catch (OperationCanceledException)
+            when (token.IsCancellationRequested)
+        {
+            // Ganó otro intento (o parada): no es un error del upstream.
+            return new UpstreamAttempt(
+                upstream, forwarded, upstreamId, null, null, true);
+        }
+        catch (Exception ex) when (
+            ex is SocketException or IOException
+                or OperationCanceledException)
+        {
+            return new UpstreamAttempt(
+                upstream, forwarded, upstreamId, null, ex, false);
+        }
     }
 
     /// <summary>
@@ -1511,28 +1695,76 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
 
     // ---- Anti-flood y logs muestreados -----------------------------------------
 
+    private bool IsAllowedClient(IPAddress client)
+    {
+        if (_allowedNetwork is not { } network)
+            return true;
+        if (client.Equals(_listenAddress))
+            return true;
+        if (client.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+        uint ip = ToUInt32(client);
+        return (ip & _allowedMask) == network
+            && ip != network
+            && ip != (network | ~_allowedMask);
+    }
+
+    private static uint ToUInt32(IPAddress address)
+    {
+        byte[] b = address.GetAddressBytes();
+        return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+    }
+
     private bool IsWithinRateLimit(IPAddress client)
     {
-        if (_maxQueriesPerSecondPerClient == 0)
+        if (_maxQueriesPerSecondPerClient == 0
+            && _maxQueriesPerSecondGlobal == 0)
             return true;
 
         DateTimeOffset now = _time.GetUtcNow();
         lock (_rateGate)
         {
-            if (_rateWindows.Count > 4096)
+            if (_maxQueriesPerSecondGlobal > 0)
             {
-                // Limpieza oportunista de ventanas viejas.
-                var stale = _rateWindows
-                    .Where(kv => now - kv.Value.WindowStart
-                                 > TimeSpan.FromSeconds(2))
-                    .Select(kv => kv.Key).ToList();
-                foreach (IPAddress ip in stale)
-                    _rateWindows.Remove(ip);
+                if (_globalRateWindow is null
+                    || now - _globalRateWindow.WindowStart
+                        >= TimeSpan.FromSeconds(1))
+                {
+                    _globalRateWindow = new RateWindow(now, 1);
+                }
+                else if (++_globalRateWindow.Count
+                         > _maxQueriesPerSecondGlobal)
+                {
+                    return false;
+                }
             }
+
+            if (_maxQueriesPerSecondPerClient == 0)
+                return true;
 
             if (!_rateWindows.TryGetValue(client, out RateWindow? window)
                 || now - window.WindowStart >= TimeSpan.FromSeconds(1))
             {
+                if (!_rateWindows.ContainsKey(client)
+                    && _rateWindows.Count >= 4096)
+                {
+                    // Cota dura: podar ventanas viejas y, si aun asi
+                    // esta lleno (spoof de IPs frescas), expulsar la
+                    // mas antigua en vez de crecer sin limite o
+                    // escanear el diccionario en cada consulta.
+                    var stale = _rateWindows
+                        .Where(kv => now - kv.Value.WindowStart
+                                     > TimeSpan.FromSeconds(2))
+                        .Select(kv => kv.Key).ToList();
+                    foreach (IPAddress ip in stale)
+                        _rateWindows.Remove(ip);
+                    while (_rateWindows.Count >= 4096)
+                    {
+                        IPAddress oldest = _rateWindows
+                            .MinBy(kv => kv.Value.WindowStart).Key;
+                        _rateWindows.Remove(oldest);
+                    }
+                }
                 _rateWindows[client] = new RateWindow(now, 1);
                 return true;
             }
@@ -1759,7 +1991,7 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
                     }
 
                     dnssecOk = (recordTtl & 0x8000) != 0;
-                    udpLimit = Math.Clamp((int)recordClass, 512, 4096);
+                    udpLimit = Math.Clamp((int)recordClass, 512, OurEdnsUdpSize);
                 }
             }
         }

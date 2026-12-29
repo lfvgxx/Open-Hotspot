@@ -33,6 +33,10 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     // concurrentes no deben aplicar en orden inverso al guardado.
     private readonly SemaphoreSlim _upnpGate = new(1, 1);
     private bool _stopped;
+    // Reconciliación + autoarranque en segundo plano, en ese orden y
+    // en una sola tarea observable: StopAsync la espera (acotado)
+    // antes de parar/disponer el motor.
+    private Task? _startupTask;
 
     public ServiceHost(bool isWindowsService, Action<string>? consoleMirror = null)
     {
@@ -89,7 +93,13 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         // Red propia huérfana de un apagado brusco: deshacerla antes de
         // cualquier autoarranque (NAT/firewall/SharedAccess parado no
         // deben sobrevivir a un reinicio del servicio sin hotspot).
-        _ = Task.Run(async () =>
+        // Una sola tarea secuencial: antes reconciliación y
+        // autoarranque corrían en paralelo y el orden lo decidía el
+        // gate del motor; además StopAsync no podía esperarlas.
+        bool autoStart = _settings.AutoStartOnServiceStart;
+        if (autoStart)
+            Mirror("Autoarranque activado: iniciando el hotspot...");
+        _startupTask = Task.Run(async () =>
         {
             try
             {
@@ -102,32 +112,27 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                     "Falló la reconciliación de la red propia al iniciar el servicio.",
                     ex);
             }
-        });
 
-        if (_settings.AutoStartOnServiceStart)
-        {
-            Mirror("Autoarranque activado: iniciando el hotspot...");
-            _ = Task.Run(async () =>
+            if (!autoStart || _stopped)
+                return;
+            try
             {
-                try
-                {
-                    HotspotSettings settings;
-                    lock (_settingsGate)
-                        settings = Clone(_settings);
-                    await _engine.StartAsync(settings).ConfigureAwait(false);
-                    _log.Info("Autoarranque del hotspot completado.");
-                    Mirror("Hotspot activo por autoarranque.");
-                }
-                catch (Exception ex)
-                {
-                    _log.Error(
-                        "El autoarranque del hotspot al iniciar el servicio falló; " +
-                        "el servicio sigue atendiendo IPC para poder diagnosticarlo.",
-                        ex);
-                    Mirror($"Autoarranque fallido: {ex.Message}");
-                }
-            });
-        }
+                HotspotSettings settings;
+                lock (_settingsGate)
+                    settings = Clone(_settings);
+                await _engine.StartAsync(settings).ConfigureAwait(false);
+                _log.Info("Autoarranque del hotspot completado.");
+                Mirror("Hotspot activo por autoarranque.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error(
+                    "El autoarranque del hotspot al iniciar el servicio falló; " +
+                    "el servicio sigue atendiendo IPC para poder diagnosticarlo.",
+                    ex);
+                Mirror($"Autoarranque fallido: {ex.Message}");
+            }
+        });
     }
 
     /// <summary>
@@ -144,6 +149,25 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         Mirror("Parando...");
 
         await _ipcServer.StopAsync().ConfigureAwait(false);
+
+        if (_startupTask is { } startupTask)
+        {
+            try
+            {
+                await startupTask.WaitAsync(TimeSpan.FromSeconds(60))
+                    .ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _log.Warn(
+                    "La reconciliación/autoarranque no terminó en 60 s; " +
+                    "se sigue con la parada del motor.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Falló la tarea de arranque del servicio.", ex);
+            }
+        }
 
         try
         {
@@ -396,8 +420,22 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                     "reservas se aplican en el próximo arranque.");
             }
 
+            bool upnpChanged = incoming.UpnpEnabled != _settings.UpnpEnabled;
             SettingsStore.Save(incoming);
             _settings = Clone(incoming);
+            if (upnpChanged && !hotspotBusy)
+            {
+                // Sin sesión activa basta anotarlo; en caliente la vía
+                // es setUpnpEnabled (aplica SSDP/mapeos al instante).
+                _engine.NoteUpnpEnabledSetting(incoming.UpnpEnabled);
+            }
+            else if (upnpChanged)
+            {
+                _log.Warn(
+                    "El interruptor UPnP cambió vía saveSettings con el " +
+                    "hotspot activo: queda persistido para el próximo " +
+                    "arranque; para aplicarlo ya usa «ohctl upnp on|off».");
+            }
             _log.Info(
                 $"Ajustes guardados vía IPC: SSID «{_settings.Ssid}», upstream " +
                 (string.IsNullOrWhiteSpace(_settings.UpstreamConnectionName)
@@ -440,10 +478,14 @@ internal sealed class ServiceHost : IHotspotIpcHandler
 
     private HotspotSettings ReloadSettings()
     {
-        HotspotSettings loaded = SettingsStore.Load();
+        // Cargar y asignar dentro del gate: fuera, una foto anterior
+        // podía pisar un SaveSettings concurrente (lost-update).
         lock (_settingsGate)
+        {
+            HotspotSettings loaded = SettingsStore.Load();
             _settings = Clone(loaded);
-        return loaded;
+            return loaded;
+        }
     }
 
     private HotspotSettings CurrentSettings()

@@ -64,6 +64,8 @@ public enum NatDropReason
     TableFull,
     /// <summary>Salida cuya IP origen no es de la red interna.</summary>
     SourceNotInternal,
+    /// <summary>Checksum TCP/UDP/ICMP incorrecto.</summary>
+    BadTransportChecksum,
 }
 
 /// <summary>Resultado de traducir un paquete.</summary>
@@ -126,6 +128,21 @@ public sealed class NatOptions
     /// <summary>Maximo de mapeos vivos simultaneos.</summary>
     public int MaxMappings { get; init; } = 16384;
 
+    /// <summary>
+    /// Maximo de mapeos vivos por IP interna. Sin cuota, un cliente
+    /// variando su puerto origen ocupa toda la tabla y denega NAT a
+    /// los demas. 2048 es de sobra para telefono/Xbox/PC domestico.
+    /// </summary>
+    public int MaxMappingsPerClient { get; init; } = 2048;
+
+    /// <summary>
+    /// Maximo de IPs remotas recordadas por mapeo para el filtrado
+    /// dependiente de direccion (FIFO). Sin cota, enviar desde un
+    /// puerto a millones de destinos hacia crecer la memoria sin
+    /// limite mientras el mapeo se refrescaba.
+    /// </summary>
+    public int MaxContactedIpsPerMapping { get; init; } = 256;
+
     /// <summary>Timeout UDP: RFC 4787 REQ-5 exige >= 120 s.</summary>
     public TimeSpan UdpTimeout { get; init; } = TimeSpan.FromSeconds(120);
 
@@ -156,6 +173,23 @@ public sealed class NatStatistics
     internal void CountDrop(NatDropReason reason) =>
         _drops[reason] = _drops.TryGetValue(reason, out var n) ? n + 1 : 1;
     public long TotalDrops => _drops.Values.Sum();
+
+    /// <summary>Copia independiente: leerla fuera del lock es seguro.</summary>
+    internal NatStatistics Snapshot(int activeMappings)
+    {
+        var copy = new NatStatistics
+        {
+            MappingsCreated = MappingsCreated,
+            MappingsExpired = MappingsExpired,
+            PacketsOutTranslated = PacketsOutTranslated,
+            PacketsInTranslated = PacketsInTranslated,
+            HairpinPackets = HairpinPackets,
+            ActiveMappings = activeMappings,
+        };
+        foreach (var pair in _drops)
+            copy._drops[pair.Key] = pair.Value;
+        return copy;
+    }
 }
 
 /// <summary>Protocolo de un mapeo explicito (UPnP).</summary>
@@ -213,7 +247,9 @@ public sealed class NatEngine
     private readonly Dictionary<(byte Proto, uint Ip, ushort Port), Mapping> _byInternal = new();
     // Busqueda de entrada: puerto externo por protocolo.
     private readonly Dictionary<(byte Proto, ushort Port), Mapping> _byExternal = new();
+    private readonly Dictionary<uint, int> _mappingsPerClient = new();
     private ushort _portCursor;
+    private DateTimeOffset _nextExpiry = DateTimeOffset.MaxValue;
 
     private sealed class Mapping
     {
@@ -228,8 +264,10 @@ public sealed class NatEngine
         // pedirlo). ExpiresAt guarda el fin del lease en ese caso.
         public bool Explicit;
         public string Description = "";
-        // IPs remotas contactadas (filtrado dependiente de direccion).
+        // IPs remotas contactadas (filtrado dependiente de direccion),
+        // con orden FIFO para acotar el conjunto.
         public readonly HashSet<uint> ContactedIps = new();
+        public readonly Queue<uint> ContactedOrder = new();
         // Estado TCP minimo para timeouts.
         public bool TcpSynSeen;
         public bool TcpEstablished;
@@ -257,7 +295,11 @@ public sealed class NatEngine
 
     public NatStatistics Statistics
     {
-        get { lock (_gate) { _stats.ActiveMappings = _byInternal.Count; return _stats; } }
+        get
+        {
+            lock (_gate)
+                return _stats.Snapshot(_byInternal.Count);
+        }
     }
 
     /// <summary>Expira mapeos vencidos segun el reloj. Devuelve cuantos.</summary>
@@ -333,10 +375,14 @@ public sealed class NatEngine
 
             if (existing is null)
             {
-                if (_byInternal.Count >= _options.MaxMappings)
+                if (_byInternal.Count >= _options.MaxMappings
+                    || MappingsForClientLocked(internalIp)
+                        >= Math.Max(1, _options.MaxMappingsPerClient))
                 {
                     ExpireLocked(now);
-                    if (_byInternal.Count >= _options.MaxMappings)
+                    if (_byInternal.Count >= _options.MaxMappings
+                        || MappingsForClientLocked(internalIp)
+                            >= Math.Max(1, _options.MaxMappingsPerClient))
                         return NatExplicitMappingResult.TableFull;
                 }
                 existing = new Mapping
@@ -347,7 +393,7 @@ public sealed class NatEngine
                     ExternalPort = wanted,
                     ExpiresAt = now + lease,
                 };
-                _byInternal[internalKey] = existing;
+                RegisterMappingLocked(existing);
                 _stats.MappingsCreated++;
             }
             else if (existing.ExternalPort != wanted)
@@ -359,6 +405,7 @@ public sealed class NatEngine
             existing.Explicit = true;
             existing.Description = description ?? "";
             existing.ExpiresAt = now + lease;
+            NoteExpiryLocked(existing.ExpiresAt);
             assignedExternalPort = wanted;
             return NatExplicitMappingResult.Ok;
         }
@@ -441,7 +488,11 @@ public sealed class NatEngine
                 WriteIp(hp, 12, _externalIp);
                 WriteIp(hp, 16, target.InternalIp);
                 WritePort(hp, p, src: true, sender.ExternalPort);
-                WritePort(hp, p, src: false, target.InternalPort);
+                // En ICMP el identificador es un unico campo: debe
+                // quedar el externo del emisor, no el interno del
+                // destino, o la respuesta no casa con su mapeo.
+                if (p.Proto != ProtoIcmp)
+                    WritePort(hp, p, src: false, target.InternalPort);
                 FinishPacket(hp, p);
                 _stats.HairpinPackets++;
                 _stats.PacketsOutTranslated++;
@@ -510,10 +561,15 @@ public sealed class NatEngine
             _stats.MappingsExpired++;
         }
 
-        if (_byInternal.Count >= _options.MaxMappings)
+        if (_byInternal.Count >= _options.MaxMappings
+            || MappingsForClientLocked(p.SrcIp)
+                >= Math.Max(1, _options.MaxMappingsPerClient))
         {
             ExpireLocked(now);
-            if (_byInternal.Count >= _options.MaxMappings) return null;
+            if (_byInternal.Count >= _options.MaxMappings
+                || MappingsForClientLocked(p.SrcIp)
+                    >= Math.Max(1, _options.MaxMappingsPerClient))
+                return null;
         }
 
         // Preservar puerto interno si esta libre (y no es 0) y la
@@ -538,8 +594,7 @@ public sealed class NatEngine
             ExternalPort = externalPort,
             ExpiresAt = now, // TouchLocked lo fija enseguida.
         };
-        _byInternal[key] = mapping;
-        _byExternal[(p.Proto, externalPort)] = mapping;
+        RegisterMappingLocked(mapping);
         _stats.MappingsCreated++;
         return mapping;
     }
@@ -569,7 +624,14 @@ public sealed class NatEngine
 
     private void TouchLocked(Mapping m, Parsed p, DateTimeOffset now, bool outbound)
     {
-        if (outbound) m.ContactedIps.Add(p.DstIp);
+        if (outbound && m.ContactedIps.Add(p.DstIp))
+        {
+            m.ContactedOrder.Enqueue(p.DstIp);
+            int cap = Math.Max(1, _options.MaxContactedIpsPerMapping);
+            while (m.ContactedIps.Count > cap
+                   && m.ContactedOrder.Count > 0)
+                m.ContactedIps.Remove(m.ContactedOrder.Dequeue());
+        }
         // Explicito (UPnP): la vida la manda el lease. El trafico ni
         // lo alarga ni un FIN/RST lo acorta.
         if (m.Explicit) return;
@@ -588,6 +650,28 @@ public sealed class NatEngine
             m.ExpiresAt = expiry;
         else if (expiry > m.ExpiresAt)
             m.ExpiresAt = expiry;
+        NoteExpiryLocked(m.ExpiresAt);
+    }
+
+    private int MappingsForClientLocked(uint internalIp) =>
+        _mappingsPerClient.TryGetValue(internalIp, out int count)
+            ? count
+            : 0;
+
+    private void RegisterMappingLocked(Mapping mapping)
+    {
+        _byInternal[(mapping.Proto, mapping.InternalIp,
+            mapping.InternalPort)] = mapping;
+        _byExternal[(mapping.Proto, mapping.ExternalPort)] = mapping;
+        _mappingsPerClient[mapping.InternalIp] =
+            MappingsForClientLocked(mapping.InternalIp) + 1;
+        NoteExpiryLocked(mapping.ExpiresAt);
+    }
+
+    private void NoteExpiryLocked(DateTimeOffset expiry)
+    {
+        if (expiry < _nextExpiry)
+            _nextExpiry = expiry;
     }
 
     private TimeSpan TcpTimeoutLocked(Mapping m, Parsed p, bool outbound)
@@ -611,9 +695,17 @@ public sealed class NatEngine
 
     private int ExpireLocked(DateTimeOffset now)
     {
+        // Amortizado: sin vencimiento alcanzado no se escanea la
+        // tabla (antes cada intento con la tabla llena era O(n)
+        // bajo el lock global).
+        if (now < _nextExpiry)
+            return 0;
         var dead = _byInternal.Values.Where(m => m.ExpiresAt <= now).ToList();
         foreach (var m in dead) RemoveLocked(m);
         _stats.MappingsExpired += dead.Count;
+        _nextExpiry = _byInternal.Count == 0
+            ? DateTimeOffset.MaxValue
+            : _byInternal.Values.Min(m => m.ExpiresAt);
         return dead.Count;
     }
 
@@ -621,6 +713,11 @@ public sealed class NatEngine
     {
         _byInternal.Remove((m.Proto, m.InternalIp, m.InternalPort));
         _byExternal.Remove((m.Proto, m.ExternalPort));
+        int remaining = MappingsForClientLocked(m.InternalIp) - 1;
+        if (remaining > 0)
+            _mappingsPerClient[m.InternalIp] = remaining;
+        else
+            _mappingsPerClient.Remove(m.InternalIp);
     }
 
     // ---- parseo defensivo ----
@@ -662,6 +759,10 @@ public sealed class NatEngine
         if (proto is not (ProtoTcp or ProtoUdp or ProtoIcmp))
         { drop = NatDropReason.UnsupportedProtocol; return false; }
 
+        // Opciones IP: se conservan las inocuas, pero source routing
+        // (131 loose / 137 strict) no atraviesa un NAT domestico.
+        if (!IpOptionsAllowed(packet[20..ihl])) return false;
+
         var l4 = packet[ihl..totalLength];
         ushort srcPort, dstPort;
         byte tcpFlags = 0;
@@ -674,6 +775,7 @@ public sealed class NatEngine
                 if (udpLength < 8 || udpLength > l4.Length) return false;
                 srcPort = ReadU16(l4, 0);
                 dstPort = ReadU16(l4, 2);
+                if (srcPort == 0 || dstPort == 0) return false;
                 break;
             case ProtoTcp:
                 if (l4.Length < 20) return false;
@@ -681,6 +783,7 @@ public sealed class NatEngine
                 if (dataOffset < 20 || dataOffset > l4.Length) return false;
                 srcPort = ReadU16(l4, 0);
                 dstPort = ReadU16(l4, 2);
+                if (srcPort == 0 || dstPort == 0) return false;
                 tcpFlags = l4[13];
                 tcpDataOffset = dataOffset;
                 break;
@@ -693,6 +796,13 @@ public sealed class NatEngine
                 dstPort = srcPort;
                 break;
         }
+
+        // Verificar el checksum L4 antes de tocar estado: sin esto,
+        // un RST con checksum invalido (que el endpoint ignoraria)
+        // acortaba el mapeo TCP a 30 s. UDP con checksum 0 es valido
+        // en IPv4 y se acepta.
+        if (!TransportChecksumValid(packet, ihl, totalLength, proto))
+        { drop = NatDropReason.BadTransportChecksum; return false; }
 
         parsed = new Parsed
         {
@@ -709,6 +819,46 @@ public sealed class NatEngine
         };
         drop = NatDropReason.None;
         return true;
+    }
+
+    private static bool IpOptionsAllowed(ReadOnlySpan<byte> options)
+    {
+        int i = 0;
+        while (i < options.Length)
+        {
+            byte kind = options[i];
+            if (kind == 0) return true; // fin de opciones
+            if (kind == 1) { i++; continue; } // NOP
+            if (kind is 131 or 137) return false; // source routing
+            if (i + 1 >= options.Length) return false;
+            int length = options[i + 1];
+            if (length < 2 || i + length > options.Length) return false;
+            i += length;
+        }
+        return true;
+    }
+
+    private static bool TransportChecksumValid(
+        ReadOnlySpan<byte> packet, int ihl, int totalLength, byte proto)
+    {
+        var l4 = packet[ihl..totalLength];
+        if (proto == ProtoIcmp)
+            return Checksum(l4) == 0;
+        int l4Length = proto == ProtoUdp
+            ? (l4[4] << 8) | l4[5]
+            : l4.Length;
+        if (proto == ProtoUdp && l4[6] == 0 && l4[7] == 0)
+            return true; // checksum opcional en IPv4
+        uint sum = 0;
+        sum += (uint)(packet[12] << 8 | packet[13]);
+        sum += (uint)(packet[14] << 8 | packet[15]);
+        sum += (uint)(packet[16] << 8 | packet[17]);
+        sum += (uint)(packet[18] << 8 | packet[19]);
+        sum += proto;
+        sum += (uint)l4Length;
+        sum += SumWords(l4[..l4Length]);
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        return sum == 0xFFFF;
     }
 
     // ---- reescritura + checksums ----

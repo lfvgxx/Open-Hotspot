@@ -77,9 +77,15 @@ descarta sin mapeo), igual que ya pasaba con 32768–49151.
 - Puertos externos solo **1024–49151**: por debajo, puertos del
   host/servicios; por encima, rango efímero de Windows que el driver
   no consume. `NewExternalPort=0` asigna uno libre.
-- Lease con tope de 7 días (0 = el tope, no permanente), máximo 32
-  mapeos por cliente y 256 en total, descripción truncada a 128
-  caracteres sin controles.
+- Lease con tope de 24 h (0 = el tope, no permanente; como la
+  concesión DHCP, para que la IP no cambie de dueño con el puerto
+  abierto), máximo 32 mapeos por cliente y 256 en total, descripción
+  truncada a 128 caracteres sin controles.
+- Puertos de servicios del propio PC bloqueados aunque caigan en el
+  rango (3389 RDP, 5000 del propio IGD, 5900, bases de datos, etc.):
+  la IP externa es la del PC y mapearlos entregaría el servicio a un
+  cliente. Cambios de mapeo y búsquedas SSDP con límite por cliente
+  y minuto.
 - `NewRemoteHost` debe venir vacío (sin restricción por IP remota,
   como un IGD doméstico) y `NewEnabled` debe ser 1; otra cosa se
   rechaza con 501 en vez de fingir soporte.

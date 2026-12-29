@@ -231,7 +231,9 @@ internal sealed class FilterDriverClient : IDisposable
                 Frame: _readBuffer[
                     (offset + CaptureRecordHeaderSize)..
                     (offset + CaptureRecordHeaderSize + (int)capturedLength)],
-                Truncated: (ReadU32(_readBuffer, offset + 20) & 1) != 0));
+                Truncated: (ReadU32(_readBuffer, offset + 20) & 1) != 0,
+                Sequence: BinaryPrimitives.ReadUInt64LittleEndian(
+                    _readBuffer.AsSpan(offset + 24))));
             offset += (int)recordSize;
         }
         return status;

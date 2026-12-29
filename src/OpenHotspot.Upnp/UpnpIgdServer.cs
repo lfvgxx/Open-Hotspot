@@ -40,6 +40,9 @@ public sealed class UpnpIgdServer : IDisposable
 
     private readonly UpnpIgdProtocol _protocol;
     private readonly object _gate = new();
+    // Tope de clientes HTTP simultáneos: sin él, una ráfaga de
+    // conexiones (o clientes que no envían) agota hilos/sockets.
+    private readonly SemaphoreSlim _httpSlots = new(32, 32);
     private CancellationTokenSource? _cts;
     private Socket? _ssdpSocket;
     private TcpListener? _httpListener;
@@ -219,14 +222,28 @@ public sealed class UpnpIgdServer : IDisposable
                     return;
                 _protocol.Options.LogWarn?.Invoke(
                     $"UPnP SSDP: error recibiendo ({ex.Message}); se sigue.");
+                try { await Task.Delay(250, token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
                 continue;
             }
 
             if (received.RemoteEndPoint is not IPEndPoint remote)
                 continue;
-            IReadOnlyList<string> responses = _protocol.HandleSsdpSearch(
-                remote.Address,
-                buffer.AsSpan(0, received.ReceivedBytes));
+            IReadOnlyList<string> responses;
+            try
+            {
+                responses = _protocol.HandleSsdpSearch(
+                    remote.Address,
+                    buffer.AsSpan(0, received.ReceivedBytes));
+            }
+            catch (Exception ex)
+            {
+                // Un datagrama raro jamás debe matar el bucle SSDP en
+                // silencio con IsRunning=true.
+                _protocol.Options.LogWarn?.Invoke(
+                    $"UPnP SSDP: búsqueda descartada ({ex.Message}).");
+                continue;
+            }
             foreach (string response in responses)
             {
                 try
@@ -308,9 +325,27 @@ public sealed class UpnpIgdServer : IDisposable
             {
                 if (token.IsCancellationRequested)
                     return;
+                try { await Task.Delay(250, token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
                 continue;
             }
-            _ = Task.Run(() => HandleHttpClientAsync(client, token), token);
+            if (token.IsCancellationRequested || !_httpSlots.Wait(0))
+            {
+                client.Dispose();
+                continue;
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleHttpClientAsync(client, token)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    _httpSlots.Release();
+                }
+            }, CancellationToken.None);
         }
     }
 

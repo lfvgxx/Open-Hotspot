@@ -22,28 +22,6 @@ internal static class Diagnostics
     }
 }
 
-/// <summary>Misma forma que la de DnsServer.cs (Models.cs la referencia).</summary>
-public enum DnsBlockResponseMode
-{
-    NxDomain,
-    ZeroAddress,
-}
-
-/// <summary>Misma forma que la de DnsServer.cs (Models.cs la referencia).</summary>
-public sealed record DnsServerStatistics(
-    long Queries,
-    long Blocked,
-    long CacheHits,
-    long NegativeCacheHits,
-    long Forwarded,
-    long UpstreamAttempts,
-    long StaticHostAnswers,
-    long ServFail,
-    long Errors,
-    long Malformed,
-    long Dropped,
-    long TcpQueries);
-
 /// <summary>
 /// En produccion escribe con ACL restrictiva (solo SYSTEM/administradores);
 /// en tests basta escribir el archivo tal cual.

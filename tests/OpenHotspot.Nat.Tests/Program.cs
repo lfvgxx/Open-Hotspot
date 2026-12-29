@@ -537,5 +537,148 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
         "router: estadisticas coherentes");
 }
 
+
+// ---------- auditoria 2026-12-28: cuotas, checksums, spoof ----------
+{
+    // Cuota por cliente: un cliente no ocupa toda la tabla.
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        MaxMappingsPerClient = 2,
+    });
+    Check(nat.TranslateOutbound(Udp(ClientA, Server, 1000, 53, new byte[] { 1 })).Translated,
+        "cuota: mapeo 1 del cliente A");
+    Check(nat.TranslateOutbound(Udp(ClientA, Server, 1001, 53, new byte[] { 1 })).Translated,
+        "cuota: mapeo 2 del cliente A");
+    Eq(NatDropReason.TableFull,
+        nat.TranslateOutbound(Udp(ClientA, Server, 1002, 53, new byte[] { 1 })).DropReason,
+        "cuota: tercer mapeo del mismo cliente rechazado");
+    Check(nat.TranslateOutbound(Udp(ClientB, Server, 1002, 53, new byte[] { 1 })).Translated,
+        "cuota: otro cliente sigue teniendo NAT");
+
+    // ContactedIps acotado FIFO: la IP mas antigua sale del filtro.
+    var nat2 = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        MaxContactedIpsPerMapping = 2,
+    });
+    nat2.TranslateOutbound(Udp(ClientA, "198.51.100.1", 50000, 53, new byte[] { 1 }));
+    nat2.TranslateOutbound(Udp(ClientA, "198.51.100.2", 50000, 53, new byte[] { 1 }));
+    nat2.TranslateOutbound(Udp(ClientA, "198.51.100.3", 50000, 53, new byte[] { 1 }));
+    Check(!nat2.TranslateInbound(Udp("198.51.100.1", Ext, 53, 50000, new byte[] { 1 })).Translated,
+        "contactadas: la mas antigua expira del conjunto acotado");
+    Check(nat2.TranslateInbound(Udp("198.51.100.3", Ext, 53, 50000, new byte[] { 1 })).Translated,
+        "contactadas: la reciente sigue entrando");
+
+    // Checksum L4 invalido: descarte antes de tocar estado.
+    var nat3 = NewEngine();
+    byte[] badUdp = Udp(ClientA, Server, 50000, 53, new byte[] { 1, 2, 3 });
+    badUdp[^1] ^= 0xFF;
+    Eq(NatDropReason.BadTransportChecksum,
+        nat3.TranslateOutbound(badUdp).DropReason,
+        "checksum UDP invalido descartado");
+    Eq(0, nat3.Statistics.ActiveMappings,
+        "checksum invalido no crea mapeo");
+    Check(!nat3.TranslateOutbound(Udp(ClientA, Server, 0, 53, new byte[] { 1 })).Translated,
+        "puerto origen 0 descartado");
+
+    // Source routing en opciones IP no atraviesa el NAT.
+    byte[] udpPacket = Udp(ClientA, Server, 50000, 53, new byte[] { 1 });
+    byte[] sourceRouted = Packet(ClientA, Server, 17, udpPacket[20..],
+        ipOptions: new byte[] { 131, 7, 4, 0 });
+    Check(!nat3.TranslateOutbound(sourceRouted).Translated,
+        "opcion IP source-route descartada");
+
+    // Hairpin ICMP: queda el identificador externo del emisor.
+    var nat4 = NewEngine();
+    var bEcho = nat4.TranslateOutbound(
+        IcmpEcho(ClientB, Server, 8, 0x1111, new byte[] { 1 }));
+    int bId = Get16(bEcho.Packet!, 24);
+    var hpEcho = nat4.TranslateOutbound(
+        IcmpEcho(ClientA, Ext, 8, 0x2222, new byte[] { 2 }));
+    // El destino del hairpin se busca por identificador: A debe
+    // enviar al identificador externo de B, no al suyo.
+    hpEcho = nat4.TranslateOutbound(
+        IcmpEcho(ClientA, Ext, 8, bId, new byte[] { 2 }));
+    Check(hpEcho.Translated && hpEcho.Hairpin
+        && GetIp(hpEcho.Packet!, 16) == ClientB
+        && Get16(hpEcho.Packet!, 24) != bId,
+        "hairpin ICMP llega al otro cliente");
+
+    // Estadisticas: foto independiente del objeto vivo.
+    var snapshot = nat4.Statistics;
+    long createdBefore = snapshot.MappingsCreated;
+    nat4.TranslateOutbound(Udp(ClientA, Server, 41000, 53, new byte[] { 1 }));
+    Check(snapshot.MappingsCreated == createdBefore
+        && nat4.Statistics.MappingsCreated == createdBefore + 1,
+        "estadisticas NAT son una foto, no el objeto vivo");
+}
+{
+    // Router: MAC sembrada por DHCP manda; spoof y ARP poison no.
+    byte[] Mac2(string s) => s.Split(':').Select(x => Convert.ToByte(x, 16)).ToArray();
+    byte[] Frame2(byte[] dst, byte[] src, ushort type, byte[] payload)
+    {
+        var f = new byte[14 + payload.Length];
+        dst.CopyTo(f, 0); src.CopyTo(f, 6); Put16(f, 12, type);
+        payload.CopyTo(f, 14);
+        return f;
+    }
+    var apMac = Mac2("02:00:00:00:00:01");
+    var upMac = Mac2("02:00:00:00:00:02");
+    var clientMac = Mac2("02:00:00:00:00:0A");
+    var attackerMac = Mac2("02:00:00:00:00:66");
+    var gwMac = Mac2("02:00:00:00:00:FE");
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    var router = new NatFrameRouter(new NatRouterConfig
+    {
+        GatewayAddress = IPAddress.Parse("192.168.138.1"),
+        InternalNetworkCidr = "192.168.138.0/24",
+        ExternalAddress = IPAddress.Parse(Ext),
+        UpstreamNetworkCidr = "192.168.1.0/24",
+        UpstreamGateway = IPAddress.Parse("192.168.1.1"),
+        DownstreamIfIndex = 10, DownstreamNetLuid = 100,
+        DownstreamMac = apMac,
+        UpstreamIfIndex = 20, UpstreamNetLuid = 200,
+        UpstreamMac = upMac,
+    }, nat, ip => ip.ToString() == "192.168.1.1" ? gwMac : null);
+    router.LearnClient(IPAddress.Parse(ClientA), clientMac);
+
+    Eq(RouteDecisionKind.DropMalformed, router.Process(
+        new CapturedFrame(CapturedDirection.Rx, 10, 100,
+            Frame2(apMac, attackerMac, 0x0800,
+                Udp(ClientA, Server, 50000, 53, new byte[] { 1 })))).Kind,
+        "router: salida spoofeando IP con MAC sembrada descartada");
+
+    var legit = router.Process(new CapturedFrame(
+        CapturedDirection.Rx, 10, 100,
+        Frame2(apMac, clientMac, 0x0800,
+            Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))));
+    int mapped = Get16(legit.FrameToInject!, 14 + 20);
+
+    var arp = new byte[28];
+    Put16(arp, 0, 1); Put16(arp, 2, 0x0800); arp[4] = 6; arp[5] = 4;
+    Put16(arp, 6, 2); attackerMac.CopyTo(arp, 8);
+    Ip(ClientA).CopyTo(arp, 14); Ip("192.168.138.1").CopyTo(arp, 24);
+    router.Process(new CapturedFrame(CapturedDirection.Rx, 10, 100,
+        Frame2(apMac, attackerMac, 0x0806, arp)));
+
+    var inbound = router.Process(new CapturedFrame(
+        CapturedDirection.Rx, 20, 200,
+        Frame2(upMac, gwMac, 0x0800,
+            Udp(Server, Ext, 53, mapped, new byte[] { 7 }))));
+    Check(inbound.Kind == RouteDecisionKind.InjectDownstream
+        && inbound.FrameToInject![..6].SequenceEqual(clientMac),
+        "router: ARP poison no cambia la MAC sembrada del cliente");
+}
+
 Console.WriteLine($"NAT tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

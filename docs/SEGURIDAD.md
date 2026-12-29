@@ -52,12 +52,16 @@ pendientes a verificar cuando se implemente cada pieza.
   puertos externos solo 1024–49151 (sin puertos del host); límite de
   mapeos por cliente y total; rechazos registrados. Pendiente de
   validar en hardware (T014).
-- [ ] ⚠️ **DHCP propio**: pool acotado, reservas solo del dueño, hostname
-  (opción 12) tratado como texto no confiable al mostrarlo/guardarlo.
-- [ ] ⚠️ **DNS propio**: no convertirse en resolver abierto hacia el
-  upstream; caché con límites; listas de bloqueo locales.
-- [ ] ⚠️ **NAT**: tablas con tamaño máximo y timeouts; un cliente no puede
-  agotar puertos ni memoria del servicio (DoS local).
+- [x] **DHCP propio**: pool acotado, reservas solo del dueño, hostname
+  (opción 12) tratado como texto no confiable, límite de clientes
+  nuevos por minuto contra agotamiento del pool rotando chaddr
+  (freno, no eliminación: falta ligadura con la MAC Ethernet real).
+- [x] **DNS propio**: solo subred de clientes (origen fuera se
+  descarta), ANY rechazado, límites por cliente y global, caché con
+  límites, listas de bloqueo locales sin rutas UNC/dispositivo.
+- [x] **NAT**: tablas con tamaño máximo y timeouts, cuota de mapeos
+  por cliente, IPs contactadas acotadas por mapeo, MAC sembrada por
+  DHCP autoritativa contra spoofing/ARP poison.
 
 ## Cadena de suministro y firma
 

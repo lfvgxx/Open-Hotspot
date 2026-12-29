@@ -9,7 +9,9 @@
 //                                    (N opcional, por defecto 2; Ctrl+C para salir)
 //   ohfilterctl reset                pone a cero todos los contadores
 //                                    (v0 no tiene reset por adaptador)
-//   ohfilterctl capture              captura paquetes 10 s (máx. 200)
+//   ohfilterctl capture [--force]    captura paquetes 10 s (máx. 200);
+//                                    se niega si el NAT propio corre
+//                                    (drenaria su cola) salvo --force
 //   ohfilterctl capture --seconds N --max M
 //                                    captura N segundos / M paquetes;
 //                                    resumen por paquete, Ctrl+C para
@@ -263,10 +265,15 @@ internal static class Program
     {
         int seconds = 10;
         int maxPackets = 200;
+        bool force = false;
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i].ToLowerInvariant();
-            if (arg is "--seconds" or "-s" or "--max" or "-n")
+            if (arg == "--force")
+            {
+                force = true;
+            }
+            else if (arg is "--seconds" or "-s" or "--max" or "-n")
             {
                 if (i + 1 >= args.Length ||
                     !int.TryParse(args[i + 1], out int value))
@@ -295,6 +302,9 @@ internal static class Program
                 "100000 (ejemplo: capture --seconds 15 --max 100).");
             return 2;
         }
+
+        if (!NatActiveGuard.EnsureCaptureQueueFree("capture", force))
+            return 1;
 
         using FilterDevice device = FilterDevice.Open();
         FilterVersion version = device.EnsureCompatible();
@@ -441,10 +451,15 @@ internal static class Program
     {
         uint? ifIndex = null;
         byte[] arpTarget = { 0, 0, 0, 0 };
+        bool force = false;
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i].ToLowerInvariant();
-            if (arg is "--if" or "--arp-target")
+            if (arg == "--force")
+            {
+                force = true;
+            }
+            else if (arg is "--if" or "--arp-target")
             {
                 if (i + 1 >= args.Length)
                 {
@@ -487,6 +502,9 @@ internal static class Program
                 return UnknownOption(args[i], "inject-test");
             }
         }
+
+        if (!NatActiveGuard.EnsureCaptureQueueFree("inject-test", force))
+            return 1;
 
         using FilterDevice device = FilterDevice.Open();
         FilterVersion version = device.EnsureCompatible();

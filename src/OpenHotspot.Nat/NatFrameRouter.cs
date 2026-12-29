@@ -52,7 +52,8 @@ public readonly record struct CapturedFrame(
     uint IfIndex,
     ulong NetLuid,
     byte[] Frame,
-    bool Truncated = false);
+    bool Truncated = false,
+    ulong Sequence = 0);
 
 /// <summary>Que hacer con una trama capturada.</summary>
 public enum RouteDecisionKind
@@ -161,6 +162,10 @@ public sealed class NatFrameRouter
     private readonly object _gate = new();
     private readonly NatRouterStatistics _stats = new();
     private readonly Dictionary<uint, byte[]> _clientMacs = new();
+    // MAC sembradas desde concesiones DHCP: autoritativas. Una trama
+    // con esa IP pero otra MAC es spoofing y no debe envenenar la
+    // tabla ni crear mapeos impersonando al cliente.
+    private readonly HashSet<uint> _seededClients = new();
 
     private ushort _inboundPortRangeStart;
     private ushort _inboundPortRangeEnd;
@@ -223,8 +228,22 @@ public sealed class NatFrameRouter
         {
             lock (_gate)
             {
-                _stats.LearnedClients = _clientMacs.Count;
-                return _stats;
+                // Copia: devolver el objeto vivo permitia leerlo
+                // mientras el bucle NAT lo mutaba.
+                return new NatRouterStatistics
+                {
+                    Seen = _stats.Seen,
+                    IgnoredHost = _stats.IgnoredHost,
+                    IgnoredLocal = _stats.IgnoredLocal,
+                    IgnoredForeign = _stats.IgnoredForeign,
+                    InjectedUpstream = _stats.InjectedUpstream,
+                    InjectedDownstream = _stats.InjectedDownstream,
+                    Hairpin = _stats.Hairpin,
+                    DroppedByNat = _stats.DroppedByNat,
+                    DroppedNeighborUnknown = _stats.DroppedNeighborUnknown,
+                    DroppedMalformed = _stats.DroppedMalformed,
+                    LearnedClients = _clientMacs.Count,
+                };
             }
         }
     }
@@ -236,8 +255,14 @@ public sealed class NatFrameRouter
     /// </summary>
     public void LearnClient(IPAddress ip, byte[] mac)
     {
-        if (mac.Length != 6) return;
-        lock (_gate) LearnClientLocked(ToUInt(ip), mac);
+        if (mac.Length != 6 || (mac[0] & 1) != 0) return;
+        lock (_gate)
+        {
+            uint ipValue = ToUInt(ip);
+            LearnClientLocked(ipValue, mac);
+            if (_clientMacs.ContainsKey(ipValue))
+                _seededClients.Add(ipValue);
+        }
     }
 
     /// <summary>Procesa una trama capturada y devuelve la decision.</summary>
@@ -303,12 +328,29 @@ public sealed class NatFrameRouter
         CapturedFrame captured, int ipOffset, Ipv4Header ip, byte[] srcMac)
     {
         bool srcInternal = (ip.SrcIp & _internalMask) == _internalNetwork;
-        if (srcInternal && ip.SrcIp != _gatewayIp)
+        bool srcIsClient = srcInternal
+            && ip.SrcIp != _gatewayIp
+            && ip.SrcIp != _internalNetwork
+            && ip.SrcIp != (_internalNetwork | ~_internalMask)
+            && (srcMac[0] & 1) == 0; // MAC origen unicast
+        bool spoofedSeededClient = srcIsClient
+            && _seededClients.Contains(ip.SrcIp)
+            && _clientMacs.TryGetValue(ip.SrcIp, out byte[]? seededMac)
+            && !seededMac.AsSpan().SequenceEqual(srcMac);
+        if (srcIsClient && !spoofedSeededClient)
             LearnClientLocked(ip.SrcIp, srcMac);
 
         bool dstInternal = (ip.DstIp & _internalMask) == _internalNetwork;
         bool dstMulticast = (ip.DstIp >> 28) == 0xE;
         bool dstBroadcast = ip.DstIp == 0xFFFFFFFFu;
+        if (spoofedSeededClient
+            && !dstInternal && !dstMulticast && !dstBroadcast)
+        {
+            // Salida impersonando a un cliente con concesion DHCP:
+            // descartar contado, no crear mapeos a su nombre.
+            _stats.DroppedMalformed++;
+            return RouteDecision.Drop(RouteDecisionKind.DropMalformed);
+        }
         if (!srcInternal || ip.SrcIp == _gatewayIp
             || dstInternal || dstMulticast || dstBroadcast)
         {
@@ -443,16 +485,29 @@ public sealed class NatFrameRouter
 
     private void LearnFromArpLocked(byte[] frame, int arpOffset, byte[] srcMac)
     {
-        // ARP Ethernet/IPv4: SPA en +14. Solo si es de la red interna.
+        // ARP Ethernet/IPv4: SHA en +8, SPA en +14. Solo si es de la
+        // red interna, la MAC Ethernet coincide con SHA y no
+        // contradice una MAC ya conocida/sembrada: un ARP suelto no
+        // debe envenenar la tabla de clientes.
         if (frame.Length < arpOffset + 28) return;
         if (ReadU16(frame, arpOffset) != 1       // Ethernet
             || ReadU16(frame, arpOffset + 2) != 0x0800
             || frame[arpOffset + 4] != 6
             || frame[arpOffset + 5] != 4)
             return;
+        if ((srcMac[0] & 1) != 0
+            || !frame.AsSpan(arpOffset + 8, 6).SequenceEqual(srcMac))
+            return;
         uint spa = ReadU32(frame, arpOffset + 14);
-        if ((spa & _internalMask) == _internalNetwork && spa != _gatewayIp)
-            LearnClientLocked(spa, srcMac);
+        if ((spa & _internalMask) != _internalNetwork
+            || spa == _gatewayIp
+            || spa == _internalNetwork
+            || spa == (_internalNetwork | ~_internalMask))
+            return;
+        if (_clientMacs.TryGetValue(spa, out byte[]? known)
+            && !known.AsSpan().SequenceEqual(srcMac))
+            return;
+        LearnClientLocked(spa, srcMac);
     }
 
     private static byte[] BuildFrame(byte[] dstMac, byte[] srcMac, byte[] ipPacket)

@@ -59,11 +59,32 @@ public static class SettingsStore
         var settings = new HotspotSettings();
         bool needsMigrationSave = false;
         bool protectedBlobUnreadable = false;
+        bool existingFileUnreadable = false;
 
         try
         {
-            if (File.Exists(path)
-                && JsonNode.Parse(File.ReadAllText(path)) is JsonObject root)
+            JsonObject? root = null;
+            if (File.Exists(path))
+            {
+                // Una sola lectura/parseo: antes se leia dos veces y
+                // un cambio entre lecturas podia mezclar estados.
+                if (JsonNode.Parse(File.ReadAllText(path)) is JsonObject parsed)
+                {
+                    root = parsed;
+                }
+                else
+                {
+                    // JSON válido pero no un objeto: tratarlo como
+                    // corrupto, no como "sin ajustes".
+                    existingFileUnreadable = true;
+                    log.Warn(
+                        "settings.json no contiene un objeto JSON; se usan " +
+                        "valores por defecto en memoria y NO se sobrescribe " +
+                        "el archivo.");
+                    BackupUnreadable(path, log);
+                }
+            }
+            if (root is not null)
             {
                 settings.Ssid = GetString(root, "Ssid") ?? settings.Ssid;
                 settings.UpstreamConnectionName =
@@ -107,9 +128,21 @@ public static class SettingsStore
                                        or UnauthorizedAccessException
                                        or JsonException)
         {
-            // Archivo ilegible o corrupto: mejor arrancar con valores por
-            // defecto que impedir abrir la app. El próximo Save lo reescribe.
+            // Archivo ilegible o corrupto (bloqueo transitorio del
+            // antivirus, apagón a mitad de escritura...): arrancar con
+            // valores por defecto en memoria, pero NO sobrescribir el
+            // archivo al cargar: antes, la clave vacía generaba una
+            // nueva y el guardado de migración pisaba settings.json
+            // con defaults, perdiendo SSID/modo/reservas sin copia.
+            // Se deja una copia .bak con fecha para poder recuperarlo
+            // a mano; un Save explícito posterior sí lo reescribe.
             settings = new HotspotSettings();
+            existingFileUnreadable = true;
+            log.Warn(
+                $"No se pudo leer settings.json ({ex.Message}); se usan " +
+                "valores por defecto en memoria y el archivo queda " +
+                "intacto.");
+            BackupUnreadable(path, log);
         }
 
         if (string.IsNullOrWhiteSpace(settings.Ssid))
@@ -128,7 +161,7 @@ public static class SettingsStore
             }
         }
 
-        if (needsMigrationSave)
+        if (needsMigrationSave && !existingFileUnreadable)
         {
             try
             {
@@ -148,6 +181,23 @@ public static class SettingsStore
         }
 
         return settings;
+    }
+
+    private static void BackupUnreadable(string path, HotspotLogger log)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return;
+            string backup = path + ".bak-" +
+                DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            File.Copy(path, backup, overwrite: false);
+            log.Warn($"Copia del settings.json ilegible en {backup}.");
+        }
+        catch
+        {
+            // La copia es best-effort; lo importante es no pisarlo.
+        }
     }
 
     /// <summary>
@@ -226,7 +276,7 @@ public static class SettingsStore
     /// </summary>
     private static void LoadOwnNetwork(JsonObject root, HotspotSettings settings)
     {
-        if (Enum.TryParse(GetString(root, "NetworkMode"), ignoreCase: true,
+        if (TryParseNamedEnum(GetString(root, "NetworkMode"),
                 out NetworkMode mode))
         {
             settings.NetworkMode = mode;
@@ -239,7 +289,7 @@ public static class SettingsStore
         settings.DnsUpstreamAuto = GetBool(root, "DnsUpstreamAuto", defaultValue: true);
         settings.DnsBlockingEnabled =
             GetBool(root, "DnsBlockingEnabled", defaultValue: true);
-        if (Enum.TryParse(GetString(root, "DnsBlockResponse"), ignoreCase: true,
+        if (TryParseNamedEnum(GetString(root, "DnsBlockResponse"),
                 out DnsBlockResponseMode blockResponse))
         {
             settings.DnsBlockResponse = blockResponse;
@@ -276,6 +326,28 @@ public static class SettingsStore
         }
 
         HotspotValidation.NormalizeOwnNetwork(settings);
+    }
+
+    /// <summary>
+    /// Enum solo por nombre: Enum.TryParse acepta "999" como valor
+    /// numérico inexistente y eso dejaba un modo imposible cargado.
+    /// </summary>
+    private static bool TryParseNamedEnum<TEnum>(
+        string? text, out TEnum value) where TEnum : struct, Enum
+    {
+        value = default;
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        foreach (string name in Enum.GetNames<TEnum>())
+        {
+            if (string.Equals(name, text.Trim(),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                value = Enum.Parse<TEnum>(name);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string? SafeString(JsonNode? node)

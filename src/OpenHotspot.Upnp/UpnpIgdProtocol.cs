@@ -15,7 +15,8 @@
 //  - Puertos externos solo 1024-49151: por debajo son puertos del
 //    host/servicios, por encima chocan con el rango efimero de
 //    Windows y el driver no los consume (ver docs/UPNP.md).
-//  - Lease con tope (defecto 7 dias; 0 = el tope, no permanente),
+//  - Lease con tope (defecto 24 h, como la concesion DHCP; 0 = el
+//    tope, no permanente), puertos de servicios del host bloqueados,
 //    limite de mapeos por cliente y total, descripcion truncada.
 //  - NewRemoteHost debe venir vacio (no soportamos restriccion por
 //    IP remota; el filtrado del mapeo explicito es abierto, como en
@@ -63,8 +64,23 @@ public sealed class UpnpIgdOptions
     /// <summary>Nombre visible del gateway en clientes UPnP.</summary>
     public string FriendlyName { get; init; } = "Open Hotspot";
 
-    /// <summary>Tope de lease; 0 o mas que esto se recorta al tope.</summary>
-    public TimeSpan MaxLease { get; init; } = TimeSpan.FromDays(7);
+    /// <summary>
+    /// Tope de lease; 0 o mas que esto se recorta al tope. 24 h como
+    /// la concesion DHCP: el mapeo va ligado solo a la IP, y con un
+    /// lease de dias la IP podria cambiar de dueno con el puerto aun
+    /// abierto hacia el nuevo. Quien lo usa renueva (la Xbox lo hace).
+    /// </summary>
+    public TimeSpan MaxLease { get; init; } = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Cambios de mapeo (Add/Delete) por cliente y minuto. Sin
+    /// limite, un cliente en bucle genera log + IOCTL de consumo sin
+    /// fin. 0 = sin limite.
+    /// </summary>
+    public int MaxMappingChangesPerMinutePerClient { get; init; } = 60;
+
+    /// <summary>Busquedas SSDP por cliente y minuto. 0 = sin limite.</summary>
+    public int MaxSsdpSearchesPerMinutePerClient { get; init; } = 60;
 
     /// <summary>Maximo de mapeos explicitos por cliente.</summary>
     public int MaxMappingsPerClient { get; init; } = 32;
@@ -119,6 +135,18 @@ public sealed class UpnpIgdProtocol
     private const int MaxSoapBytes = 64 * 1024;
     private const int MaxDescriptionLength = 128;
 
+    // Puertos externos que nunca se mapean: servicios del propio PC
+    // (la IP externa es la suya; mapear 3389 entregaria el RDP del
+    // host a un cliente y ensancharia el consumo del driver a todo
+    // el rango). Juegos/servidores legitimos (3074 Xbox, 25565,
+    // 27015...) no estan en la lista.
+    private static readonly HashSet<int> ReservedHostPorts = new()
+    {
+        1080, 1433, 1521, 1723, 1900, 2049, 2375, 2376, 3128, 3306,
+        3389, 3702, 5000, 5353, 5355, 5357, 5432, 5900, 5985, 5986,
+        6379, 9200, 11211, 27017,
+    };
+
     private readonly UpnpIgdOptions _options;
     private readonly Func<DateTimeOffset> _clock;
     private readonly DateTimeOffset _startedAt;
@@ -129,6 +157,10 @@ public sealed class UpnpIgdProtocol
     private long _ssdpSearches;
     private long _soapActions;
     private long _rejected;
+    private readonly Dictionary<IPAddress, Queue<DateTimeOffset>>
+        _mappingChangeTimes = new();
+    private readonly Dictionary<IPAddress, Queue<DateTimeOffset>>
+        _ssdpSearchTimes = new();
 
     /// <summary>Salta tras crear/borrar/expirar mapeos (rango de consumo).</summary>
     public event Action? MappingsChanged;
@@ -201,6 +233,13 @@ public sealed class UpnpIgdProtocol
             return Array.Empty<string>();
         if (datagram.Length is 0 or > 8192)
             return Array.Empty<string>();
+        lock (_gate)
+        {
+            if (!WithinRateLimitLocked(
+                    _ssdpSearchTimes, remoteAddress,
+                    _options.MaxSsdpSearchesPerMinutePerClient))
+                return Array.Empty<string>();
+        }
 
         string text = Encoding.ASCII.GetString(datagram);
         string[] lines = text.Split("\r\n");
@@ -473,6 +512,10 @@ public sealed class UpnpIgdProtocol
     private UpnpSoapResponse AddPortMapping(
         IPAddress remoteAddress, Dictionary<string, string> args)
     {
+        if (!WithinRateLimitLocked(
+                _mappingChangeTimes, remoteAddress,
+                _options.MaxMappingChangesPerMinutePerClient))
+            return Fault(501, "Action Failed");
         string remoteHost = Get(args, "NewRemoteHost");
         if (!string.IsNullOrWhiteSpace(remoteHost))
             return Reject(remoteAddress, 501,
@@ -512,6 +555,14 @@ public sealed class UpnpIgdProtocol
             return Reject(remoteAddress, 501,
                 $"puerto externo {externalPort} fuera del rango mapeable " +
                 $"{_options.MinExternalPort}-{_options.MaxExternalPort}");
+        }
+        if (ReservedHostPorts.Contains(externalPort)
+            || externalPort == _options.HttpPort
+            || externalPort == _options.SsdpPort)
+        {
+            return Reject(remoteAddress, 501,
+                $"puerto externo {externalPort} reservado a servicios " +
+                "del propio PC; no se mapea hacia un cliente");
         }
 
         long leaseSeconds = 0;
@@ -571,6 +622,10 @@ public sealed class UpnpIgdProtocol
     private UpnpSoapResponse DeletePortMapping(
         IPAddress remoteAddress, Dictionary<string, string> args)
     {
+        if (!WithinRateLimitLocked(
+                _mappingChangeTimes, remoteAddress,
+                _options.MaxMappingChangesPerMinutePerClient))
+            return Fault(501, "Action Failed");
         if (!TryParseProtocol(Get(args, "NewProtocol"),
                 out NatMappingProtocol protocol)
             || !TryParsePort(Get(args, "NewExternalPort"), out int externalPort)
@@ -647,6 +702,44 @@ public sealed class UpnpIgdProtocol
     private string RemainingLeaseSeconds(NatExplicitMapping mapping) =>
         Math.Max(0, (long)(mapping.ExpiresAt - _clock()).TotalSeconds)
             .ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// Ventana deslizante de 1 minuto por cliente. Se llama con
+    /// _gate tomado (SSDP lo toma solo para esto).
+    /// </summary>
+    private bool WithinRateLimitLocked(
+        Dictionary<IPAddress, Queue<DateTimeOffset>> timesByClient,
+        IPAddress client, int maxPerMinute)
+    {
+        if (maxPerMinute <= 0)
+            return true;
+        DateTimeOffset now = _clock();
+        if (!timesByClient.TryGetValue(client, out Queue<DateTimeOffset>? times))
+        {
+            if (timesByClient.Count > 1024)
+            {
+                var stale = timesByClient
+                    .Where(pair => pair.Value.Count == 0
+                                   || now - pair.Value.Peek()
+                                       >= TimeSpan.FromMinutes(1))
+                    .Select(pair => pair.Key).ToList();
+                foreach (IPAddress ip in stale)
+                    timesByClient.Remove(ip);
+            }
+            times = new Queue<DateTimeOffset>();
+            timesByClient[client] = times;
+        }
+        while (times.Count > 0
+               && now - times.Peek() >= TimeSpan.FromMinutes(1))
+            times.Dequeue();
+        if (times.Count >= maxPerMinute)
+        {
+            Interlocked.Increment(ref _rejected);
+            return false;
+        }
+        times.Enqueue(now);
+        return true;
+    }
 
     private UpnpSoapResponse Reject(
         IPAddress remoteAddress, int code, string reason)

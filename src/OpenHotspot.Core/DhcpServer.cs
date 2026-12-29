@@ -177,6 +177,18 @@ public sealed class DhcpServerOptions
     public int MaxPacketsPerMacPer10Seconds { get; init; } = 30;
 
     /// <summary>
+    /// Maximo de clientes NUEVOS (MAC sin concesion ni reserva)
+    /// admitidos por minuto entre OFFER y concesion. La identidad
+    /// DHCP es el chaddr declarado: sin este limite, un cliente
+    /// rotando MAC falsas agota el pool en ~1 s (el limite por MAC
+    /// no aplica a MAC inventadas). Renovaciones y reservas no
+    /// cuentan. 0 = sin limite. Sin ligadura con la MAC Ethernet
+    /// real (el socket UDP no la expone) esto frena el ataque, no
+    /// lo elimina: ver docs/AUDITORIA-2026-12-28.md.
+    /// </summary>
+    public int MaxNewClientsPerMinute { get; init; } = 30;
+
+    /// <summary>
     /// Opciones para el caso típico: servidor/gateway en
     /// <paramref name="serverAddress"/>, pool .100–.200 en subredes /24 o
     /// mayores (en subredes menores, casi todo el rango útil), DNS = el
@@ -326,6 +338,9 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     private readonly Queue<DateTimeOffset> _globalPacketTimes = new();
     private readonly Dictionary<string, Queue<DateTimeOffset>> _packetTimesByMac =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _newClientAdmissions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<DateTimeOffset> _newClientAdmissionTimes = new();
 
     private bool _stateLoaded;
     private Socket? _socket;
@@ -338,6 +353,7 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     private DateTimeOffset _lastFloodLog = DateTimeOffset.MinValue;
     private DateTimeOffset _lastRelayLog = DateTimeOffset.MinValue;
     private DateTimeOffset _lastWrongInterfaceLog = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastNewClientLimitLog = DateTimeOffset.MinValue;
     private long _droppedByFloodLimit;
     private long _lastPinnedSendFallbackLogTicks;
 
@@ -817,14 +833,26 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         {
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
-                List<Action> pendingEvents;
-                lock (_gate)
+                try
                 {
-                    pendingEvents = new List<Action>();
-                    if (CleanupLocked(_clock(), pendingEvents))
-                        SaveLocked();
+                    List<Action> pendingEvents;
+                    lock (_gate)
+                    {
+                        pendingEvents = new List<Action>();
+                        if (CleanupLocked(_clock(), pendingEvents))
+                            SaveLocked();
+                    }
+                    FireEvents(pendingEvents);
                 }
-                FireEvents(pendingEvents);
+                catch (Exception ex)
+                {
+                    // Un fallo de limpieza/guardado no debe matar el
+                    // bucle: las concesiones seguirían sin expirar con
+                    // el servidor en marcha y sin rastro en el log.
+                    _log.Warn(
+                        $"Servidor DHCP: fallo en la limpieza periódica " +
+                        $"({ex.Message}); se reintenta en el próximo ciclo.");
+                }
             }
         }
         catch (OperationCanceledException)
@@ -942,8 +970,60 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         return response is not null;
     }
 
+    /// <summary>
+    /// Admision de clientes nuevos: MAC con concesion (vigente o
+    /// retenida) o reserva pasa siempre; una MAC desconocida consume
+    /// un hueco del presupuesto por minuto la primera vez que pide
+    /// OFFER/concesion. Frena el agotamiento del pool rotando chaddr.
+    /// </summary>
+    private bool AdmitNewClientLocked(string macAddress, DateTimeOffset now)
+    {
+        if (_options.MaxNewClientsPerMinute <= 0
+            || _leasesByMac.ContainsKey(macAddress)
+            || _reservationByMac.ContainsKey(macAddress))
+            return true;
+
+        if (_newClientAdmissions.TryGetValue(macAddress, out DateTimeOffset admittedAt)
+            && now - admittedAt < TimeSpan.FromMinutes(10))
+            return true;
+
+        while (_newClientAdmissionTimes.Count > 0
+               && now - _newClientAdmissionTimes.Peek()
+                   >= TimeSpan.FromMinutes(1))
+            _newClientAdmissionTimes.Dequeue();
+
+        if (_newClientAdmissionTimes.Count
+            >= _options.MaxNewClientsPerMinute)
+        {
+            if (ShouldLogThrottled(ref _lastNewClientLimitLog, now))
+            {
+                _log.Warn(
+                    $"Servidor DHCP: limite de clientes nuevos alcanzado " +
+                    $"({_options.MaxNewClientsPerMinute}/min); {macAddress} " +
+                    "espera. Puede ser una llegada masiva legitima o un " +
+                    "intento de agotar el pool rotando MAC; las " +
+                    "renovaciones no se ven afectadas.");
+            }
+            return false;
+        }
+
+        if (_newClientAdmissions.Count > 4096)
+        {
+            var stale = _newClientAdmissions
+                .Where(pair => now - pair.Value >= TimeSpan.FromMinutes(10))
+                .Select(pair => pair.Key).ToList();
+            foreach (string mac in stale)
+                _newClientAdmissions.Remove(mac);
+        }
+        _newClientAdmissions[macAddress] = now;
+        _newClientAdmissionTimes.Enqueue(now);
+        return true;
+    }
+
     private DhcpOutboundPacket? HandleDiscoverLocked(DhcpClientPacket client, DateTimeOffset now)
     {
+        if (!AdmitNewClientLocked(client.MacAddress, now))
+            return null;
         uint? candidate = ChooseCandidateIpLocked(client, now);
         if (candidate is null)
         {
@@ -1008,6 +1088,9 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 $"{DescribeSendPath()}].");
             return nak;
         }
+
+        if (!AdmitNewClientLocked(client.MacAddress, now))
+            return null;
 
         uint leaseSeconds = EffectiveLeaseSeconds(client);
         bool isReservation = _reservationByMac.TryGetValue(client.MacAddress, out uint reserved)
@@ -1838,7 +1921,8 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 "debe estar entre 0 y 365 días.");
         }
         if (options.MaxPacketsPerSecond is < 10 or > 10000
-            || options.MaxPacketsPerMacPer10Seconds is < 5 or > 1000)
+            || options.MaxPacketsPerMacPer10Seconds is < 5 or > 1000
+            || options.MaxNewClientsPerMinute is < 0 or > 1000)
         {
             throw Invalid(
                 "La configuración DHCP no es válida: los límites anti-flood " +

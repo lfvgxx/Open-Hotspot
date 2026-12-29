@@ -35,6 +35,7 @@
     <Compile Include="..\..\src\OpenHotspot.Core\PasswordGenerator.cs" Link="PasswordGenerator.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\DpapiProtector.cs" Link="DpapiProtector.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\DnsBlocklist.cs" Link="DnsBlocklist.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\DnsServer.cs" Link="DnsServer.cs" />
   </ItemGroup>
 
 </Project>

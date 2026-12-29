@@ -460,6 +460,41 @@ UpnpSoapResponse Add(UpnpIgdProtocol igd, string from, string proto,
         "servidor: al parar queda detenido");
 }
 
+
+// ---------- auditoria 2026-12-28: lease, puertos host, rate limit ----------
+{
+    var (nat, igd) = NewIgd();
+    // Lease 0 = tope de 24 h (antes 7 dias: la IP podia cambiar de
+    // dueno con el puerto abierto).
+    Add(igd, Xbox, "UDP", 3074, 3074, Xbox, lease: 0);
+    var mapping = nat.ListExplicitMappings()[0];
+    Check(mapping.ExpiresAt - now <= TimeSpan.FromHours(24),
+        "UPnP: lease con tope de 24 h");
+    // Puerto de servicio del host: rechazado.
+    var rdp = Add(igd, Phone, "TCP", 3389, 3389, Phone);
+    Check(rdp.HttpStatusCode == 500
+        && nat.ListExplicitMappings().Count == 1,
+        "UPnP: mapear el RDP del host (3389) rechazado");
+    var ownHttp = Add(igd, Phone, "TCP", 5000, 5000, Phone);
+    Check(ownHttp.HttpStatusCode == 500,
+        "UPnP: mapear el HTTP del IGD (5000) rechazado");
+}
+{
+    // Rate limit de cambios: con reloj fijo, el cambio 61 en el
+    // mismo minuto se rechaza.
+    var (_, igd) = NewIgd();
+    int okCount = 0;
+    for (int i = 0; i < 70; i++)
+    {
+        var response = Add(igd, Xbox, "UDP", 31000 + (i % 10),
+            31000 + (i % 10), Xbox);
+        if (response.HttpStatusCode == 200)
+            okCount++;
+    }
+    Check(okCount == 60,
+        $"UPnP: rate limit de cambios de mapeo (ok={okCount}/70)");
+}
+
 Console.WriteLine($"UPnP tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;
 

@@ -27,6 +27,8 @@
 
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using OpenHotspot.Nat;
 
 namespace OpenHotspot.Core;
@@ -52,6 +54,10 @@ internal sealed class DriverNatGateway : IDisposable
     private readonly Dictionary<string, (byte[] Mac, DateTimeOffset ExpiresAt)>
         _neighborCache = new();
     private readonly Dictionary<string, DateTimeOffset> _neighborAttempts = new();
+    private readonly object _consumeRangeGate = new();
+    private Mutex? _natActiveMutex;
+    private ulong _lastCaptureSequence;
+    private long _captureSequenceGaps;
 
     private FilterDriverClient? _driver;
     private NatFrameRouter? _router;
@@ -99,6 +105,17 @@ internal sealed class DriverNatGateway : IDisposable
     /// </summary>
     public void RefreshConsumeRange()
     {
+        // Serializado con la parada: sin esto, un refresco desde el
+        // hilo UPnP podia reencender el consumo despues de que
+        // StopInternal lo apagara, o usar campos ya a null.
+        lock (_consumeRangeGate)
+        {
+            RefreshConsumeRangeLocked();
+        }
+    }
+
+    private void RefreshConsumeRangeLocked()
+    {
         if (!_running || _driver is null || _router is null
             || _config is null)
             return;
@@ -132,7 +149,8 @@ internal sealed class DriverNatGateway : IDisposable
             _consumePortRangeStart = start;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
-                                       or IOException)
+                                       or IOException
+                                       or ObjectDisposedException)
         {
             _log.Warn(
                 $"NAT propio: no se pudo ajustar el rango de consumo a " +
@@ -221,6 +239,15 @@ internal sealed class DriverNatGateway : IDisposable
                 PortRangeEnd = PortRangeEnd,
             }, nat, ResolveNeighborCached);
 
+            // Señal para ohfilterctl: mientras el NAT propio corre,
+            // capture/nat-dry-run/inject-test drenarian la misma cola
+            // (robando originales ya consumidos) y al salir apagarian
+            // la captura dejando el consumo encendido sin copia:
+            // clientes sin internet sin error. El mutex global con
+            // ACL SYSTEM+Administradores permite a la herramienta
+            // negarse antes de tocar nada.
+            _natActiveMutex = CreateNatActiveMutex();
+
             // 1) Captura ON. 2) Consumo ON. Nunca al reves.
             FilterCaptureStatus capture = driver.SetCapture(true);
             _captureDroppedBaseline = (long)capture.Dropped;
@@ -243,6 +270,8 @@ internal sealed class DriverNatGateway : IDisposable
             _consumedUpstreamBaseline = (long)consume.ConsumedUpstream;
             _lastConsumeStatus = consume;
 
+            _lastCaptureSequence = 0;
+            _captureSequenceGaps = 0;
             _running = true;
             _startedAt = DateTimeOffset.Now;
             _thread = new Thread(Loop)
@@ -290,21 +319,27 @@ internal sealed class DriverNatGateway : IDisposable
         _driver = null;
         if (driver is not null)
         {
-            // Consumo OFF primero: pass-through inmediato. Despues
-            // captura OFF y cierre (el cierre tambien apagaria todo).
-            try { _lastConsumeStatus = driver.SetConsume(false); }
-            catch (Exception ex)
+            // Bajo el mismo gate que RefreshConsumeRange: ningun
+            // refresco puede reencender el consumo tras este apagado.
+            lock (_consumeRangeGate)
             {
-                _log.Warn($"NAT propio: no se pudo apagar el consumo ({ex.Message}); " +
-                          "el cierre del handle lo apagara en el driver.");
-            }
-            try { _lastCaptureStatus = driver.SetCapture(false); }
-            catch (Exception ex)
-            {
-                _log.Warn($"NAT propio: no se pudo apagar la captura ({ex.Message}).");
+                // Consumo OFF primero: pass-through inmediato. Despues
+                // captura OFF y cierre (el cierre tambien apagaria todo).
+                try { _lastConsumeStatus = driver.SetConsume(false); }
+                catch (Exception ex)
+                {
+                    _log.Warn($"NAT propio: no se pudo apagar el consumo ({ex.Message}); " +
+                              "el cierre del handle lo apagara en el driver.");
+                }
+                try { _lastCaptureStatus = driver.SetCapture(false); }
+                catch (Exception ex)
+                {
+                    _log.Warn($"NAT propio: no se pudo apagar la captura ({ex.Message}).");
+                }
             }
             driver.Dispose();
         }
+        ReleaseNatActiveMutex();
         if (wasRunning)
         {
             _lastStatus = BuildStatus(running: false);
@@ -316,8 +351,14 @@ internal sealed class DriverNatGateway : IDisposable
 
     public OwnNetworkNatStatus GetStatus()
     {
+        // Foto local: Stop puede poner _router a null entre el
+        // chequeo y BuildStatus (NRE visto como InternalError en
+        // status/natStats durante la parada).
         if (_running && _router is not null && _config is not null)
-            return BuildStatus(running: true);
+        {
+            try { return BuildStatus(running: true); }
+            catch (NullReferenceException) { /* parada en curso */ }
+        }
         return _lastStatus ?? new OwnNetworkNatStatus(
             Running: false, Backend: "Ninguno", ExternalAddress: null,
             UpstreamConnectionName: null, DownstreamConnectionName: null,
@@ -403,8 +444,36 @@ internal sealed class DriverNatGateway : IDisposable
                 }
                 _lastCaptureStatus = status;
 
+                if (!status.Enabled && _running)
+                {
+                    // Alguien apago la captura con el consumo encendido
+                    // (ohfilterctl manual sin --force ya no puede, pero
+                    // una version antigua si): sin copia en cola, todo
+                    // original consumido se perderia en silencio.
+                    // Reencender al instante y dejar constancia.
+                    _log.Warn(
+                        "NAT propio: la captura aparecio apagada con el " +
+                        "consumo encendido (¿ohfilterctl capture manual?); " +
+                        "se reenciende. Los paquetes consumidos mientras " +
+                        "tanto se perdieron; TCP reintentara.");
+                    try
+                    {
+                        _lastCaptureStatus = _driver!.SetCapture(true);
+                    }
+                    catch (Exception ex) when (
+                        ex is System.ComponentModel.Win32Exception
+                            or IOException)
+                    {
+                        Fatal(
+                            $"no se pudo reencender la captura: {ex.Message}",
+                            ex);
+                        return;
+                    }
+                }
+
                 foreach (CapturedFrame frame in batch)
                 {
+                    NoteCaptureSequence(frame.Sequence);
                     RouteDecision decision = _router!.Process(frame);
                     if (decision.Kind is RouteDecisionKind.InjectUpstream
                         or RouteDecisionKind.InjectDownstream)
@@ -574,6 +643,7 @@ internal sealed class DriverNatGateway : IDisposable
             try { driver.SetCapture(false); } catch { /* idem */ }
         }
         _running = false;
+        ReleaseNatActiveMutex();
         try
         {
             _onFatalError(message);
@@ -587,6 +657,61 @@ internal sealed class DriverNatGateway : IDisposable
                 "NAT propio: fallo avisando al motor del error fatal; " +
                 "el consumo/captura ya estan apagados.", ex);
         }
+    }
+
+    private void NoteCaptureSequence(ulong sequence)
+    {
+        if (sequence == 0)
+            return;
+        if (_lastCaptureSequence != 0
+            && sequence > _lastCaptureSequence + 1)
+        {
+            long gap = (long)(sequence - _lastCaptureSequence - 1);
+            _captureSequenceGaps += gap;
+            _log.Warn(
+                $"NAT propio: hueco de {gap} registro(s) en la cola de " +
+                "captura (otro lector la dreno, p. ej. ohfilterctl " +
+                "manual, o la cola se lleno). Esos originales ya " +
+                "consumidos no se tradujeron; huecos acumulados: " +
+                $"{_captureSequenceGaps}.");
+        }
+        if (sequence > _lastCaptureSequence)
+            _lastCaptureSequence = sequence;
+    }
+
+    private static Mutex CreateNatActiveMutex()
+    {
+        var security = new MutexSecurity();
+        security.AddAccessRule(new MutexAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            MutexRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new MutexAccessRule(
+            new SecurityIdentifier(
+                WellKnownSidType.BuiltinAdministratorsSid, null),
+            MutexRights.FullControl, AccessControlType.Allow));
+        Mutex mutex = MutexAcl.Create(
+            initiallyOwned: false,
+            @"Global\OpenHotspot.DriverNatActive",
+            out bool createdNew,
+            security);
+        if (!createdNew)
+        {
+            mutex.Dispose();
+            throw new HotspotException(
+                "DriverNatAlreadyActive",
+                "Ya hay una sesion NAT propia activa (mutex " +
+                "OpenHotspot.DriverNatActive presente). Para el hotspot " +
+                "antes de arrancar otra; si nadie lo esta usando, " +
+                "reinicia el servicio OpenHotspot.");
+        }
+        return mutex;
+    }
+
+    private void ReleaseNatActiveMutex()
+    {
+        Mutex? mutex = _natActiveMutex;
+        _natActiveMutex = null;
+        mutex?.Dispose();
     }
 
     // ---- vecinos (ARP) ----
@@ -606,6 +731,19 @@ internal sealed class DriverNatGateway : IDisposable
             if (_neighborAttempts.TryGetValue(key, out DateTimeOffset last)
                 && now - last < TimeSpan.FromSeconds(2))
                 return null;
+            if (_neighborAttempts.Count > 512)
+            {
+                var stale = _neighborAttempts
+                    .Where(pair => now - pair.Value
+                                   >= TimeSpan.FromSeconds(2))
+                    .Select(pair => pair.Key).ToList();
+                foreach (string staleKey in stale)
+                    _neighborAttempts.Remove(staleKey);
+                while (_neighborAttempts.Count > 512)
+                    _neighborAttempts.Remove(
+                        _neighborAttempts
+                            .MinBy(pair => pair.Value).Key);
+            }
             _neighborAttempts[key] = now;
         }
         _ = Task.Run(() =>

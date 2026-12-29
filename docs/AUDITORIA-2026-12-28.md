@@ -1,0 +1,208 @@
+# Auditoría y pulido (2026-12-28, noche)
+
+Pedido de Leo tras validar red propia + UPnP: «primero pule lo que ya
+hay, audita, detecta posibles errores o bugs, el celular se me sigue
+desconectando». Auditoría de código completa (servicio, motor, DHCP,
+DNS, NAT/router, UPnP, IPC, ajustes, FilterCtl) sin tocar el driver
+ohfilter 0.4 validado en hardware. Cada hallazgo: severidad, evidencia
+y qué se hizo. Lo corregido lleva tests cuando la estructura lo
+permite; lo arriesgado queda como pendiente con propuesta, no se
+reescribe por gusto.
+
+## El teléfono que se desconecta cada ~2 min 20 s
+
+Síntomas: Samsung S21 Ultra, cliente del hotspot y a la vez fuente del
+tethering USB upstream. Cada ~140 s entra en «obteniendo IP», se
+desconecta y se reconecta. Concesión DHCP de 24 h renovada bien,
+estadísticas NAT sin captura perdida, avisos repetidos de upstream
+DNS sin respuesta en 2 s.
+
+Qué se revisó y qué se encontró:
+
+- **Ningún temporizador nuestro de ~140 s** puede desasociar un
+  cliente: poller ARP 5 s (solo lectura), expiración de mapeos NAT
+  cada 10 s (UDP 120 s: expira mapeos ociosos, no toca Wi-Fi ni
+  DHCP), limpieza DHCP 1 min (concesiones de 24 h), reanuncio SSDP
+  10 min, estadísticas 15 s. El AP Wi-Fi Direct no tiene
+  temporizadores propios; si se abortara, quedaría en el log.
+- **Clasificación correcta**: ARP, DHCP y DNS hacia la gateway pasan
+  a la pila local sin consumirse (`NatFrameRouter`); ICMP echo a
+  internet se traduce; fragmentos e ICMP no-echo se descartan
+  contados, por diseño. El ACK de renovación con ciaddr va unicast;
+  con ciaddr=0 y opción 50 (lo que hace Android) va broadcast fijado
+  a la interfaz downstream, que es lo que el log de Leo muestra.
+- **El fallo real estaba en DNS** (ver Alta-1): en automático solo se
+  usaba el DNS del upstream —el propio teléfono por tethering— sin la
+  reserva 1.1.1.1/8.8.8.8 que la CLI ya prometía, y el reenvío era
+  secuencial con timeout de 2 s por intento. Un DNS upstream lento
+  dejaba consultas en SERVFAIL o tardando 2 s+, la validación de
+  conectividad de Android marca la red «sin internet» y Samsung
+  rota/desconecta y reprovisiona en ciclo. Es la explicación que
+  mejor encaja con el periodo regular y con los avisos de DNS del
+  log; el bucle cliente=fuente del tethering lo agrava.
+- Mitigación aplicada: reserva pública tras el DNS del upstream y
+  reenvío escalonado (si el primer upstream tarda >700 ms se prueba
+  el siguiente; gana la primera respuesta útil). Si aun así el ciclo
+  sigue en la PC de Leo, el log nuevo (cliente deja de verse /
+  reaparece con hueco, renovaciones DHCP, avisos DNS) permite
+  atarlo: ver «Cómo observarlo» al final. En la laptop de casa, con
+  cable y sin bucle de tethering, no debería reproducirse.
+
+## Alta
+
+1. **DNS automático sin reserva y reenvío secuencial lento.**
+   `OwnNetworkPlan.Resolve` solo incluía los DNS del upstream en
+   automático; la reserva solo aparecía si el upstream no anunciaba
+   ninguno, contra lo que anunciaban CLI y ajustes. Corregido:
+   `HotspotValidation.ResolveDnsUpstreams` añade 1.1.1.1/8.8.8.8 tras
+   los del upstream (manual intacto) y `DnsServer` reenvía
+   escalonado (`HedgeDelay` 700 ms). Tests: resolución de upstreams
+   (4) y escalonado con upstreams en memoria (3).
+2. **Parada del servicio vs. arranque en vuelo.**
+   Reconciliación y autoarranque corrían como `Task.Run` descartados
+   en paralelo; `StopAsync` no los esperaba y `Dispose` podía
+   disponer el gate del motor con un `StartAsync` dentro o en cola
+   (estado aún Detenido en preflight), dejando el motor inutilizable.
+   Corregido: una sola tarea secuencial reconciliación→autoarranque
+   observable y esperada (acotado) al parar; el gate ya no se dispone
+   nunca y `StartAsync` rechequea `_disposed` dentro del gate.
+3. **`settings.json` ilegible/corrupto se sobrescribía con defaults.**
+   Cualquier error de lectura devolvía defaults sin log y el guardado
+   de migración pisaba el archivo (SSID, modo, reservas y clave
+   perdidos sin copia). Corregido: se distingue «no existe» de
+   «existe pero no se puede leer»; en el segundo caso no se escribe
+   nada al cargar, se loguea y se deja copia `.bak-<fecha>`. Tests.
+
+## Media
+
+4. **IPC: clientes ociosos agotaban el pipe.** 8 conexiones sin enviar
+   bloqueaban el control indefinidamente y el accept-loop logueaba
+   cada 500 ms. Corregido: timeout de lectura de 30 s por línea,
+   aviso limitado a uno por minuto y conexiones en curso esperadas
+   (acotado) al parar, para que un `saveSettings` en vuelo no aplique
+   tras el Dispose.
+5. **Bucles de fondo que morían en silencio o giraban en vacío.**
+   Limpieza DHCP solo capturaba cancelación; SSDP procesaba fuera de
+   try; poller de clientes y vigilante stop-request morían con la
+   primera excepción; DNS/UPnP reintentaban errores de socket sin
+   pausa (CPU al 100 % si el error persiste); HTTP de UPnP aceptaba
+   clientes sin límite. Corregido: try/catch por iteración con log y
+   reintento, pausa de 250 ms ante error de socket y tope de 32
+   clientes HTTP simultáneos en UPnP.
+6. **Ruta de blocklist DNS arbitraria leída como SYSTEM.** Una ruta
+   UNC hacía conectar al servicio con la cuenta de máquina y un
+   dispositivo/pipe podía bloquear la lectura. Corregido: la
+   validación rechaza UNC/dispositivos y pide archivo local. Test.
+   Pendiente menor: importar la lista a `%ProgramData%` al guardarla
+   y throttle en `reloadDnsBlocklist`.
+7. **Carreras de ajustes.** `ReloadSettings` cargaba fuera del gate
+   (lost-update) y `SaveSettings` no anotaba el interruptor UPnP en
+   el motor (disco/motor/estado divergían). Corregido: carga dentro
+   del gate; UPnP se anota sin sesión activa y con sesión se avisa
+   en el log de que la vía en caliente es `ohctl upnp on|off`.
+8. **Autodetección del dry-run elegía el adaptador equivocado.**
+   Primer Wi-Fi Direct de la lista (if18 sin uso en el PC de Leo en
+   vez de if16 con el AP). Corregido: puntúa enlace conectado
+   (LinkState), IP gateway real y tráfico; sin IP en el elegido ya
+   no se asume 192.168.138.1 en silencio, se pide `--downstream-if`.
+9. **Spoof de IP y envenenamiento de la tabla MAC de clientes.**
+   El router aprendía IP→MAC de cualquier trama/ARP sin contrastar:
+   un cliente podía impersonar a otro y recibir sus respuestas.
+   Corregido: la MAC sembrada desde la concesión DHCP (incluidas
+   las recuperadas de disco al arrancar) es autoritativa —salida
+   con esa IP y otra MAC se descarta contada, un ARP no sobrescribe
+   MAC conocida ni contradice la sembrada— y se rechazan origen
+   red/broadcast/gateway y MAC origen no unicast. Tests.
+10. **Agotamiento de recursos en el motor NAT.** Sin cuota por
+    cliente (uno ocupaba los 16384 mapeos) y conjunto de IPs
+    contactadas sin cota por mapeo; expiración O(n) bajo el lock
+    con la tabla llena. Corregido: cuota 2048 mapeos/cliente,
+    contactadas FIFO máx. 256/mapeo, expiración amortizada por
+    próximo vencimiento. Tests.
+11. **UPnP secuestraba servicios del host y lease demasiado largo.**
+    Mapear 3389 entregaba el RDP del PC (la IP externa es la suya) y
+    ensanchaba el consumo a todo el rango; lease de 7 días ligado
+    solo a la IP (podía cambiar de dueño con el puerto abierto).
+    Corregido: puertos de servicios del host bloqueados (3389, 5000,
+    5900, BD, etc.; 3074 y juegos siguen), lease máximo 24 h como
+    el DHCP, límite de cambios de mapeo y búsquedas SSDP por cliente
+    y minuto. La solución completa del ensanchado exige rangos
+    discretos en el contrato del driver (pendiente, con driver
+    nuevo). Tests.
+
+## Baja (corregidas de paso)
+
+- Temporal de escritura atómica con GUID (antes solo PID: dos
+  guardados concurrentes compartían temporal).
+- Enum por nombre en settings (`"999"` ya no carga como modo válido).
+- Reserva DHCP `null` en IPC ya no revienta la normalización.
+- Historial de clientes con elemento `null` ya no tumba el poller.
+- `DriverNatGateway.GetStatus` sin NRE durante la parada;
+  `RefreshConsumeRange` serializado con la parada (ya no puede
+  reencender el consumo tras apagarlo) y captura también
+  `ObjectDisposedException`; intentos ARP de vecinos acotados.
+- NAT: checksum TCP/UDP/ICMP verificado antes de tocar estado (un
+  RST con checksum inválido ya no acorta mapeos), puerto 0 y
+  source-routing descartados, hairpin ICMP con el identificador
+  correcto del emisor, estadísticas como foto independiente
+  (antes se leía el objeto vivo fuera del lock). Tests.
+- `settings.json` se lee/parsea una sola vez al cargar.
+
+## Pendientes documentados (no corregidos en esta pasada)
+
+- **Reconciliación de sesión huérfana**: ignora el PID guardado (si
+  hay sesión viva en modo directo y el servicio arranca, le deshace
+  la red debajo); estado corrupto deja huérfanos sin deshacer y
+  `null` en listas puede hacer fallar cada arranque. Propuesta: no
+  reconciliar si el PID vive y es OpenHotspot, sanear nulls al
+  cargar, teardown best-effort por nombres conocidos y cuarentena
+  del archivo corrupto.
+- **Ventana sin estado persistente** al parar SharedAccess antes de
+  escribir `own-network-state.json`, y `SaveState` que falla no
+  aborta el montaje. Propuesta: persistir estado mínimo antes de
+  parar SharedAccess y abortar si el primer guardado falla; hijos
+  PowerShell en job object con kill-on-close.
+- **Dos `start` concurrentes con overrides**: lo persistido puede no
+  ser lo que corre. Propuesta: serializar guardar+arrancar o error
+  `HotspotActive` si difiere de lo en marcha.
+- **AP abortado tras arrancar** solo se loguea; el motor sigue
+  Activo sin clientes. Propuesta: propagar a Error/parada limpia
+  como hace el NAT propio con `OnDriverNatFatal`.
+- **Wait-hint del SCM** (30 s) menor que la parada real posible.
+  Propuesta: checkpoint periódico durante la parada.
+- **Ligadura DHCP chaddr↔MAC Ethernet**: eliminaría el starvation
+  de raíz; exige que el driver exponga la MAC real al servicio o
+  validar contra la tabla de clientes aprendida por captura.
+- **Rangos discretos de consumo en el driver**: hoy un mapeo UPnP
+  bajo ensancha el consumo a todo el rango intermedio y los
+  servicios del host en ese rango dejan de recibir; con puertos
+  discretos en el contrato se consumiría solo lo mapeado. Exige
+  driver nuevo (Actions + firma + prueba con riesgo de pantallazo).
+- **Fragmentos IP e ICMP no-echo** descartados contados, por diseño
+  documentado en `docs/NAT.md`; ojo: en entrada ni siquiera se
+  cuentan como descarte NAT (el driver no los consume y el cliente
+  nunca ve p. ej. ICMP PTB de su flujo). Sin cambio en esta pasada.
+- Crecimiento sin cota de historial/logs y ACL del directorio de
+  datos/`stop-request`: revisar en la fase de distribución.
+
+## Cómo observar el ciclo del teléfono tras actualizar
+
+Dejar el teléfono conectado 5 minutos sin tocar nada y mirar la cola
+del log (`Get-Content C:\ProgramData\OpenHotspot\logs\openhotspot-*.log
+-Tail 60`):
+
+- Si ya no hay ciclo y los avisos «Upstream DNS … no respondió»
+  desaparecen o bajan mucho, era el DNS.
+- Si el ciclo sigue, buscar en orden: «deja de verse en el hotspot»
+  / reaparición con hueco, renovaciones DHCP en cada ciclo, avisos
+  DNS justo antes de cada caída y «El AP Wi-Fi Direct se abortó».
+  Esa secuencia dice si es validación Android, DHCP o el AP.
+- Comparación útil: mismo teléfono en modo ICS y, cuando se pueda,
+  en la laptop de casa por cable (sin bucle de tethering).
+
+## Verificación
+
+Compilación Release de la solución completa: 0 errores, 0 avisos.
+Tests sintéticos: NAT 104, DHCP/DNS/settings 39, UPnP 56, todos
+pasados. Driver e INF intactos (INF 6.564 bytes, mismo SHA-256):
+ninguna corrección de esta pasada exigió driver nuevo.

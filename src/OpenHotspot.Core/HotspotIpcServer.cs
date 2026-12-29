@@ -53,6 +53,12 @@ public sealed class HotspotIpcServer : IDisposable
     private readonly string _pipeName;
     private CancellationTokenSource? _shutdownCts;
     private Task? _acceptLoop;
+    // Conexiones en curso, para esperarlas (acotado) al parar: sin
+    // esto un saveSettings en vuelo podía aplicar tras el Dispose
+    // del motor.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte>
+        _connections = new();
+    private long _lastAcceptWarnTicks;
     private bool _disposed;
 
     public HotspotIpcServer(IHotspotIpcHandler handler, HotspotLogger? logger = null)
@@ -90,6 +96,22 @@ public sealed class HotspotIpcServer : IDisposable
             return;
 
         _shutdownCts.Cancel();
+        Task[] connections = _connections.Keys.ToArray();
+        if (connections.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(connections)
+                    .WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (
+                ex is TimeoutException or OperationCanceledException)
+            {
+                _log.Warn(
+                    "IPC: conexiones en curso no terminaron en 5 s; se sigue.");
+            }
+        }
         if (_acceptLoop is not null)
         {
             try
@@ -130,9 +152,13 @@ public sealed class HotspotIpcServer : IDisposable
 
                 NamedPipeServerStream connected = pipe;
                 pipe = null;
-                _ = Task.Run(
+                Task handler = Task.Run(
                     () => HandleConnectionAsync(connected, cancellationToken),
                     CancellationToken.None);
+                _connections[handler] = 0;
+                _ = handler.ContinueWith(
+                    t => _connections.TryRemove(t, out _),
+                    TaskScheduler.Default);
             }
             catch (OperationCanceledException)
             {
@@ -144,7 +170,16 @@ public sealed class HotspotIpcServer : IDisposable
                 // Todas las instancias ocupadas u otro proceso tiene el
                 // nombre: esperar un poco y reintentar, sin matar el servicio.
                 pipe?.Dispose();
-                _log.Warn($"IPC: no se pudo crear instancia del pipe: {ex.Message}");
+                long nowTicks = DateTimeOffset.UtcNow.Ticks;
+                long last = Interlocked.Read(ref _lastAcceptWarnTicks);
+                if (nowTicks - last > TimeSpan.FromMinutes(1).Ticks
+                    && Interlocked.CompareExchange(
+                        ref _lastAcceptWarnTicks, nowTicks, last) == last)
+                {
+                    _log.Warn(
+                        $"IPC: no se pudo crear instancia del pipe: {ex.Message} " +
+                        "(aviso limitado a uno por minuto).");
+                }
                 try { await Task.Delay(500, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
@@ -193,9 +228,27 @@ public sealed class HotspotIpcServer : IDisposable
         {
             while (pipe.IsConnected && !shutdownToken.IsCancellationRequested)
             {
-                BoundedLineReader.Result line = await reader.ReadLineAsync(
-                    IpcProtocol.MaxRequestBytes, shutdownToken)
-                    .ConfigureAwait(false);
+                // Timeout de lectura por línea: 8 clientes ociosos que
+                // conectan y no envían agotaban las instancias del
+                // pipe y bloqueaban el control indefinidamente.
+                using var readCts = CancellationTokenSource
+                    .CreateLinkedTokenSource(shutdownToken);
+                readCts.CancelAfter(TimeSpan.FromSeconds(30));
+                BoundedLineReader.Result line;
+                try
+                {
+                    line = await reader.ReadLineAsync(
+                        IpcProtocol.MaxRequestBytes, readCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                    when (!shutdownToken.IsCancellationRequested)
+                {
+                    _log.Warn(
+                        $"IPC: cliente PID {clientPid} sin enviar una " +
+                        "petición completa en 30 s; se cierra su conexión.");
+                    break;
+                }
 
                 if (line.Status == BoundedLineReader.Status.EndOfStream)
                     break;

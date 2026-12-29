@@ -1241,10 +1241,6 @@ internal sealed record OwnNetworkPlan(
     IReadOnlyList<IPAddress> DnsUpstreams,
     string DnsUpstreamSource)
 {
-    /// <summary>DNS de reserva si el upstream no anuncia ninguno.</summary>
-    public static readonly IReadOnlyList<IPAddress> FallbackDnsUpstreams =
-        new[] { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8") };
-
     /// <summary>
     /// Resuelve el plan. <paramref name="upstreamDnsServers"/> son los DNS
     /// IPv4 de la conexión upstream detectada (para el modo automático).
@@ -1290,37 +1286,9 @@ internal sealed record OwnNetworkPlan(
             r => IPAddress.Parse(r.IpAddress),
             StringComparer.OrdinalIgnoreCase);
 
-        List<IPAddress> dnsUpstreams;
-        string dnsSource;
-        if (!settings.DnsUpstreamAuto)
-        {
-            dnsUpstreams = settings.DnsUpstreamServers
-                .Select(IPAddress.Parse)
-                .ToList();
-            dnsSource = "manual (ajustes)";
-        }
-        else
-        {
-            dnsUpstreams = (upstreamDnsServers ?? Array.Empty<IPAddress>())
-                .Where(ip => ip.AddressFamily
-                             == System.Net.Sockets.AddressFamily.InterNetwork
-                             && !ip.Equals(IPAddress.Any)
-                             && !ip.Equals(IPAddress.Loopback)
-                             && !ip.Equals(gateway))
-                .Distinct()
-                .Take(4)
-                .ToList();
-            if (dnsUpstreams.Count > 0)
-            {
-                dnsSource = "automático (DNS de la conexión upstream)";
-            }
-            else
-            {
-                dnsUpstreams = FallbackDnsUpstreams.ToList();
-                dnsSource = "automático de reserva (el upstream no anuncia DNS; " +
-                            "1.1.1.1 y 8.8.8.8)";
-            }
-        }
+        (IReadOnlyList<IPAddress> dnsUpstreams, string dnsSource) =
+            HotspotValidation.ResolveDnsUpstreams(
+                settings, upstreamDnsServers, gateway);
 
         return new OwnNetworkPlan(
             gateway,

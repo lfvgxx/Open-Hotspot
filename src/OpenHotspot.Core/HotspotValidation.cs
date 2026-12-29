@@ -62,6 +62,7 @@ public static class HotspotValidation
             .ToList();
 
         settings.DhcpReservations = (settings.DhcpReservations ?? new())
+            .Where(r => r is not null)
             .Select(r => new DhcpReservationSetting
             {
                 MacAddress = MacAddressInfo.Normalize(r.MacAddress)
@@ -183,6 +184,21 @@ public static class HotspotValidation
                 return "La ruta de la lista de bloqueo DNS es demasiado larga.";
             if (path.Any(char.IsControl))
                 return "La ruta de la lista de bloqueo DNS contiene caracteres no válidos.";
+            // El servicio corre como SYSTEM: una ruta UNC le haría
+            // conectar a un servidor ajeno con la cuenta de máquina, y
+            // un dispositivo/pipe podría bloquear la lectura. Solo
+            // rutas locales con unidad o relativas.
+            string trimmedPath = path.Trim();
+            if (trimmedPath.StartsWith(@"\\", StringComparison.Ordinal)
+                || trimmedPath.StartsWith("//", StringComparison.Ordinal)
+                || trimmedPath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                || trimmedPath.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                return "La ruta de la lista de bloqueo DNS debe ser un " +
+                       "archivo local (no una ruta de red UNC ni un " +
+                       "dispositivo). Copia la lista a este PC y apunta " +
+                       "a esa copia.";
+            }
         }
 
         if (settings.LocalDomain is { } domain
@@ -205,6 +221,56 @@ public static class HotspotValidation
     /// <summary>True si la IP cae en la /24 de la gateway.</summary>
     public static bool InOwnSubnet(IPAddress ip, IPAddress gateway) =>
         Diagnostics.InSameSlash24(ip, gateway);
+
+    /// <summary>DNS públicos de reserva tras los del upstream.</summary>
+    public static readonly IReadOnlyList<IPAddress> FallbackDnsUpstreams =
+        new[] { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8") };
+
+    /// <summary>
+    /// Resuelve los DNS upstream efectivos de la red propia.
+    /// Manual: exactamente los de ajustes. Automático: los DNS de la
+    /// conexión upstream y DESPUÉS la reserva pública 1.1.1.1/8.8.8.8,
+    /// como ya anunciaban la CLI y los ajustes. Sin la reserva, un
+    /// único DNS upstream lento (p. ej. el del teléfono en tethering,
+    /// que a veces tarda más que el timeout de 2 s) dejaba cada
+    /// consulta en SERVFAIL sin segundo intento, y la validación de
+    /// conectividad de Android marcaba la red «sin internet».
+    /// </summary>
+    public static (IReadOnlyList<IPAddress> Servers, string Source)
+        ResolveDnsUpstreams(
+            HotspotSettings settings,
+            IReadOnlyList<IPAddress>? upstreamDnsServers,
+            IPAddress gateway)
+    {
+        if (!settings.DnsUpstreamAuto)
+        {
+            return (settings.DnsUpstreamServers
+                        .Select(IPAddress.Parse)
+                        .ToList(),
+                    "manual (ajustes)");
+        }
+
+        var servers = (upstreamDnsServers ?? Array.Empty<IPAddress>())
+            .Where(ip => ip.AddressFamily == AddressFamily.InterNetwork
+                         && !ip.Equals(IPAddress.Any)
+                         && !ip.Equals(IPAddress.Loopback)
+                         && !ip.Equals(gateway))
+            .Distinct()
+            .Take(4)
+            .ToList();
+        bool hadUpstreamDns = servers.Count > 0;
+        foreach (IPAddress fallback in FallbackDnsUpstreams)
+        {
+            if (!servers.Contains(fallback))
+                servers.Add(fallback);
+        }
+
+        return (servers, hadUpstreamDns
+            ? "automático (DNS de la conexión upstream; " +
+              "reserva 1.1.1.1/8.8.8.8)"
+            : "automático de reserva (el upstream no anuncia DNS; " +
+              "1.1.1.1 y 8.8.8.8)");
+    }
 
     internal static bool TryParseIPv4(string? text, out IPAddress ip)
     {
