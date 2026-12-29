@@ -3,28 +3,46 @@
 // los tests compilen y corran en net10.0 pelado (Windows y Linux); el
 // comportamiento probado no depende de ellos.
 
+using System.Net;
+
 namespace OpenHotspot.Core;
 
-/// <summary>Misma forma que la de Models.cs (codigo estable + mensaje).</summary>
-public sealed class HotspotException : Exception
+/// <summary>
+/// Solo el helper puro que HotspotValidation usa; el resto de
+/// Diagnostics.cs es WMI/registro de Windows.
+/// </summary>
+internal static class Diagnostics
 {
-    public string Code { get; }
-
-    public HotspotException(string code, string message, Exception? inner = null)
-        : base(message, inner)
+    public static bool InSameSlash24(IPAddress a, IPAddress b)
     {
-        Code = code;
+        byte[] x = a.GetAddressBytes();
+        byte[] y = b.GetAddressBytes();
+        return x.Length == 4 && y.Length == 4
+               && x[0] == y[0] && x[1] == y[1] && x[2] == y[2];
     }
 }
 
-/// <summary>Misma forma que la de Models.cs (foto serializable de una concesion).</summary>
-public sealed record DhcpLeaseSnapshot(
-    string MacAddress,
-    string IpAddress,
-    string? Hostname,
-    DateTimeOffset GrantedAt,
-    DateTimeOffset ExpiresAt,
-    bool IsReservation);
+/// <summary>Misma forma que la de DnsServer.cs (Models.cs la referencia).</summary>
+public enum DnsBlockResponseMode
+{
+    NxDomain,
+    ZeroAddress,
+}
+
+/// <summary>Misma forma que la de DnsServer.cs (Models.cs la referencia).</summary>
+public sealed record DnsServerStatistics(
+    long Queries,
+    long Blocked,
+    long CacheHits,
+    long NegativeCacheHits,
+    long Forwarded,
+    long UpstreamAttempts,
+    long StaticHostAnswers,
+    long ServFail,
+    long Errors,
+    long Malformed,
+    long Dropped,
+    long TcpQueries);
 
 /// <summary>
 /// En produccion escribe con ACL restrictiva (solo SYSTEM/administradores);

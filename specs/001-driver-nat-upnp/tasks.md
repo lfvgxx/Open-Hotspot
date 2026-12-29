@@ -113,8 +113,16 @@ la Xbox incluida. Leo autorizó seguir con UPnP esa misma noche.
   (Xbox 3074) sin tocar el driver. 39 tests UPnP en verde.
 - [ ] T014 Prueba real con la Xbox de Leo. *Aceptación*: SC-003, «Tipo de
   NAT: Abierta» y multijugador funcionando. La NAT abierta ya se vio
-  sin UPnP el 2026-12-28; esta prueba busca ver los mapeos UPnP
-  creados por la consola (`ohctl upnp`) y que la NAT siga abierta.
+  sin UPnP el 2026-12-28. Primera prueba con UPnP esa noche: la
+  consola descubrió el IGD y creó `UDP 3074` sin rechazos ni aviso
+  de UPnP incorrecto, pero dio **estricta tres veces**. Revisión de
+  código sin regresión propia encontrada (filtrado explícito más
+  abierto que el dinámico, ciclo borrar/recrear probado; causa
+  probable: doble NAT superior / IP externa privada anunciada).
+  Interruptor `ohctl upnp on|off` persistente y en caliente añadido
+  a petición de Leo para la comparación A/B en la misma sesión que
+  decide la causa; procedimiento en `docs/UPNP.md`. T014 se cierra
+  con el resultado A/B y multijugador funcionando.
 
 **Checkpoint C**: fase 3 cerrada. Siguiente: control por cliente (fase 4).
 

@@ -29,6 +29,12 @@
     <Compile Include="..\..\src\OpenHotspot.Core\AppPaths.cs" Link="AppPaths.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\ClientNameResolver.cs" Link="ClientNameResolver.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\MacAddressInfo.cs" Link="MacAddressInfo.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\Models.cs" Link="Models.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\SettingsStore.cs" Link="SettingsStore.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\HotspotValidation.cs" Link="HotspotValidation.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\PasswordGenerator.cs" Link="PasswordGenerator.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\DpapiProtector.cs" Link="DpapiProtector.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\DnsBlocklist.cs" Link="DnsBlocklist.cs" />
   </ItemGroup>
 
 </Project>

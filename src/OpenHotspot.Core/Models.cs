@@ -126,6 +126,18 @@ public sealed class HotspotSettings
     /// </summary>
     public string? LocalDomain { get; set; } = "home.arpa";
 
+    /// <summary>
+    /// Interruptor del UPnP IGD en red propia (ohctl upnp on|off).
+    /// Activado por defecto (comportamiento desde que UPnP existe).
+    /// Desactivado, el IGD no arranca con el hotspot y, si estaba en
+    /// marcha, se para en caliente borrando sus mapeos explicitos y
+    /// restaurando el rango de consumo del driver a 32768-49151. La
+    /// NAT propia sigue con mapeo endpoint-independent, que ya dio
+    /// NAT abierta en Xbox sin UPnP (2026-12-28); el interruptor
+    /// permite comparar A/B en la misma sesion. Ver docs/UPNP.md.
+    /// </summary>
+    public bool UpnpEnabled { get; set; } = true;
+
     /// <summary>Copia profunda (listas incluidas).</summary>
     public HotspotSettings Clone() => new()
     {
@@ -152,6 +164,7 @@ public sealed class HotspotSettings
         DnsBlockResponse = DnsBlockResponse,
         DnsBlocklistPath = DnsBlocklistPath,
         LocalDomain = LocalDomain,
+        UpnpEnabled = UpnpEnabled,
     };
 }
 
@@ -409,6 +422,11 @@ public sealed record UpnpMappingSnapshot(
 /// Estado del servidor UPnP IGD (red propia con NAT propio) para
 /// IPC/CLI. Con el hotspot detenido conserva la foto de la ultima
 /// sesion si la hubo en este proceso (Running false).
+/// <paramref name="Enabled"/> es el interruptor persistente
+/// (ohctl upnp on|off): false = desactivado a proposito, no un
+/// fallo; Running puede ser false tambien con Enabled true si el
+/// hotspot esta detenido, en ICS/WinNAT o el IGD no pudo arrancar
+/// (ver LastError).
 /// </summary>
 public sealed record OwnNetworkUpnpStatus(
     bool Running,
@@ -419,7 +437,8 @@ public sealed record OwnNetworkUpnpStatus(
     long SsdpSearches,
     long SoapActions,
     long Rejected,
-    string? LastError);
+    string? LastError,
+    bool Enabled = true);
 
 /// <summary>
 /// Estado del DNS propio para IPC/UI/CLI. Con el hotspot detenido,

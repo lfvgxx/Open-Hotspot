@@ -293,6 +293,92 @@ UpnpSoapResponse Add(UpnpIgdProtocol igd, string from, string proto,
         "SOAP con DTD/entidades rechazado (sin XXE)");
 }
 
+// ---------- ciclo Xbox borrar/recrear + interruptor off ----------
+// En hardware (2026-12-28) la Xbox borra el mapeo 3074 y lo recrea
+// en cada prueba de NAT, y con UPnP dio estricta tras dar abierta
+// sin UPnP. Este bloque fija el comportamiento del motor en ese
+// ciclo: el explicito salta el filtrado, al borrarlo la salida
+// recrea un dinamico en el rango dedicado (comportamiento sin
+// UPnP, el que dio abierta) y al recrear el explicito el endpoint
+// vuelve a 3074 sin conflicto.
+{
+    var (nat, igd) = NewIgd();
+    const string Teredo = "198.51.100.7";
+    const string Stranger = "203.0.113.9";
+
+    Check(Add(igd, Xbox, "UDP", 3074, 3074, Xbox).HttpStatusCode == 200,
+        "ciclo: AddPortMapping 3074 inicial");
+    Check(nat.TranslateInbound(UdpPacket(Stranger, Ext, 40000, 3074))
+            .Translated,
+        "ciclo: explicito acepta entrante de IP nunca contactada");
+
+    // La Xbox borra y la salida siguiente recrea mapeo dinamico en
+    // el rango dedicado, no en 3074.
+    Check(nat.DeleteExplicitMapping(NatMappingProtocol.Udp, 3074),
+        "ciclo: DeletePortMapping borra el explicito");
+    var outbound = nat.TranslateOutbound(UdpPacket(Xbox, Teredo, 3074, 40000));
+    int dynamicPort = outbound.Translated
+        ? Get16(outbound.Packet!, 20) : 0;
+    Check(dynamicPort is >= 32768 and <= 49151,
+        "ciclo: sin UPnP la salida usa el rango dedicado");
+    Check(nat.TranslateInbound(
+            UdpPacket(Teredo, Ext, 40000, dynamicPort)).Translated,
+        "ciclo: dinamico acepta respuesta de IP contactada");
+    Check(!nat.TranslateInbound(
+            UdpPacket(Stranger, Ext, 40000, dynamicPort)).Translated,
+        "ciclo: dinamico filtra IP nunca contactada");
+    Check(!nat.TranslateInbound(UdpPacket(Teredo, Ext, 40000, 3074))
+            .Translated,
+        "ciclo: tras borrar, 3074 ya no entra");
+
+    // Recrear el explicito mueve el endpoint a 3074 sin conflicto y
+    // la salida pasa a usar 3074 (mismo endpoint que pide la Xbox).
+    Check(Add(igd, Xbox, "UDP", 3074, 3074, Xbox).HttpStatusCode == 200,
+        "ciclo: recrear el explicito no da conflicto");
+    var outbound2 = nat.TranslateOutbound(UdpPacket(Xbox, Teredo, 3074, 40000));
+    Check(outbound2.Translated && Get16(outbound2.Packet!, 20) == 3074,
+        "ciclo: con explicito la salida reusa 3074");
+}
+
+// Parada del servidor (interruptor ohctl upnp off en caliente):
+// borra los mapeos explicitos y avisa MappingsChanged para que el
+// rango de consumo se restaure al instante.
+{
+    var nat = new NatEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    using var server = new UpnpIgdServer(new UpnpIgdOptions
+    {
+        GatewayAddress = IPAddress.Loopback,
+        AllowGatewayAsClientForTests = true,
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        Nat = nat,
+        HttpPort = FreeTcpPort(),
+        SsdpPort = FreeUdpPort(),
+    });
+    int mappingEvents = 0;
+    server.MappingsChanged += () => mappingEvents++;
+    server.Start();
+    Check(nat.AddExplicitMapping(
+            NatMappingProtocol.Udp, IPAddress.Loopback, 3074, 3074,
+            TimeSpan.FromHours(1), "Xbox", out _) ==
+        NatExplicitMappingResult.Ok,
+        "interruptor: mapeo explicito creado con el IGD en marcha");
+    server.Stop();
+    Check(nat.ListExplicitMappings().Count == 0,
+        "interruptor: al parar el IGD los mapeos explicitos se borran");
+    Check(mappingEvents > 0,
+        "interruptor: al parar el IGD salta MappingsChanged (rango)");
+    Check(!server.IsRunning,
+        "interruptor: el IGD queda detenido");
+}
+
 // ---------- servidor real en loopback ----------
 {
     var nat = new NatEngine(new NatOptions

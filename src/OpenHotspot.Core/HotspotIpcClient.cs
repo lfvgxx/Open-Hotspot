@@ -202,6 +202,18 @@ public sealed class HotspotIpcClient
         CallAsync<OwnNetworkUpnpStatus>(
             "upnpStats", null, _options.DefaultTimeout, cancellationToken);
 
+    /// <summary>
+    /// Interruptor UPnP persistente, aplicado en caliente si la red
+    /// propia esta activa (off para el IGD y borra sus mapeos; on lo
+    /// arranca sobre la misma sesion). Devuelve el estado resultante.
+    /// </summary>
+    public Task<OwnNetworkUpnpStatus> SetUpnpEnabledAsync(
+        bool enabled, CancellationToken cancellationToken = default) =>
+        CallAsync<OwnNetworkUpnpStatus>(
+            "setUpnpEnabled",
+            new IpcSetUpnpEnabledParams { Enabled = enabled },
+            _options.DefaultTimeout, cancellationToken);
+
     /// <summary>Recarga la lista de bloqueo DNS en caliente.</summary>
     public Task<OwnNetworkDnsStatus> ReloadDnsBlocklistAsync(
         CancellationToken cancellationToken = default) =>

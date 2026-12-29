@@ -59,6 +59,9 @@
 //                       con el hotspot detenido, foto de la ultima sesion)
 //   upnpStats        -> OwnNetworkUpnpStatus (UPnP IGD y sus mapeos;
 //                       con el hotspot detenido, foto de la ultima sesion)
+//   setUpnpEnabled   params {enabled: bool} -> OwnNetworkUpnpStatus
+//                       Interruptor UPnP persistente, aplicado en
+//                       caliente si la red propia esta activa.
 //
 // Los ajustes de red propia viajan dentro de HotspotSettings
 // (getSettings/saveSettings/start), con campos aditivos: un cliente de la
@@ -102,7 +105,7 @@ public static class IpcProtocol
         "ping", "status", "getSettings", "saveSettings", "listConnections",
         "start", "stop", "clients", "diagnostics", "renameClient",
         "dnsStats", "leases", "reserveClient", "unreserveClient",
-        "reloadDnsBlocklist", "natStats", "upnpStats",
+        "reloadDnsBlocklist", "natStats", "upnpStats", "setUpnpEnabled",
     };
 
     /// <summary>Opciones JSON compartidas por servidor y cliente.</summary>
@@ -223,4 +226,10 @@ public sealed class IpcReserveClientParams
 public sealed class IpcUnreserveClientParams
 {
     public string MacAddress { get; set; } = "";
+}
+
+/// <summary>Parámetros del método "setUpnpEnabled".</summary>
+public sealed class IpcSetUpnpEnabledParams
+{
+    public bool Enabled { get; set; }
 }

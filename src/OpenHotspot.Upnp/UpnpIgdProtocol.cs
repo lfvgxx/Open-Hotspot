@@ -133,6 +133,14 @@ public sealed class UpnpIgdProtocol
     /// <summary>Salta tras crear/borrar/expirar mapeos (rango de consumo).</summary>
     public event Action? MappingsChanged;
 
+    /// <summary>
+    /// Dispara MappingsChanged desde el transporte (parada del
+    /// servidor, que borra los mapeos explicitos fuera del despacho
+    /// SOAP). Sin esto el rango de consumo ensanchado por un mapeo
+    /// bajo (Xbox 3074) sobreviviria hasta el refresco periodico.
+    /// </summary>
+    internal void RaiseMappingsChanged() => MappingsChanged?.Invoke();
+
     public UpnpIgdProtocol(UpnpIgdOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));

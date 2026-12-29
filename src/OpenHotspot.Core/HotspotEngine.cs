@@ -58,6 +58,12 @@ public sealed class HotspotEngine : IDisposable
     private DnsServer? _dnsServer;
     private UpnpIgdServer? _upnpServer;
     private OwnNetworkUpnpStatus? _lastUpnpStatus;
+    // Interruptor UPnP (ajuste persistente, defecto activado) y el
+    // contexto de la sesion en red propia con NAT propio, para poder
+    // parar/arrancar el IGD en caliente sin reiniciar el hotspot.
+    private volatile bool _upnpEnabled = true;
+    private IPAddress? _upnpGateway;
+    private ConnectionInfo? _upnpDownstream;
     private OwnNetworkDnsStatus? _lastDnsStatus;
     private string? _dnsBlocklistPath;
     private NetworkMode? _activeNetworkMode;
@@ -137,13 +143,99 @@ public sealed class HotspotEngine : IDisposable
         UpnpIgdServer? upnp = _upnpServer;
         if (upnp is not null && upnp.IsRunning)
             return SnapshotUpnpStatus(upnp, running: true);
-        return _lastUpnpStatus
+        OwnNetworkUpnpStatus status = _lastUpnpStatus
                ?? new OwnNetworkUpnpStatus(
                    Running: false, GatewayAddress: null,
                    ExternalAddress: null, HttpPort: 5000,
                    Mappings: Array.Empty<UpnpMappingSnapshot>(),
                    SsdpSearches: 0, SoapActions: 0, Rejected: 0,
                    LastError: null);
+        // El interruptor manda sobre la foto: puede haber cambiado
+        // tras parar el IGD o sin sesion en este proceso.
+        return status with { Enabled = _upnpEnabled };
+    }
+
+    /// <summary>Interruptor UPnP tal como lo conoce el motor.</summary>
+    public bool UpnpEnabled => _upnpEnabled;
+
+    /// <summary>
+    /// Anota el interruptor UPnP leido de los ajustes sin aplicarlo
+    /// (arranque del servicio, saveSettings): la aplicacion en
+    /// caliente es SetUpnpEnabledAsync y el arranque del hotspot
+    /// lee el ajuste directamente.
+    /// </summary>
+    public void NoteUpnpEnabledSetting(bool enabled) =>
+        _upnpEnabled = enabled;
+
+    /// <summary>
+    /// Aplica el interruptor UPnP en caliente (ohctl upnp on|off).
+    /// Con el hotspot activo en red propia con NAT propio: off para
+    /// SSDP/HTTP, borra los mapeos explicitos y restaura el rango de
+    /// consumo del driver a 32768-49151 al instante; on arranca el
+    /// IGD de nuevo sobre la misma sesion. Sin sesion aplicable solo
+    /// anota el valor (la persistencia es de quien llama) y se
+    /// aplicara en el proximo arranque en red propia. Serializado
+    /// con Start/Stop por el mismo gate. Nunca lanza por fallo del
+    /// IGD: queda en LastError y en el log, como al arrancar.
+    /// </summary>
+    public async Task<OwnNetworkUpnpStatus> SetUpnpEnabledAsync(bool enabled)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            bool changed = enabled != _upnpEnabled;
+            _upnpEnabled = enabled;
+            _log.Info(
+                $"UPnP: interruptor {(enabled ? "activado" : "desactivado")} " +
+                "via ohctl" +
+                (changed ? "." : " (ya estaba asi)."));
+
+            if (!enabled)
+            {
+                StopUpnpLocked();
+            }
+            else if (_state == HotspotState.Activo
+                     && _upnpServer is null
+                     && _upnpGateway is { } gateway
+                     && _upnpDownstream is { } downstream)
+            {
+                StartUpnp(gateway, downstream);
+            }
+            return GetUpnpStatus();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Para el IGD si esta en marcha: byebye, mapeos explicitos
+    /// borrados (lo hace UpnpIgdServer.Stop) y rango de consumo
+    /// restaurado al instante, sin esperar al refresco periodico de
+    /// contadores. Asume _gate adquirido. Idempotente.
+    /// </summary>
+    private void StopUpnpLocked()
+    {
+        if (_upnpServer is null)
+            return;
+        UpnpIgdServer upnp = _upnpServer;
+        _upnpServer = null;
+        OwnNetworkUpnpStatus snapshot = SnapshotUpnpStatus(upnp, running: false);
+        try { upnp.Stop(); }
+        catch (Exception ex)
+        {
+            _log.Error("No se pudo detener el UPnP IGD limpiamente.", ex);
+        }
+        upnp.Dispose();
+        // La foto conserva contadores/gateway, pero los mapeos ya no
+        // existen: listarlos seria mentir en «ohctl upnp».
+        _lastUpnpStatus = snapshot with
+        {
+            Mappings = Array.Empty<UpnpMappingSnapshot>(),
+            Enabled = _upnpEnabled,
+        };
+        _driverNatGateway?.RefreshConsumeRange();
     }
 
     private OwnNetworkUpnpStatus SnapshotUpnpStatus(
@@ -168,7 +260,8 @@ public sealed class HotspotEngine : IDisposable
             SsdpSearches: status.SsdpSearches,
             SoapActions: status.SoapActions,
             Rejected: status.Rejected,
-            LastError: _lastUpnpStatus?.LastError);
+            LastError: _lastUpnpStatus?.LastError,
+            Enabled: _upnpEnabled);
     }
 
     /// <summary>
@@ -397,6 +490,8 @@ public sealed class HotspotEngine : IDisposable
         {
             if (_state == HotspotState.Activo)
                 return;
+
+            _upnpEnabled = settings.UpnpEnabled;
 
             // Sesión de red propia huérfana de un proceso anterior: se
             // deshace antes de arrancar en cualquier modo, para no dejar
@@ -1073,7 +1168,32 @@ public sealed class HotspotEngine : IDisposable
                 // pide sus puertos. Fallo suave: si SSDP/HTTP no
                 // pueden atarse, el hotspot sigue sin UPnP (la NAT ya
                 // sale abierta por el mapeo endpoint-independent).
-                StartUpnp(gateway, downstream);
+                // El contexto se guarda aunque el interruptor este
+                // apagado, para poder encenderlo en caliente.
+                _upnpGateway = gateway;
+                _upnpDownstream = downstream;
+                if (settings.UpnpEnabled)
+                {
+                    StartUpnp(gateway, downstream);
+                }
+                else
+                {
+                    _log.Info(
+                        "UPnP IGD desactivado por el interruptor " +
+                        "(ohctl upnp on para activarlo en caliente); " +
+                        "la NAT propia sigue con mapeo " +
+                        "endpoint-independent.");
+                    _lastUpnpStatus = new OwnNetworkUpnpStatus(
+                        Running: false,
+                        GatewayAddress: gateway.ToString(),
+                        ExternalAddress:
+                            _driverNatGateway?.ExternalAddressOrNull?.ToString(),
+                        HttpPort: 5000,
+                        Mappings: Array.Empty<UpnpMappingSnapshot>(),
+                        SsdpSearches: 0, SoapActions: 0, Rejected: 0,
+                        LastError: null,
+                        Enabled: false);
+                }
             }
 
             // 6) DHCP propio anunciando gateway como gateway y DNS.
@@ -1355,19 +1475,11 @@ public sealed class HotspotEngine : IDisposable
     private async Task StopOwnNetworkServersAsync()
     {
         // UPnP primero: retira el anuncio (byebye) y sus mapeos
-        // explicitos antes de apagar el NAT que los sostiene.
-        if (_upnpServer is not null)
-        {
-            UpnpIgdServer upnp = _upnpServer;
-            _upnpServer = null;
-            _lastUpnpStatus = SnapshotUpnpStatus(upnp, running: false);
-            try { upnp.Stop(); }
-            catch (Exception ex)
-            {
-                _log.Error("No se pudo detener el UPnP IGD limpiamente.", ex);
-            }
-            upnp.Dispose();
-        }
+        // explicitos antes de apagar el NAT que los sostiene, y
+        // restaura el rango de consumo (StopUpnpLocked).
+        StopUpnpLocked();
+        _upnpGateway = null;
+        _upnpDownstream = null;
 
         if (_driverNatGateway is not null)
         {
@@ -1638,7 +1750,8 @@ public sealed class HotspotEngine : IDisposable
                 HttpPort: 5000,
                 Mappings: Array.Empty<UpnpMappingSnapshot>(),
                 SsdpSearches: 0, SoapActions: 0, Rejected: 0,
-                LastError: ex.Message);
+                LastError: ex.Message,
+                Enabled: _upnpEnabled);
         }
     }
 

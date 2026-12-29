@@ -970,6 +970,7 @@ internal static class Program
                               ? $", lista «{settings.DnsBlocklistPath}»"
                               : ", sin archivo de lista"));
         Console.WriteLine($"  Dominio local:      {settings.LocalDomain ?? "(ninguno)"}");
+        Console.WriteLine($"  UPnP IGD:           {(settings.UpnpEnabled ? "activado" : "desactivado")} (ohctl upnp on|off)");
     }
 
 
@@ -1003,33 +1004,131 @@ internal static class Program
     }
 
     /// <summary>
-    /// ohctl upnp: estado del IGD y mapeos pedidos por los clientes.
-    /// Solo con servicio: en directo viven en el proceso dueno.
+    /// ohctl upnp [on|off]: sin argumento, estado del IGD y mapeos
+    /// pedidos por los clientes. Con on|off, interruptor persistente
+    /// aplicado en caliente si la red propia esta activa (off para
+    /// SSDP/HTTP, borra mapeos y restaura el rango de consumo; on lo
+    /// arranca sobre la misma sesion), para comparar NAT con y sin
+    /// UPnP sin reiniciar el hotspot. En modo directo solo persiste
+    /// el ajuste: el IGD vive en el proceso dueno.
     /// </summary>
     private static async Task<int> UpnpAsync(string[] args)
     {
         if (!TryExtractModeFlags(args, out ModePreference preference, out string[] rest))
             return UsageError("No puedes usar --direct y --service a la vez.");
-        if (rest.Length > 0)
-            return rest[0] is "--help" or "-h"
-                ? Help()
-                : UsageError($"Opción no reconocida: {rest[0]}");
+        if (rest.Length > 1)
+            return UsageError("upnp acepta como mucho un valor: on u off.");
+        if (rest.Length == 1 && rest[0] is "--help" or "-h")
+            return Help();
+
+        bool? requested = null;
+        if (rest.Length == 1)
+        {
+            requested = rest[0].ToLowerInvariant() switch
+            {
+                "on" or "activar" or "encender" => true,
+                "off" or "desactivar" or "apagar" => false,
+                _ => null,
+            };
+            if (requested is null)
+            {
+                return UsageError(
+                    $"Valor no reconocido: {rest[0]}. Usa «ohctl upnp on» " +
+                    "o «ohctl upnp off» (sin argumento muestra el estado).");
+            }
+        }
 
         ResolvedMode mode = await ResolveModeAsync(preference);
         if (!mode.UseService)
         {
+            HotspotSettings settings = SettingsStore.Load();
+            if (requested is { } wantedDirect
+                && wantedDirect != settings.UpnpEnabled)
+            {
+                settings.UpnpEnabled = wantedDirect;
+                SettingsStore.Save(settings);
+                Console.WriteLine(
+                    $"Interruptor UPnP {(wantedDirect ? "activado" : "desactivado")} " +
+                    "y guardado. En modo directo se aplicara en el proximo " +
+                    "arranque en red propia (con el servicio en marcha, " +
+                    "«ohctl upnp on|off» lo aplica en caliente).");
+            }
+            Console.WriteLine(
+                $"Interruptor UPnP configurado: " +
+                $"{(settings.UpnpEnabled ? "activado" : "desactivado")}.");
             Console.WriteLine(
                 "En modo directo el UPnP vive en el proceso dueño del " +
                 "hotspot y ohctl no puede leerlo desde fuera. Con el " +
                 "servicio en marcha, «ohctl upnp» lo muestra en vivo.");
-            return 1;
+            return requested is null ? 1 : 0;
         }
 
-        OwnNetworkUpnpStatus status = await mode.Client!.GetUpnpStatsAsync();
-        Console.WriteLine(status.Running
-            ? $"UPnP IGD EN MARCHA en {status.GatewayAddress} " +
-              $"(HTTP {status.HttpPort}, IP externa {status.ExternalAddress})."
-            : "UPnP IGD detenido (foto de la última sesión).");
+        OwnNetworkUpnpStatus status;
+        if (requested is { } wanted)
+        {
+            HotspotStatusSnapshot snapshot =
+                await mode.Client!.GetStatusAsync();
+            status = await mode.Client.SetUpnpEnabledAsync(wanted);
+            bool ownActive = snapshot.State == HotspotState.Activo
+                && snapshot.NetworkMode == NetworkMode.OwnNetwork;
+            if (!wanted)
+            {
+                Console.WriteLine(ownActive
+                    ? "UPnP desactivado en caliente: IGD parado, mapeos " +
+                      "explicitos borrados y rango de consumo restaurado " +
+                      "a 32768-49151. La NAT propia sigue con mapeo " +
+                      "endpoint-independent."
+                    : "Interruptor UPnP desactivado y guardado; el IGD no " +
+                      "arrancara en la proxima sesion en red propia.");
+            }
+            else if (status.Running)
+            {
+                Console.WriteLine(
+                    "UPnP activado en caliente sobre la sesion en marcha.");
+            }
+            else if (status.LastError is not null)
+            {
+                Console.WriteLine(
+                    "Interruptor UPnP activado y guardado, pero el IGD no " +
+                    $"pudo arrancar ahora: {status.LastError}");
+            }
+            else
+            {
+                Console.WriteLine(
+                    "Interruptor UPnP activado y guardado; el IGD " +
+                    "arrancara con la proxima sesion en red propia.");
+            }
+        }
+        else
+        {
+            status = await mode.Client!.GetUpnpStatsAsync();
+        }
+        PrintUpnpStatus(status);
+        // Desactivado a proposito no es error; activado pero sin IGD
+        // en marcha (hotspot detenido, ICS o fallo) sale con 1, como
+        // antes, salvo que el usuario acabara de pedir on y solo
+        // quede pendiente del proximo arranque en red propia.
+        if (status.Running || !status.Enabled)
+            return 0;
+        return requested == true && status.LastError is null ? 0 : 1;
+    }
+
+    private static void PrintUpnpStatus(OwnNetworkUpnpStatus status)
+    {
+        if (!status.Enabled)
+        {
+            Console.WriteLine(
+                "UPnP IGD DESACTIVADO por el interruptor " +
+                "(«ohctl upnp on» para activarlo). La NAT propia sigue " +
+                "con mapeo endpoint-independent.");
+        }
+        else
+        {
+            Console.WriteLine(status.Running
+                ? $"UPnP IGD EN MARCHA en {status.GatewayAddress} " +
+                  $"(HTTP {status.HttpPort}, IP externa {status.ExternalAddress})."
+                : "UPnP IGD detenido (foto de la última sesión).");
+        }
         Console.WriteLine(
             $"  SSDP: {status.SsdpSearches} búsqueda(s), SOAP: " +
             $"{status.SoapActions} acción(es), rechazadas: {status.Rejected}.");
@@ -1054,7 +1153,6 @@ internal static class Program
         }
         if (status.LastError is not null)
             Console.WriteLine($"  Último error: {status.LastError}");
-        return status.Running ? 0 : 1;
     }
 
     private static void PrintNatStatus(OwnNetworkNatStatus s)
@@ -1724,7 +1822,7 @@ internal static class Program
               ohctl mode [ics|own]
               ohctl dns [stats|reload]
               ohctl nat
-              ohctl upnp
+              ohctl upnp [on|off]
               ohctl rollback-ics
               ohctl leases
               ohctl reserve MAC [IP] [--name Nombre]
@@ -1775,7 +1873,10 @@ internal static class Program
                           propia): mapeos, traducidos, consumidos.
               upnp        Estado del UPnP IGD (red propia con NAT propio)
                           y mapeos de puertos pedidos por los clientes
-                          (p. ej. la Xbox). En vivo solo con el servicio.
+                          (p. ej. la Xbox). Con on|off, interruptor
+                          persistente aplicado en caliente si la red
+                          propia esta activa. En vivo solo con el
+                          servicio.
               rollback-ics Vuelta al modo ICS en un comando.
               leases      Concesiones DHCP vigentes (red propia) y reservas
                           configuradas.

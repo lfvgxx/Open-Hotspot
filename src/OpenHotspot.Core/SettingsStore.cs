@@ -191,6 +191,7 @@ public static class SettingsStore
             ["DnsBlockResponse"] = settings.DnsBlockResponse.ToString(),
             ["DnsBlocklistPath"] = settings.DnsBlocklistPath,
             ["LocalDomain"] = settings.LocalDomain,
+            ["UpnpEnabled"] = settings.UpnpEnabled,
         };
 
         string password = settings.Password ?? "";
@@ -248,6 +249,8 @@ public static class SettingsStore
         // vacío = sin dominio local a propósito.
         if (root.ContainsKey("LocalDomain"))
             settings.LocalDomain = GetString(root, "LocalDomain");
+        // Interruptor UPnP: ausente (settings.json anterior) = activado.
+        settings.UpnpEnabled = GetBool(root, "UpnpEnabled", defaultValue: true);
 
         if (root["DnsUpstreamServers"] is JsonArray servers)
         {

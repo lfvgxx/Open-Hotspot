@@ -239,6 +239,41 @@ const string Other = "AA:BB:CC:DD:EE:FF";
         "DISCOVER pide la IP del servidor -> OFFER del pool");
 }
 
+// 11) Interruptor UPnP persistente (ohctl upnp on|off): defecto
+// activado, settings.json antiguo sin el campo carga activado, y
+// off/on sobreviven a guardar/cargar.
+{
+    var log = new HotspotLogger();
+    string path = Path.Combine(tempDir, "settings-upnp.json");
+
+    Check(new HotspotSettings().UpnpEnabled,
+        "UPnP: interruptor activado por defecto");
+
+    File.WriteAllText(path,
+        "{\"Ssid\":\"Open Hotspot\",\"Password\":\"clave-de-prueba\"}");
+    Check(SettingsStore.Load(path, log).UpnpEnabled,
+        "UPnP: settings.json antiguo sin el campo carga activado");
+
+    var settings = new HotspotSettings
+    {
+        Ssid = "Open Hotspot",
+        Password = "clave-de-prueba",
+        UpnpEnabled = false,
+    };
+    SettingsStore.Save(settings, path, log);
+    Check(!SettingsStore.Load(path, log).UpnpEnabled,
+        "UPnP: off persiste tras guardar/cargar");
+    Check(File.ReadAllText(path).Contains("\"UpnpEnabled\": false"),
+        "UPnP: off queda escrito en settings.json");
+
+    settings.UpnpEnabled = true;
+    SettingsStore.Save(settings, path, log);
+    Check(SettingsStore.Load(path, log).UpnpEnabled,
+        "UPnP: on persiste tras guardar/cargar");
+    Check(settings.Clone().UpnpEnabled,
+        "UPnP: Clone conserva el interruptor");
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

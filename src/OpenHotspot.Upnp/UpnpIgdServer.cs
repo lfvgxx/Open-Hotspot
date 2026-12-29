@@ -170,6 +170,10 @@ public sealed class UpnpIgdServer : IDisposable
         if (removed > 0)
             _protocol.Options.LogInfo?.Invoke(
                 $"UPnP: {removed} mapeo(s) explicito(s) retirados al parar.");
+        // Avisar como en Add/Delete: quien integra restaura el rango
+        // de consumo del driver al instante en vez de esperar al
+        // refresco periodico (interruptor ohctl upnp off en caliente).
+        _protocol.RaiseMappingsChanged();
         _protocol.Options.LogInfo?.Invoke("UPnP IGD detenido.");
     }
 

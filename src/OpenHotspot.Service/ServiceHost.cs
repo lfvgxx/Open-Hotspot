@@ -29,6 +29,9 @@ internal sealed class ServiceHost : IHotspotIpcHandler
 
     private HotspotSettings _settings = new();
     private readonly object _settingsGate = new();
+    // Serializa persistir+aplicar el interruptor UPnP: dos toggles
+    // concurrentes no deben aplicar en orden inverso al guardado.
+    private readonly SemaphoreSlim _upnpGate = new(1, 1);
     private bool _stopped;
 
     public ServiceHost(bool isWindowsService, Action<string>? consoleMirror = null)
@@ -67,6 +70,7 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     {
         lock (_settingsGate)
             _settings = SettingsStore.Load();
+        _engine.NoteUpnpEnabledSetting(_settings.UpnpEnabled);
 
         _log.Info(
             $"Open Hotspot servicio v{ServiceVersion} iniciando " +
@@ -293,6 +297,15 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             case "upnpStats":
                 return _engine.GetUpnpStatus();
 
+            case "setUpnpEnabled":
+            {
+                IpcSetUpnpEnabledParams upnpParams =
+                    DeserializeParams<IpcSetUpnpEnabledParams>(
+                        parameters, method);
+                return await SetUpnpEnabledAsync(upnpParams.Enabled)
+                    .ConfigureAwait(false);
+            }
+
             case "reloadDnsBlocklist":
                 _engine.ReloadDnsBlocklist();
                 return _engine.GetDnsStatus();
@@ -393,6 +406,35 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 $", modo de red: {_settings.NetworkMode}, autoarranque " +
                 $"servicio: {_settings.AutoStartOnServiceStart}.");
             return Clone(_settings);
+        }
+    }
+
+    /// <summary>
+    /// Interruptor UPnP (ohctl upnp on|off): persiste en ajustes y lo
+    /// aplica en caliente en el motor. Persistir primero: si el disco
+    /// falla, no se aplica un cambio que no sobreviviria al reinicio.
+    /// </summary>
+    private async Task<OwnNetworkUpnpStatus> SetUpnpEnabledAsync(bool enabled)
+    {
+        await _upnpGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_settingsGate)
+            {
+                HotspotSettings settings = ReloadSettingsLocked();
+                settings.UpnpEnabled = enabled;
+                SettingsStore.Save(settings);
+                _settings = Clone(settings);
+            }
+            _log.Info(
+                $"Interruptor UPnP {(enabled ? "activado" : "desactivado")} " +
+                "via IPC (persistente).");
+            return await _engine.SetUpnpEnabledAsync(enabled)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _upnpGate.Release();
         }
     }
 
@@ -586,6 +628,9 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         // Las reservas quedan fuera a propósito: se aplican en el próximo
         // arranque, así que cambiarlas en caliente (reserveClient o un
         // saveSettings) es seguro y no debe chocar con HotspotActive.
+        // El interruptor UPnP tambien: su via en caliente es
+        // setUpnpEnabled; por saveSettings solo persiste para el
+        // proximo arranque.
 
     private static HotspotSettings Clone(HotspotSettings settings) =>
         settings.Clone();
