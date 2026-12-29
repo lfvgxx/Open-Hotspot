@@ -495,6 +495,123 @@ UpnpSoapResponse Add(UpnpIgdProtocol igd, string from, string proto,
         $"UPnP: rate limit de cambios de mapeo (ok={okCount}/70)");
 }
 
+{
+    // A-09: un AddPortMapping en vuelo no sobrevive a Stop(). La
+    // parada marca el protocolo parado y borra los mapeos bajo el
+    // mismo lock que despacha SOAP; tras parar, SOAP nuevo se
+    // rechaza; y el mismo servidor puede volver a arrancar
+    // (ohctl upnp off -> on) y mapear de nuevo.
+    var nat = new NatEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    using var server = new UpnpIgdServer(new UpnpIgdOptions
+    {
+        GatewayAddress = IPAddress.Loopback,
+        AllowGatewayAsClientForTests = true,
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        Nat = nat,
+        HttpPort = FreeTcpPort(),
+        SsdpPort = FreeUdpPort(),
+        MaxMappingChangesPerMinutePerClient = 0,
+    });
+    int mappingEvents = 0;
+    server.MappingsChanged += () => Interlocked.Increment(ref mappingEvents);
+    server.Start();
+    Check(Add(server.Protocol, "127.0.0.1", "UDP", 3074, 3074,
+            "127.0.0.1").HttpStatusCode == 200
+        && nat.ListExplicitMappings().Count == 1,
+        "A-09: AddPortMapping con el IGD en marcha crea el mapeo");
+    int eventsBeforeStop = Volatile.Read(ref mappingEvents);
+    server.Stop();
+    Check(nat.ListExplicitMappings().Count == 0,
+        "A-09: Stop() borra el mapeo creado por SOAP");
+    Check(Volatile.Read(ref mappingEvents) > eventsBeforeStop,
+        "A-09: Stop() avisa MappingsChanged (rango restaurado)");
+    Check(server.Protocol.IsStopped,
+        "A-09: el protocolo queda marcado parado");
+    Check(Add(server.Protocol, "127.0.0.1", "UDP", 3074, 3074,
+            "127.0.0.1").HttpStatusCode == 500
+        && nat.ListExplicitMappings().Count == 0,
+        "A-09: SOAP nuevo tras Stop() rechazado, sin mapeo");
+    byte[] search = Encoding.ASCII.GetBytes(
+        "M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: ssdp:all\r\n\r\n");
+    Check(server.Protocol.HandleSsdpSearch(
+            IPAddress.Loopback, search).Count == 0,
+        "A-09: M-SEARCH tras Stop() sin respuesta");
+
+    // Reinicio del mismo servidor (upnp off -> on): vuelve a mapear
+    // y la segunda parada tambien limpia.
+    server.Start();
+    Check(!server.Protocol.IsStopped
+        && Add(server.Protocol, "127.0.0.1", "UDP", 3074, 3074,
+            "127.0.0.1").HttpStatusCode == 200
+        && nat.ListExplicitMappings().Count == 1,
+        "A-09: tras reiniciar el IGD vuelve a aceptar mapeos");
+    server.Stop();
+    Check(nat.ListExplicitMappings().Count == 0 && !server.IsRunning,
+        "A-09: la segunda parada tambien deja cero mapeos");
+}
+{
+    // A-09 carrera: Adds en vuelo contra Stop(). Sea cual sea el
+    // orden en que tomen el lock del protocolo, al retornar Stop()
+    // no queda ningun mapeo explicito (y los Adds posteriores se
+    // rechazan, asi que tampoco aparece ninguno despues).
+    bool raceClean = true;
+    for (int iteration = 0; iteration < 5 && raceClean; iteration++)
+    {
+        var nat = new NatEngine(new NatOptions
+        {
+            ExternalAddress = IPAddress.Parse(Ext),
+            InternalNetworkCidr = "127.0.0.0/8",
+            PreserveExternalPort = false,
+            PortRangeStart = 32768,
+            PortRangeEnd = 49151,
+        });
+        using var server = new UpnpIgdServer(new UpnpIgdOptions
+        {
+            GatewayAddress = IPAddress.Loopback,
+            AllowGatewayAsClientForTests = true,
+            ExternalAddress = IPAddress.Parse(Ext),
+            InternalNetworkCidr = "127.0.0.0/8",
+            Nat = nat,
+            HttpPort = FreeTcpPort(),
+            SsdpPort = FreeUdpPort(),
+            MaxMappingChangesPerMinutePerClient = 0,
+        });
+        server.Start();
+        bool keepAdding = true;
+        Task[] adders = Enumerable.Range(0, 8).Select(worker =>
+            Task.Run(() =>
+            {
+                int i = 0;
+                while (Volatile.Read(ref keepAdding))
+                {
+                    int port = 31000 + worker * 16 + (i++ % 16);
+                    Add(server.Protocol, "127.0.0.1", "UDP",
+                        port, port, "127.0.0.1");
+                }
+            })).ToArray();
+        Thread.Sleep(50); // Adds en vuelo de verdad
+        server.Stop();
+        raceClean = nat.ListExplicitMappings().Count == 0;
+        Volatile.Write(ref keepAdding, false);
+        Task.WaitAll(adders);
+        raceClean = raceClean
+            && nat.ListExplicitMappings().Count == 0
+            && Add(server.Protocol, "127.0.0.1", "UDP", 3074, 3074,
+                "127.0.0.1").HttpStatusCode == 500
+            && nat.ListExplicitMappings().Count == 0;
+    }
+    Check(raceClean,
+        "A-09: carrera AddPortMapping vs Stop() deja cero mapeos (5 vueltas)");
+}
+
 Console.WriteLine($"UPnP tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;
 

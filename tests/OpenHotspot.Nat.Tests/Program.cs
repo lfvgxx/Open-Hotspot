@@ -680,5 +680,163 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
         "router: ARP poison no cambia la MAC sembrada del cliente");
 }
 
+{
+    // A-08: bypass anti-spoofing con MAC origen multicast/broadcast
+    // o IP de red/broadcast/gateway. Ninguna salida con origen
+    // ilegitimo se traduce, crea mapeo ni envenena la tabla; el
+    // trafico local (DHCP/DNS/cliente a cliente/mDNS/SSDP) sigue
+    // siendo local y el hairpin legitimo sigue funcionando.
+    byte[] Mac3(string s) => s.Split(':').Select(x => Convert.ToByte(x, 16)).ToArray();
+    byte[] Frame3(byte[] dst, byte[] src, ushort type, byte[] payload)
+    {
+        var f = new byte[14 + payload.Length];
+        dst.CopyTo(f, 0); src.CopyTo(f, 6); Put16(f, 12, type);
+        payload.CopyTo(f, 14);
+        return f;
+    }
+    var apMac = Mac3("02:00:00:00:00:01");
+    var upMac = Mac3("02:00:00:00:00:02");
+    var clientMac = Mac3("02:00:00:00:00:0A");
+    var clientBMac = Mac3("02:00:00:00:00:0B");
+    var attackerMac = Mac3("02:00:00:00:00:66");
+    var gwMac = Mac3("02:00:00:00:00:FE");
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    var router = new NatFrameRouter(new NatRouterConfig
+    {
+        GatewayAddress = IPAddress.Parse("192.168.138.1"),
+        InternalNetworkCidr = "192.168.138.0/24",
+        ExternalAddress = IPAddress.Parse(Ext),
+        UpstreamNetworkCidr = "192.168.1.0/24",
+        UpstreamGateway = IPAddress.Parse("192.168.1.1"),
+        DownstreamIfIndex = 10, DownstreamNetLuid = 100,
+        DownstreamMac = apMac,
+        UpstreamIfIndex = 20, UpstreamNetLuid = 200,
+        UpstreamMac = upMac,
+    }, nat, ip => ip.ToString() == "192.168.1.1" ? gwMac : null);
+    CapturedFrame Down(byte[] f) => new(CapturedDirection.Rx, 10, 100, f);
+    // Victima sembrada por DHCP, como en produccion.
+    router.LearnClient(IPAddress.Parse(ClientA), clientMac);
+
+    (string Name, byte[] Frame)[] spoofs =
+    {
+        ("MAC multicast suplantando a la victima sembrada",
+            Frame3(apMac, Mac3("01:00:5E:00:00:01"), 0x0800,
+                Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))),
+        ("MAC broadcast suplantando a la victima sembrada",
+            Frame3(apMac, Mac3("FF:FF:FF:FF:FF:FF"), 0x0800,
+                Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))),
+        ("MAC cero suplantando a la victima sembrada",
+            Frame3(apMac, Mac3("00:00:00:00:00:00"), 0x0800,
+                Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))),
+        ("MAC multicast con IP de cliente no sembrado",
+            Frame3(apMac, Mac3("01:00:5E:00:00:01"), 0x0800,
+                Udp(ClientB, Server, 50000, 53, new byte[] { 1 }))),
+        ("IP de red con MAC unicast",
+            Frame3(apMac, attackerMac, 0x0800,
+                Udp("192.168.138.0", Server, 50000, 53, new byte[] { 1 }))),
+        ("IP broadcast de la red con MAC unicast",
+            Frame3(apMac, attackerMac, 0x0800,
+                Udp("192.168.138.255", Server, 50000, 53, new byte[] { 1 }))),
+        ("IP gateway suplantada con MAC unicast",
+            Frame3(apMac, attackerMac, 0x0800,
+                Udp("192.168.138.1", Server, 50000, 53, new byte[] { 1 }))),
+        ("IP ajena a la red interna",
+            Frame3(apMac, attackerMac, 0x0800,
+                Udp("10.0.0.5", Server, 50000, 53, new byte[] { 1 }))),
+    };
+    foreach ((string name, byte[] frame) in spoofs)
+        Eq(RouteDecisionKind.DropMalformed, router.Process(Down(frame)).Kind,
+            $"A-08 router: salida con {name} descartada");
+    Eq(0, nat.Statistics.ActiveMappings,
+        "A-08 router: ningun spoof creo mapeo");
+    Eq(0L, nat.Statistics.MappingsCreated,
+        "A-08 router: ningun spoof creo mapeo (contador)");
+
+    // La victima legitima sigue saliendo y su respuesta vuelve a su
+    // MAC sembrada (la tabla no quedo envenenada).
+    var legit = router.Process(Down(Frame3(apMac, clientMac, 0x0800,
+        Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))));
+    Eq(RouteDecisionKind.InjectUpstream, legit.Kind,
+        "A-08 router: la victima legitima sigue saliendo");
+    int mapped = Get16(legit.FrameToInject!, 14 + 20);
+    var inbound = router.Process(new CapturedFrame(
+        CapturedDirection.Rx, 20, 200,
+        Frame3(upMac, gwMac, 0x0800,
+            Udp(Server, Ext, 53, mapped, new byte[] { 7 }))));
+    Check(inbound.Kind == RouteDecisionKind.InjectDownstream
+        && inbound.FrameToInject![..6].SequenceEqual(clientMac),
+        "A-08 router: respuesta a la MAC sembrada, sin envenenar");
+
+    // Hairpin: el legitimo entra; el suplantado con MAC multicast no.
+    var bOut = router.Process(Down(Frame3(apMac, clientBMac, 0x0800,
+        Udp(ClientB, Server, 51000, 53, new byte[] { 1 }))));
+    int bPort = Get16(bOut.FrameToInject!, 14 + 20);
+    Eq(RouteDecisionKind.DropMalformed, router.Process(Down(
+        Frame3(apMac, Mac3("01:00:5E:00:00:01"), 0x0800,
+            Udp(ClientA, Ext, 52000, bPort, new byte[] { 3 })))).Kind,
+        "A-08 router: hairpin suplantado con MAC multicast descartado");
+    var hairpin = router.Process(Down(Frame3(apMac, clientMac, 0x0800,
+        Udp(ClientA, Ext, 52000, bPort, new byte[] { 3 }))));
+    Check(hairpin.Kind == RouteDecisionKind.InjectDownstream
+        && hairpin.Hairpin,
+        "A-08 router: hairpin legitimo sigue funcionando");
+
+    // Local intacto: DHCP, DNS a la gateway, cliente a cliente,
+    // mDNS y SSDP se dejan a la pila local (no se inyecta nada).
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(Down(
+        Frame3(Mac3("FF:FF:FF:FF:FF:FF"), clientMac, 0x0800,
+            Udp("0.0.0.0", "255.255.255.255", 68, 67, new byte[] { 1 })))).Kind,
+        "A-08 router: DHCP sigue local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(Down(
+        Frame3(apMac, clientMac, 0x0800,
+            Udp(ClientA, "192.168.138.1", 50001, 53, new byte[] { 1 })))).Kind,
+        "A-08 router: DNS a la gateway sigue local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(Down(
+        Frame3(clientBMac, clientMac, 0x0800,
+            Udp(ClientA, ClientB, 50002, 50003, new byte[] { 1 })))).Kind,
+        "A-08 router: cliente a cliente sigue local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(Down(
+        Frame3(Mac3("01:00:5E:00:00:FB"), clientMac, 0x0800,
+            Udp(ClientA, "224.0.0.251", 5353, 5353, new byte[] { 1 })))).Kind,
+        "A-08 router: mDNS sigue local");
+    Eq(RouteDecisionKind.IgnoreLocalTraffic, router.Process(Down(
+        Frame3(Mac3("01:00:5E:7F:FF:FA"), clientMac, 0x0800,
+            Udp(ClientA, "239.255.255.250", 1900, 1900, new byte[] { 1 })))).Kind,
+        "A-08 router: SSDP sigue local");
+
+    // Motor directo (segunda barrera): red/broadcast no son clientes.
+    var engine = NewEngine();
+    Eq(NatDropReason.SourceNotInternal,
+        engine.TranslateOutbound(
+            Udp("192.168.138.0", Server, 50000, 53, new byte[] { 1 })).DropReason,
+        "A-08 motor: IP de red descartada en TranslateOutbound");
+    Eq(NatDropReason.SourceNotInternal,
+        engine.TranslateOutbound(
+            Udp("192.168.138.255", Server, 50000, 53, new byte[] { 1 })).DropReason,
+        "A-08 motor: IP broadcast descartada en TranslateOutbound");
+    Eq(0, engine.Statistics.ActiveMappings,
+        "A-08 motor: red/broadcast no crean mapeo");
+    Eq(NatExplicitMappingResult.Invalid,
+        engine.AddExplicitMapping(NatMappingProtocol.Udp,
+            IPAddress.Parse("192.168.138.0"), 3074, 3074,
+            TimeSpan.FromHours(1), "spoof", out _),
+        "A-08 motor: mapeo explicito a la IP de red invalido");
+    Eq(NatExplicitMappingResult.Invalid,
+        engine.AddExplicitMapping(NatMappingProtocol.Udp,
+            IPAddress.Parse("192.168.138.255"), 3074, 3074,
+            TimeSpan.FromHours(1), "spoof", out _),
+        "A-08 motor: mapeo explicito a la IP broadcast invalido");
+    Check(engine.TranslateOutbound(
+            Udp(ClientA, Server, 50000, 53, new byte[] { 1 })).Translated,
+        "A-08 motor: cliente legitimo sigue traduciendo");
+}
+
 Console.WriteLine($"NAT tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

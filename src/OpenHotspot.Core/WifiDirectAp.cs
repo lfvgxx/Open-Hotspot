@@ -17,6 +17,7 @@ internal sealed class WifiDirectAp
     private readonly HotspotLogger _log;
     private WiFiDirectAdvertisementPublisher? _publisher;
     private WiFiDirectConnectionListener? _listener;
+    private volatile string? _abortError;
 
     public WifiDirectAp(HotspotLogger log)
     {
@@ -41,6 +42,14 @@ internal sealed class WifiDirectAp
 
     public bool IsStarted =>
         _publisher?.Status == WiFiDirectAdvertisementPublisherStatus.Started;
+
+    /// <summary>
+    /// Error de aborto latcheado (A-15): queda registrado aunque el
+    /// evento llegue entre pasos del arranque del motor, para que su
+    /// checkpoint lo detecte y no quede Activo sin AP. Null si el AP
+    /// no se ha abortado.
+    /// </summary>
+    public string? AbortError => _abortError;
 
     /// <summary>
     /// Arranca el AP y espera a que confirme Started (timeout 15 s).
@@ -199,6 +208,7 @@ internal sealed class WifiDirectAp
     {
         if (e.Status == WiFiDirectAdvertisementPublisherStatus.Aborted)
         {
+            _abortError = e.Error.ToString();
             _log.Warn(
                 $"El AP Wi-Fi Direct se abortó (error: {e.Error}). Si el hotspot " +
                 "seguía activo, los clientes habrán perdido la red; detén y " +

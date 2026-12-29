@@ -13,9 +13,13 @@
 //  - TX (hacia la red) en cualquier adaptador: ignorar. Es trafico
 //    del propio PC o el eco en captura de lo que nosotros inyectamos;
 //    procesarlo seria un bucle.
-//  - RX en el adaptador del AP (downstream), IPv4 con origen en la
-//    red interna (y no la gateway) y destino fuera de la red interna
-//    y no multicast/broadcast: salida de cliente -> NAT outbound.
+//  - RX en el adaptador del AP (downstream), IPv4 de un cliente
+//    legitimo (IP interna que no sea red/broadcast/gateway y MAC
+//    origen unicast no cero, sin impersonar a un cliente sembrado
+//    por DHCP) y destino fuera de la red interna y no
+//    multicast/broadcast: salida de cliente -> NAT outbound. Una
+//    salida con origen ilegitimo se descarta contada, nunca se
+//    traduce (anti-spoofing, auditoria A-08).
 //    Si el NAT marca hairpinning, la trama vuelve por el AP; si no,
 //    sale por el upstream con MAC destino = siguiente salto.
 //  - RX en el upstream, IPv4 con destino = IP externa y puerto (o
@@ -332,7 +336,9 @@ public sealed class NatFrameRouter
             && ip.SrcIp != _gatewayIp
             && ip.SrcIp != _internalNetwork
             && ip.SrcIp != (_internalNetwork | ~_internalMask)
-            && (srcMac[0] & 1) == 0; // MAC origen unicast
+            && (srcMac[0] & 1) == 0 // MAC origen unicast
+            && (srcMac[0] | srcMac[1] | srcMac[2]
+                | srcMac[3] | srcMac[4] | srcMac[5]) != 0; // ni MAC cero
         bool spoofedSeededClient = srcIsClient
             && _seededClients.Contains(ip.SrcIp)
             && _clientMacs.TryGetValue(ip.SrcIp, out byte[]? seededMac)
@@ -343,21 +349,28 @@ public sealed class NatFrameRouter
         bool dstInternal = (ip.DstIp & _internalMask) == _internalNetwork;
         bool dstMulticast = (ip.DstIp >> 28) == 0xE;
         bool dstBroadcast = ip.DstIp == 0xFFFFFFFFu;
-        if (spoofedSeededClient
-            && !dstInternal && !dstMulticast && !dstBroadcast)
+        if (dstInternal || dstMulticast || dstBroadcast)
         {
-            // Salida impersonando a un cliente con concesion DHCP:
-            // descartar contado, no crear mapeos a su nombre.
-            _stats.DroppedMalformed++;
-            return RouteDecision.Drop(RouteDecisionKind.DropMalformed);
-        }
-        if (!srcInternal || ip.SrcIp == _gatewayIp
-            || dstInternal || dstMulticast || dstBroadcast)
-        {
-            // DHCP (origen 0.0.0.0), DNS a la gateway, cliente a
-            // cliente, mDNS/SSDP local: la pila local lo atiende.
+            // DHCP (origen 0.0.0.0, destino broadcast), DNS a la
+            // gateway, cliente a cliente, mDNS/SSDP local: la pila
+            // local lo atiende (el original no se consume) y aqui no
+            // se reenvia nada, sea cual sea el origen.
             _stats.IgnoredLocal++;
             return RouteDecision.Ignore(RouteDecisionKind.IgnoreLocalTraffic);
+        }
+        if (!srcIsClient || spoofedSeededClient)
+        {
+            // Salida (o hairpin) que no viene de un cliente legitimo:
+            // MAC origen multicast/broadcast/cero, IP de red,
+            // broadcast o gateway, origen ajeno, o impersonacion de
+            // un cliente sembrado por DHCP. Antes esto solo se
+            // rechazaba si srcIsClient era verdadero, asi que una MAC
+            // multicast/broadcast (o la IP de red/broadcast) eludia
+            // el anti-spoofing y se traducia a nombre de la victima
+            // (auditoria A-08). Descartar contado, sin aprender MAC
+            // ni crear mapeos.
+            _stats.DroppedMalformed++;
+            return RouteDecision.Drop(RouteDecisionKind.DropMalformed);
         }
 
         // Salida de cliente hacia fuera (o hairpin a la IP externa).
@@ -477,6 +490,12 @@ public sealed class NatFrameRouter
 
     private void LearnClientLocked(uint ip, byte[] mac)
     {
+        // Nunca aprender una MAC no unicast o cero: envenenaria la
+        // entrega de respuestas (defensa en profundidad; los
+        // llamadores ya lo filtran).
+        if ((mac[0] & 1) != 0
+            || (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
+            return;
         if (_clientMacs.Count >= MaxLearnedClients
             && !_clientMacs.ContainsKey(ip))
             return; // acotado: no crecer sin limite por spoofing

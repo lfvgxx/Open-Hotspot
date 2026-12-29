@@ -137,6 +137,20 @@ internal sealed class WinNatManager
 
     private readonly HotspotLogger _log;
 
+    // Mutex de propietario unico de la sesion de red propia (A-12):
+    // quien monta la red lo retiene hasta deshacerla; si el proceso
+    // muere, queda abandonado y el siguiente que reconcilia lo adquiere
+    // (AbandonedMutexException = adquirido). Si otro proceso vivo lo
+    // retiene, no se reconcilia ni se monta encima de su sesion.
+    private readonly object _ownerMutexGate = new();
+    private bool _ownerMutexHeld;
+    // El mutex lo retiene un hilo dedicado: ReleaseMutex exige el
+    // mismo hilo que adquirio, y con async el hilo que monta no es el
+    // que deshace. Si el proceso muere, el hilo muere con el y el
+    // mutex queda abandonado para el siguiente propietario.
+    private Thread? _ownerMutexThread;
+    private ManualResetEventSlim? _ownerMutexRelease;
+
     public WinNatManager(HotspotLogger log) => _log = log;
 
     // ------------------------------------------------------------------
@@ -286,6 +300,33 @@ internal sealed class WinNatManager
         OwnNetworkSetupRequest request,
         OwnNetworkNatBackend backend = OwnNetworkNatBackend.WinNat)
     {
+        // Propietario unico (A-12): si otro proceso Open Hotspot vivo
+        // ya tiene montada la red propia, no montar encima. Si el
+        // estado previo se guardo con
+        // SavePendingSharedAccessStopState en este mismo proceso, el
+        // mutex ya es nuestro y esto es un no-op.
+        AcquireOwnerMutexOrThrow();
+        try
+        {
+            return await SetupCoreAsync(request, backend)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // SetupCoreAsync ya deshizo lo hecho: si no queda archivo
+            // de estado, la sesion no existe y soltamos la propiedad;
+            // si queda (deshacer con avisos), la retenemos mientras
+            // este proceso viva para que nadie reconcilie encima.
+            if (!File.Exists(AppPaths.OwnNetworkStatePath))
+                ReleaseOwnerMutex();
+            throw;
+        }
+    }
+
+    private async Task<OwnNetworkState> SetupCoreAsync(
+        OwnNetworkSetupRequest request,
+        OwnNetworkNatBackend backend)
+    {
         // Valores previos, antes de tocar nada. Si no se puede leer el
         // forwarding de alguna interfaz, mejor no empezar: no sabríamos
         // restaurarlo.
@@ -387,6 +428,11 @@ internal sealed class WinNatManager
             await SetForwardingAsync(
                 request.UpstreamAlias, request.UpstreamInterfaceIndex,
                 enabled: true, "upstream").ConfigureAwait(false);
+            // Persistencia tras cada paso relevante (A-13): el estado
+            // no cambia aqui (los valores previos ya constaban), pero
+            // si el disco dejo de aceptar escrituras se aborta y se
+            // deshace ahora, no tras crear el NAT.
+            SaveState(state);
 
             // 3) NAT WinNAT por prefijo (adoptar el nuestro si ya existe).
             _log.Info(
@@ -450,7 +496,18 @@ internal sealed class WinNatManager
                     string.Join(" ", warnings) +
                     "); el archivo de estado queda para reconciliar en el " +
                     "próximo arranque.");
-                SaveState(state);
+                // SaveState ahora lanza si no puede persistir (A-13),
+                // pero aqui no debe enmascarar el fallo original del
+                // montaje: la version anterior del estado sigue en
+                // disco y basta para reconciliar (es idempotente).
+                try { SaveState(state); }
+                catch (Exception saveEx)
+                {
+                    _log.Error(
+                        "Red propia: tampoco se pudo actualizar el " +
+                        "estado tras el fallo; queda la version anterior " +
+                        "en disco para reconciliar.", saveEx);
+                }
             }
             throw;
         }
@@ -466,18 +523,40 @@ internal sealed class WinNatManager
     /// </summary>
     public async Task<IReadOnlyList<string>> TeardownAsync(OwnNetworkState state)
     {
+        SanitizeState(state);
         List<string> warnings = await TeardownCoreAsync(
             state, restoreSharedAccess: true).ConfigureAwait(false);
         if (warnings.Count == 0)
+        {
             DeleteStateFile();
+            ReleaseOwnerMutex();
+        }
         else
-            SaveState(state);
+        {
+            // SaveState lanza si no puede persistir (A-13); en el
+            // deshacer eso no aborta nada (ya se deshizo lo que se
+            // pudo), pero debe verse como aviso, no en silencio: el
+            // estado residual en disco puede estar desactualizado.
+            try { SaveState(state); }
+            catch (Exception ex)
+            {
+                warnings.Add(
+                    "No se pudo actualizar own-network-state.json tras " +
+                    $"el deshacer parcial ({ex.Message}); el estado en " +
+                    "disco puede no reflejar lo que queda por retirar.");
+            }
+        }
         return warnings;
     }
 
     private async Task<List<string>> TeardownCoreAsync(
         OwnNetworkState state, bool restoreSharedAccess)
     {
+        // A-12: ningun acceso a campos antes de sanear (un JSON con
+        // nulls sobrescribia los inicializadores y el .Count/.Length
+        // de abajo lanzaba NullReferenceException fuera de los pasos
+        // protegidos).
+        SanitizeState(state);
         var warnings = new List<string>();
 
         async Task StepAsync(string what, Func<Task> action)
@@ -605,8 +684,20 @@ internal sealed class WinNatManager
             _log.Info(
                 "Red propia: restaurando el servicio SharedAccess (ICS), " +
                 "que se paró durante la sesión...");
-            bool started = await Task.Run(() => SharedAccessService.Start(_log))
-                .ConfigureAwait(false);
+            bool started;
+            try
+            {
+                started = await Task.Run(() => SharedAccessService.Start(_log))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Paso protegido como el resto (A-12): un fallo aqui
+                // no debe tumbar el deshacer ni perder los avisos.
+                _log.Warn(
+                    $"Red propia (deshacer): SharedAccess lanzo {ex.Message}");
+                started = false;
+            }
             if (started)
             {
                 state.StoppedSharedAccess = false;
@@ -668,7 +759,11 @@ internal sealed class WinNatManager
                 " durante la sesion (se restaura al parar) para que la " +
                 "captura del driver no trunque segmentos coalescidos.");
         }
-        catch (Exception ex) when (ex is HotspotException)
+        // A-13: un fallo al persistir el estado NO es best-effort:
+        // aborta el montaje (lo deshace SetupAsync).
+        catch (Exception ex) when (ex is HotspotException hotspot
+                                       && hotspot.Code
+                                           != "OwnNetworkStateSaveFailed")
         {
             _log.Warn(
                 $"Red propia: no se pudo desactivar RSC ({ex.Message}). Se " +
@@ -740,54 +835,248 @@ internal sealed class WinNatManager
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// Lee own-network-state.json. Null si no existe o está corrupto (con
-    /// aviso en el log si existe pero no se puede leer: podría quedar un
-    /// NAT huérfano que revisar a mano con Get-NetNat).
+    /// Estado minimo persistido ANTES de parar SharedAccess (A-13).
+    /// El motor debe llamarlo justo antes de
+    /// <c>SharedAccessService.Stop</c>: si el proceso muere entre la
+    /// parada y el <see cref="SetupAsync"/> (que tarda una consulta
+    /// PowerShell de hasta 45 s antes de su propio SaveState), la
+    /// reconciliacion del siguiente arranque encuentra este estado y
+    /// restaura SharedAccess en vez de dejarlo parado sin registro.
+    /// <c>StoppedSharedAccess</c> se anota como intencion: si el
+    /// proceso muere antes de pararlo de verdad, el deshacer intenta
+    /// arrancarlo, lo cual es idempotente si ya estaba en marcha.
+    /// LANZA HotspotException si no puede persistir (o si otro proceso
+    /// Open Hotspot vivo ya es propietario de la red propia): en ese
+    /// caso el llamante NO debe parar SharedAccess.
+    /// </summary>
+    public OwnNetworkState SavePendingSharedAccessStopState(
+        IPAddress gateway, string natPrefix,
+        string downstreamAlias, int downstreamInterfaceIndex,
+        string upstreamAlias, int upstreamInterfaceIndex,
+        OwnNetworkNatBackend backend, bool sharedAccessWasRunning)
+    {
+        AcquireOwnerMutexOrThrow();
+        var state = new OwnNetworkState
+        {
+            StartedAt = DateTimeOffset.Now,
+            ProcessId = Environment.ProcessId,
+            NatPrefix = natPrefix,
+            GatewayAddress = gateway.ToString(),
+            DownstreamAlias = downstreamAlias,
+            DownstreamInterfaceIndex = downstreamInterfaceIndex,
+            UpstreamAlias = upstreamAlias,
+            UpstreamInterfaceIndex = upstreamInterfaceIndex,
+            // Retirar reglas que quiza aun no existen es idempotente;
+            // anotarlas ya cubre una muerte a mitad de crearlas.
+            FirewallRules = FirewallRuleNames.ToList(),
+            SharedAccessWasRunning = sharedAccessWasRunning,
+            StoppedSharedAccess = true,
+            Backend = backend.ToString(),
+        };
+        try
+        {
+            SaveState(state);
+        }
+        catch
+        {
+            ReleaseOwnerMutex();
+            throw;
+        }
+        _log.Info(
+            "Red propia: estado minimo guardado antes de parar " +
+            "SharedAccess; si el proceso muere ahora, la reconciliacion " +
+            "lo restaurara.");
+        return state;
+    }
+
+    /// <summary>
+    /// Lee own-network-state.json (formato DPAPI de la fase 2:
+    /// {"ProtectedState": blob}). Null si no existe. Si existe pero
+    /// esta corrupto, sin autenticar, es un enlace o es demasiado
+    /// grande, se pone en cuarentena (.bak-&lt;fecha&gt;) SIN procesarlo
+    /// (A-12) y se devuelve null: un estado corrupto no debe impedir
+    /// arrancar en cada intento ni dictar un deshacer. Un error
+    /// transitorio de lectura (archivo bloqueado) no cuarentena: se
+    /// avisa y se reintentara en la proxima reconciliacion. El estado
+    /// devuelto va saneado (nulls y campos invalidos neutralizados).
     /// </summary>
     public OwnNetworkState? TryLoadState()
     {
+        string path = AppPaths.OwnNetworkStatePath;
+        string json;
         try
         {
-            var info = new FileInfo(AppPaths.OwnNetworkStatePath);
+            var info = new FileInfo(path);
             if (!info.Exists)
                 return null;
             if (info.Length > 256 * 1024
                 || (info.Attributes & FileAttributes.ReparsePoint) != 0)
             {
-                _log.Warn(
-                    "own-network-state.json es demasiado grande o un " +
-                    "enlace/junction; no se procesa. Si quedo un NAT " +
-                    "huerfano, revisalo con Get-NetNat.");
+                QuarantineStateFile(
+                    "es demasiado grande o un enlace/junction");
                 return null;
             }
-            string json = File.ReadAllText(AppPaths.OwnNetworkStatePath);
-            // Autenticado con DPAPI (A-05): el servicio SYSTEM no debe
-            // ejecutar el deshacer que dicte un JSON plantado por otro
-            // usuario. El formato antiguo en claro ya no se acepta.
-            if (JsonNode.Parse(json) is JsonObject root
-                && root["ProtectedState"]?.GetValue<string>() is { } blob
-                && DpapiProtector.TryUnprotect(blob, out string? clear)
-                && clear is not null)
-            {
-                return JsonSerializer.Deserialize<OwnNetworkState>(
-                    clear, StateJsonOptions);
-            }
-            _log.Warn(
-                "own-network-state.json no esta autenticado con DPAPI " +
-                "(formato antiguo o archivo plantado); no se procesa. " +
-                "Si quedo un NAT huerfano de una sesion anterior, " +
-                "revisalo con Get-NetNat y borra el archivo a mano.");
-            return null;
+            json = File.ReadAllText(path);
         }
         catch (Exception ex) when (ex is IOException
-                                       or UnauthorizedAccessException
-                                       or JsonException)
+                                       or UnauthorizedAccessException)
         {
             _log.Warn(
-                $"No se pudo leer {AppPaths.OwnNetworkStatePath} ({ex.Message}). " +
-                "Si quedó un NAT huérfano de una sesión anterior, revísalo con " +
+                $"No se pudo leer {path} ({ex.Message}). Si quedó un NAT " +
+                "huérfano de una sesión anterior, revísalo con " +
                 "«Get-NetNat» en PowerShell como administrador.");
             return null;
+        }
+
+        // Autenticado con DPAPI (A-05): el servicio SYSTEM no debe
+        // ejecutar el deshacer que dicte un JSON plantado por otro
+        // usuario. El formato antiguo en claro ya no se acepta.
+        string? clear = null;
+        try
+        {
+            if (JsonNode.Parse(json) is JsonObject root
+                && root["ProtectedState"] is JsonValue blobValue
+                && blobValue.TryGetValue<string>(out string? blob)
+                && blob is not null
+                && DpapiProtector.TryUnprotect(blob, out string? unprotected))
+            {
+                clear = unprotected;
+            }
+        }
+        catch (JsonException)
+        {
+            clear = null;
+        }
+        if (clear is null)
+        {
+            QuarantineStateFile(
+                "no esta autenticado con DPAPI (formato antiguo, " +
+                "corrupto o archivo plantado)");
+            return null;
+        }
+
+        OwnNetworkState? state;
+        try
+        {
+            state = JsonSerializer.Deserialize<OwnNetworkState>(
+                clear, StateJsonOptions);
+        }
+        catch (JsonException)
+        {
+            state = null;
+        }
+        if (state is null || !SanitizeState(state))
+        {
+            QuarantineStateFile("su contenido no es un estado valido");
+            return null;
+        }
+        return state;
+    }
+
+    /// <summary>
+    /// Sanea un estado deserializado (A-12): un JSON con
+    /// "FirewallRules": null, "NatPrefix": null, etc. sobrescribe los
+    /// inicializadores y antes causaba NullReferenceException en el
+    /// deshacer. Neutraliza nulls, recorta listas/cadenas a tamanos
+    /// razonables y valida IP/prefijo/backend/indices. Devuelve false
+    /// solo si el estado es irrecuperable (version desconocida): el
+    /// llamante lo cuarentena sin procesarlo.
+    /// </summary>
+    internal static bool SanitizeState(OwnNetworkState state)
+    {
+        if (state.Version != 1)
+            return false;
+        state.NatName = CleanText(state.NatName, 64);
+        if (state.NatName.Length == 0)
+            state.NatName = NatName;
+        state.NatPrefix = CleanText(state.NatPrefix, 64);
+        if (state.NatPrefix.Length > 0 && !IsValidNatPrefix(state.NatPrefix))
+            state.NatPrefix = "";
+        state.GatewayAddress = CleanText(state.GatewayAddress, 64);
+        if (state.GatewayAddress.Length > 0
+            && !IPAddress.TryParse(state.GatewayAddress, out _))
+        {
+            state.GatewayAddress = "";
+            state.GatewayIpAddedByUs = false;
+        }
+        state.DownstreamAlias = CleanText(state.DownstreamAlias, 256);
+        state.UpstreamAlias = CleanText(state.UpstreamAlias, 256);
+        if (state.DownstreamInterfaceIndex < 0)
+            state.DownstreamInterfaceIndex = 0;
+        if (state.UpstreamInterfaceIndex < 0)
+            state.UpstreamInterfaceIndex = 0;
+        if (state.ProcessId < 0)
+            state.ProcessId = 0;
+        state.Backend = string.Equals(
+            CleanText(state.Backend, 32), "DriverNat",
+            StringComparison.OrdinalIgnoreCase)
+            ? "DriverNat"
+            : "WinNat";
+        state.FirewallRules = CleanList(state.FirewallRules);
+        state.RscDisabledAliases = CleanList(state.RscDisabledAliases);
+        return true;
+    }
+
+    private static string CleanText(string? value, int maxLength)
+    {
+        string text = (value ?? "").Trim();
+        return text.Length <= maxLength ? text : text[..maxLength];
+    }
+
+    private static List<string> CleanList(List<string>? values) =>
+        (values ?? new List<string>())
+            .Select(v => CleanText(v, 256))
+            .Where(v => v.Length > 0)
+            .Take(32)
+            .ToList();
+
+    private static bool IsValidNatPrefix(string prefix)
+    {
+        int slash = prefix.LastIndexOf('/');
+        if (slash <= 0
+            || !IPAddress.TryParse(prefix[..slash], out IPAddress? address)
+            || address.AddressFamily
+                != System.Net.Sockets.AddressFamily.InterNetwork
+            || !int.TryParse(prefix[(slash + 1)..], out int length))
+        {
+            return false;
+        }
+        return length is >= 0 and <= 32;
+    }
+
+    /// <summary>
+    /// Mueve el estado corrupto a own-network-state.json.bak-&lt;fecha&gt;
+    /// sin procesarlo (A-12), para que no bloquee cada arranque y
+    /// quede evidencia. Best-effort: si ni mover se puede, se avisa y
+    /// el archivo queda (la proxima reconciliacion lo reintentara).
+    /// </summary>
+    private void QuarantineStateFile(string reason)
+    {
+        string path = AppPaths.OwnNetworkStatePath;
+        string quarantinePath = path + ".bak-"
+            + DateTime.Now.ToString("yyyyMMddHHmmss");
+        try
+        {
+            if (File.Exists(quarantinePath))
+            {
+                quarantinePath += "-"
+                    + Guid.NewGuid().ToString("N")[..8];
+            }
+            File.Move(path, quarantinePath);
+            _log.Warn(
+                $"own-network-state.json {reason}; se ha puesto en " +
+                $"cuarentena como {Path.GetFileName(quarantinePath)} sin " +
+                "procesarlo. Si quedo un NAT huerfano de una sesion " +
+                "anterior, revisalo con «Get-NetNat» en PowerShell como " +
+                "administrador.");
+        }
+        catch (Exception ex) when (ex is IOException
+                                       or UnauthorizedAccessException)
+        {
+            _log.Warn(
+                $"own-network-state.json {reason} y no se pudo poner en " +
+                $"cuarentena ({ex.Message}); no se procesa. Borralo a " +
+                "mano si persiste.");
         }
     }
 
@@ -797,6 +1086,10 @@ internal sealed class WinNatManager
     /// conste: NAT nuestro, firewall, forwarding, IP gateway y
     /// SharedAccess. Llamar solo con el hotspot detenido. Devuelve los
     /// avisos del deshacer (vacío si no había nada o todo salió bien).
+    /// A-12: si el PID del estado sigue vivo y es un proceso Open
+    /// Hotspot, NO se reconcilia (seria deshacer la red de una sesion
+    /// viva en modo directo al arrancar el servicio); igual si otro
+    /// proceso retiene el mutex de propietario.
     /// </summary>
     public async Task<IReadOnlyList<string>> ReconcileOrphanAsync()
     {
@@ -804,18 +1097,251 @@ internal sealed class WinNatManager
         if (orphan is null)
             return Array.Empty<string>();
 
-        _log.Warn(
-            $"Red propia: queda estado de una sesión anterior (desde " +
-            $"{orphan.StartedAt:yyyy-MM-dd HH:mm}, NAT {orphan.NatPrefix}, " +
-            $"downstream «{orphan.DownstreamAlias}»). Deshaciéndolo antes de " +
-            "seguir para no dejar el PC actuando de router sin hotspot.");
-        IReadOnlyList<string> warnings = await TeardownAsync(orphan)
-            .ConfigureAwait(false);
-        if (warnings.Count == 0)
-            _log.Info("Red propia: sesión anterior deshecha por completo.");
-        return warnings;
+        if (orphan.ProcessId == Environment.ProcessId)
+        {
+            _log.Warn(
+                "Red propia: el estado en disco es de este mismo " +
+                "proceso (sesion viva); no se reconcilia.");
+            return Array.Empty<string>();
+        }
+        if (IsLiveOpenHotspotOwner(orphan))
+        {
+            string message =
+                "Queda estado de red propia de un proceso Open Hotspot " +
+                $"que sigue vivo (PID {orphan.ProcessId}); no se " +
+                "deshace su red. Si ese proceso ya no deberia estar, " +
+                "cierralo y reintenta.";
+            _log.Warn("Red propia: " + message);
+            return new[] { message };
+        }
+
+        // Propietario unico durante el deshacer: si otro proceso vivo
+        // retiene el mutex, es su sesion; no tocar.
+        if (!TryAcquireOwnerMutex())
+        {
+            string message =
+                "Otro proceso Open Hotspot vivo es propietario de la " +
+                "red propia (mutex retenido); no se reconcilia su " +
+                "estado.";
+            _log.Warn("Red propia: " + message);
+            return new[] { message };
+        }
+        try
+        {
+            _log.Warn(
+                $"Red propia: queda estado de una sesión anterior (desde " +
+                $"{orphan.StartedAt:yyyy-MM-dd HH:mm}, NAT {orphan.NatPrefix}, " +
+                $"downstream «{orphan.DownstreamAlias}»). Deshaciéndolo antes de " +
+                "seguir para no dejar el PC actuando de router sin hotspot.");
+            IReadOnlyList<string> warnings = await TeardownAsync(orphan)
+                .ConfigureAwait(false);
+            if (warnings.Count == 0)
+                _log.Info("Red propia: sesión anterior deshecha por completo.");
+            return warnings;
+        }
+        finally
+        {
+            // TeardownAsync ya suelta el mutex si todo salio bien;
+            // esto cubre el deshacer parcial (el estado queda en
+            // disco para la proxima reconciliacion, sin retener la
+            // propiedad desde un proceso que no es el dueno original).
+            ReleaseOwnerMutex();
+        }
     }
 
+    /// <summary>
+    /// True si el PID del estado sigue vivo, su imagen es un
+    /// ejecutable Open Hotspot y arranco antes de escribirse el
+    /// estado (si arranco despues, es un PID reutilizado por otro
+    /// proceso y el estado si es huerfano).
+    /// </summary>
+    private bool IsLiveOpenHotspotOwner(OwnNetworkState state)
+    {
+        if (state.ProcessId <= 0)
+            return false;
+        try
+        {
+            using Process process = Process.GetProcessById(state.ProcessId);
+            if (process.HasExited)
+                return false;
+            string? imageName = null;
+            try
+            {
+                imageName = Path.GetFileNameWithoutExtension(
+                    process.MainModule?.FileName);
+            }
+            catch
+            {
+                // Sin permiso para leer la imagen (p. ej. servicio
+                // SYSTEM desde la app sin elevar): vale el nombre.
+            }
+            imageName ??= process.ProcessName;
+            bool isOpenHotspot =
+                imageName.Equals("OpenHotspot", StringComparison.OrdinalIgnoreCase)
+                || imageName.Equals(
+                    "OpenHotspot.Service", StringComparison.OrdinalIgnoreCase)
+                || imageName.Equals("ohctl", StringComparison.OrdinalIgnoreCase);
+            if (!isOpenHotspot)
+                return false;
+            try
+            {
+                DateTimeOffset processStart = process.StartTime;
+                // El dueno arranco antes de persistir el estado; un
+                // margen amplio cubre relojes y la escritura inicial.
+                if (processStart > state.StartedAt + TimeSpan.FromMinutes(5))
+                    return false;
+            }
+            catch
+            {
+                // Sin hora de arranque legible: nombre + PID vivo
+                // basta para no deshacer una sesion posiblemente viva.
+            }
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false; // el PID ya no existe
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(
+                $"Red propia: no se pudo comprobar si el PID " +
+                $"{state.ProcessId} del estado sigue vivo ({ex.Message}); " +
+                "se trata como huerfano.");
+            return false;
+        }
+    }
+
+    // Mutex de propietario unico (A-12). En Windows, Global\ para que
+    // servicio (sesion 0) y app (sesion interactiva) se excluyan; si
+    // crear el global falla por privilegios, se degrada a Local\ y el
+    // chequeo de PID sigue cubriendo el caso principal. Fuera de
+    // Windows no hay sesion que proteger: no-op.
+    private bool TryAcquireOwnerMutex()
+    {
+        if (!OperatingSystem.IsWindows())
+            return true;
+        lock (_ownerMutexGate)
+        {
+            if (_ownerMutexHeld)
+                return true;
+            using var acquired = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
+            bool result = false;
+            var thread = new Thread(() =>
+            {
+                foreach (string name in new[]
+                         {
+                             @"Global\OpenHotspot.OwnNetworkOwner",
+                             @"Local\OpenHotspot.OwnNetworkOwner",
+                         })
+                {
+                    Mutex? mutex = null;
+                    try
+                    {
+                        mutex = new Mutex(initiallyOwned: false, name);
+                        bool got;
+                        try
+                        {
+                            got = mutex.WaitOne(TimeSpan.Zero);
+                        }
+                        catch (AbandonedMutexException)
+                        {
+                            // El dueno anterior murio sin soltarlo: es
+                            // nuestro (y su estado es huerfano de verdad).
+                            got = true;
+                        }
+                        if (!got)
+                        {
+                            mutex.Dispose();
+                            result = false;
+                            acquired.Set();
+                            return;
+                        }
+                        result = true;
+                        acquired.Set();
+                        release.Wait();
+                        try { mutex.ReleaseMutex(); }
+                        catch { /* best-effort */ }
+                        mutex.Dispose();
+                        return;
+                    }
+                    catch (Exception ex) when (
+                        ex is UnauthorizedAccessException or IOException)
+                    {
+                        mutex?.Dispose();
+                        _log.Warn(
+                            "Red propia: no se pudo crear el mutex de " +
+                            $"propietario {name} ({ex.Message}); se sigue " +
+                            "apoyandose en el chequeo de PID.");
+                    }
+                }
+                // Sin mutex disponible: degradacion segura, no bloquear
+                // el arranque por ello; el chequeo de PID manda.
+                result = true;
+                acquired.Set();
+            })
+            {
+                IsBackground = true,
+                Name = "OpenHotspot.OwnNetworkOwner",
+            };
+            thread.Start();
+            acquired.Wait();
+            if (!result)
+            {
+                release.Dispose();
+                return false;
+            }
+            _ownerMutexHeld = true;
+            _ownerMutexThread = thread;
+            _ownerMutexRelease = release;
+            return true;
+        }
+    }
+
+    private void AcquireOwnerMutexOrThrow()
+    {
+        if (!TryAcquireOwnerMutex())
+        {
+            throw new HotspotException(
+                "OwnNetworkAlreadyOwned",
+                "Otro proceso Open Hotspot vivo ya es propietario de la " +
+                "red propia; no se monta una segunda sesion encima. " +
+                "Cierra el otro proceso (app en modo directo o servicio) " +
+                "y reintenta.");
+        }
+    }
+
+    private void ReleaseOwnerMutex()
+    {
+        Thread? thread;
+        ManualResetEventSlim? release;
+        lock (_ownerMutexGate)
+        {
+            if (!_ownerMutexHeld)
+                return;
+            _ownerMutexHeld = false;
+            thread = _ownerMutexThread;
+            release = _ownerMutexRelease;
+            _ownerMutexThread = null;
+            _ownerMutexRelease = null;
+        }
+        release?.Set();
+        // Esperar a que el hilo suelte de verdad: si no, un Setup
+        // inmediato podria ver el mutex aun retenido por nosotros.
+        thread?.Join(TimeSpan.FromSeconds(5));
+        release?.Dispose();
+    }
+
+    /// <summary>
+    /// Persiste el estado de forma atomica (temporal restringido +
+    /// reemplazo, via RestrictedFileSecurity) y autenticado con DPAPI
+    /// (formato fase 2, sin cambios). A-13: si no puede persistir,
+    /// LANZA HotspotException "OwnNetworkStateSaveFailed" y el
+    /// llamante aborta/deshace: seguir sin estado persistente dejaria
+    /// NAT/SharedAccess sin forma automatica de restaurarse si el
+    /// proceso muere.
+    /// </summary>
     private void SaveState(OwnNetworkState state)
     {
         try
@@ -837,17 +1363,23 @@ internal sealed class WinNatManager
                 AppPaths.OwnNetworkStatePath, wrapped, _log,
                 grantCurrentUser: false);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException
+                                       or UnauthorizedAccessException)
         {
-            // Sin estado persistente, un cuelgue dejaría el NAT puesto sin
-            // forma automática de saberlo: es motivo para no seguir si
-            // aún no se tocó nada, pero SaveState también se llama a
-            // mitad de montaje. Se registra fuerte y se sigue: el
-            // deshacer en memoria sigue funcionando en esta sesión.
             _log.Error(
-                "No se pudo guardar own-network-state.json; si el proceso " +
-                "muere, habrá que retirar el NAT a mano con " +
-                "«Remove-NetNat -Name OpenHotspot».", ex);
+                "No se pudo guardar own-network-state.json; se aborta " +
+                "para no dejar la red propia sin estado persistente.",
+                ex);
+            throw new HotspotException(
+                "OwnNetworkStateSaveFailed",
+                "No se pudo guardar el estado de la red propia en " +
+                $"{AppPaths.OwnNetworkStatePath} ({ex.Message}). Sin " +
+                "ese estado, un cuelgue dejaria el NAT puesto y " +
+                "SharedAccess parado sin forma automatica de " +
+                "restaurarlos, asi que no se sigue. Revisa permisos y " +
+                "espacio en la carpeta de datos de Open Hotspot y " +
+                "reintenta.",
+                ex);
         }
     }
 
@@ -898,18 +1430,20 @@ internal sealed class WinNatManager
             Arguments =
                 "-NoProfile -NonInteractive -ExecutionPolicy Bypass " +
                 $"-EncodedCommand {encoded}",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
         };
         foreach ((string key, string value) in environment)
             startInfo.Environment[key] = value;
 
-        using var process = new Process { StartInfo = startInfo };
+        // A-10/A-13: ProcessRunner da timeout efectivo con lecturas
+        // concurrentes, Job Object kill-on-close (si el servicio
+        // muere, PowerShell no queda huerfano aplicando cambios) y, al
+        // vencer, mata el arbol y espera salida + tareas de lectura.
+        ProcessRunResult result;
         try
         {
-            process.Start();
+            result = await ProcessRunner.RunAsync(
+                startInfo, timeout,
+                warn: message => _log.Warn(message)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -919,18 +1453,8 @@ internal sealed class WinNatManager
                 ex.Message,
                 ex);
         }
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
-        using var timeoutCts = new CancellationTokenSource(timeout);
-        try
+        if (result.TimedOut)
         {
-            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try { process.Kill(entireProcessTree: true); }
-            catch { /* best-effort */ }
             throw new HotspotException(
                 errorCode,
                 $"PowerShell tardó más de {timeout.TotalSeconds:0} s en " +
@@ -939,15 +1463,15 @@ internal sealed class WinNatManager
                 "reintentar.");
         }
 
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
-        if (process.ExitCode != 0)
+        string stdout = result.Stdout;
+        string stderr = result.Stderr;
+        if (result.ExitCode != 0)
         {
             string detail = FirstMeaningfulLines(
                 string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
             _log.Warn(
                 $"PowerShell ({operationDescription}) salió con código " +
-                $"{process.ExitCode}: {Truncate(detail, 1000)}");
+                $"{result.ExitCode}: {Truncate(detail, 1000)}");
             throw new HotspotException(
                 errorCode,
                 $"Falló {operationDescription}." +

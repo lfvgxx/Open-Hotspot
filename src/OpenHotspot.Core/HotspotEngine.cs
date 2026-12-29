@@ -30,7 +30,7 @@ using OpenHotspot.Upnp;
 
 namespace OpenHotspot.Core;
 
-public sealed class HotspotEngine : IDisposable
+public sealed class HotspotEngine : IDisposable, IAsyncDisposable
 {
     private readonly HotspotLogger _log;
     private readonly ClientTracker _clientTracker;
@@ -72,6 +72,25 @@ public sealed class HotspotEngine : IDisposable
     private bool _ownsRuntimeState;
     private CancellationTokenSource? _stopWatcherCts;
     private CancellationTokenSource? _clientPollerCts;
+    private Task? _stopWatcherTask;
+    private Task? _clientPollerTask;
+    // A-11/A-15/M-10: cancelación de vida del motor (Dispose) y del
+    // arranque en vuelo (aborto del AP latcheado). El token efectivo
+    // de StartAsync enlaza petición + vida + aborto, así Dispose o un
+    // aborto durante Arrancando cancelan el arranque en vez de dejar
+    // que termine activando la red tras liberarse (A-11/A-15).
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private CancellationTokenSource? _startAbortCts;
+    private volatile string? _apAbortError;
+    // Parada single-flight observada (A-15/M-10): quien la pide la
+    // registra aquí de forma síncrona; un start posterior la espera
+    // en vez de devolver Activo y que la parada lo apague después.
+    private readonly object _stopGate = new();
+    private Task? _stopTask;
+    private Task? _disposeTask;
+    // Configuración realmente aplicada en la sesión activa, para no
+    // devolver éxito a un start con otra configuración (A-14).
+    private HotspotSettings? _activeSettings;
 
     public HotspotEngine(
         HotspotLogger? logger = null, ClientHistoryStore? clientHistory = null)
@@ -178,9 +197,12 @@ public sealed class HotspotEngine : IDisposable
     /// con Start/Stop por el mismo gate. Nunca lanza por fallo del
     /// IGD: queda en LastError y en el log, como al arrancar.
     /// </summary>
-    public async Task<OwnNetworkUpnpStatus> SetUpnpEnabledAsync(bool enabled)
+    public async Task<OwnNetworkUpnpStatus> SetUpnpEnabledAsync(
+        bool enabled, CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, _lifetimeCts.Token);
+        await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
             bool changed = enabled != _upnpEnabled;
@@ -319,15 +341,20 @@ public sealed class HotspotEngine : IDisposable
     /// StartAsync también lo hace antes de arrancar en cualquier modo.
     /// No hace nada si el hotspot está activo. Devuelve avisos.
     /// </summary>
-    public async Task<IReadOnlyList<string>> ReconcileOwnNetworkStateAsync()
+    public async Task<IReadOnlyList<string>> ReconcileOwnNetworkStateAsync(
+        CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, _lifetimeCts.Token);
+        await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
             if (_state == HotspotState.Activo || _ownNetworkState is not null)
                 return Array.Empty<string>();
+            linked.Token.ThrowIfCancellationRequested();
             IReadOnlyList<string> warnings =
                 await _winNatManager.ReconcileOrphanAsync().ConfigureAwait(false);
+            linked.Token.ThrowIfCancellationRequested();
             foreach (string warning in warnings)
                 RaiseWarning(new DiagnosticWarning(
                     "OwnNetworkReconcileWarning", warning, IsBlocking: false));
@@ -481,16 +508,56 @@ public sealed class HotspotEngine : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         options ??= new StartOptions();
 
-        if (_state == HotspotState.Activo)
-            return;
-
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // A-15: si hay una parada registrada (auto-parada por aborto,
+        // stop-request o stop explícito) no se devuelve Activo ni se
+        // arranca hasta que termine; después este start arranca de
+        // verdad sobre el estado ya consistente. La comprobación se
+        // repite con el gate tomado: una parada registrada entre la
+        // espera y el gate obliga a soltarlo y esperarla, o este
+        // start devolvería Activo y la parada lo apagaría después.
+        CancellationTokenSource abortCts;
+        CancellationTokenSource linkedCts;
+        CancellationToken token;
+        while (true)
+        {
+            await WaitForPendingStopAsync(cancellationToken)
+                .ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            abortCts = new CancellationTokenSource();
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, _lifetimeCts.Token, abortCts.Token);
+            token = linkedCts.Token;
+            try
+            {
+                await _gate.WaitAsync(token).ConfigureAwait(false);
+            }
+            catch
+            {
+                linkedCts.Dispose();
+                abortCts.Dispose();
+                throw;
+            }
+            bool stopPending;
+            lock (_stopGate)
+                stopPending = _stopTask is { IsCompleted: false };
+            if (!stopPending)
+                break;
+            _gate.Release();
+            linkedCts.Dispose();
+            abortCts.Dispose();
+        }
         bool apStarted = false;
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            token.ThrowIfCancellationRequested();
             if (_state == HotspotState.Activo)
+            {
+                ThrowIfActiveConfigDiffers(settings);
                 return;
+            }
+            _apAbortError = null;
+            _startAbortCts = abortCts;
 
             _upnpEnabled = settings.UpnpEnabled;
 
@@ -499,9 +566,11 @@ public sealed class HotspotEngine : IDisposable
             // un NAT/firewall/SharedAccess parado conviviendo con ICS.
             if (_ownNetworkState is null)
             {
+                ThrowIfStartAborted(token);
                 IReadOnlyList<string> reconcileWarnings =
                     await _winNatManager.ReconcileOrphanAsync()
                         .ConfigureAwait(false);
+                ThrowIfStartAborted(token);
                 foreach (string warning in reconcileWarnings)
                 {
                     RaiseWarning(new DiagnosticWarning(
@@ -512,7 +581,7 @@ public sealed class HotspotEngine : IDisposable
 
             if (settings.NetworkMode == NetworkMode.OwnNetwork)
             {
-                await StartOwnNetworkLockedAsync(settings, options, cancellationToken)
+                await StartOwnNetworkLockedAsync(settings, options, token)
                     .ConfigureAwait(false);
                 return;
             }
@@ -542,8 +611,10 @@ public sealed class HotspotEngine : IDisposable
                 (options.ForceSubnetConflict ? ", forzando conflicto de subred si lo hay." : "."));
 
             // Preflight COM/WMI fuera del hilo llamante (puede ser el de UI).
+            ThrowIfStartAborted(token);
             PreflightResult preflight = await Task.Run(
-                () => Preflight(settings), cancellationToken).ConfigureAwait(false);
+                () => Preflight(settings, token), token).ConfigureAwait(false);
+            ThrowIfStartAborted(token);
 
             _scopeAddress = preflight.Scope;
             _upstreamConnectionName = preflight.Upstream.Name;
@@ -568,18 +639,21 @@ public sealed class HotspotEngine : IDisposable
             }
 
             // 1) AP Wi-Fi Direct legacy (orden probado en la fase 0).
+            ThrowIfStartAborted(token);
             var ap = new WifiDirectAp(_log);
             ap.ConnectionRequested += OnWifiConnectionRequested;
             ap.Aborted += OnWifiApAborted;
             _wifiAp = ap;
-            await ap.StartAsync(settings.Ssid, settings.Password, cancellationToken)
+            await ap.StartAsync(settings.Ssid, settings.Password, token)
                 .ConfigureAwait(false);
             apStarted = true;
+            ThrowIfStartAborted(token);
 
             // 2) Localizar el adaptador virtual Wi-Fi Direct conectado.
-            ConnectionInfo downstream = await Task.Run(
-                () => FindDownstream(preflight.Upstream.Guid, cancellationToken),
-                CancellationToken.None).ConfigureAwait(false);
+            ConnectionInfo downstream =
+                await FindDownstreamAsync(preflight.Upstream.Guid, token)
+                    .ConfigureAwait(false);
+            ThrowIfStartAborted(token);
             _downstreamConnectionName = downstream.Name;
             _log.Info(
                 $"Downstream localizado: «{downstream.Name}» ({downstream.DeviceName}).");
@@ -591,7 +665,8 @@ public sealed class HotspotEngine : IDisposable
                 List<DiagnosticWarning> lwfWarnings = await Task.Run(
                     () => Diagnostics.FindForeignLwfWarnings(
                         new[] { downstream }, _log),
-                    CancellationToken.None).ConfigureAwait(false);
+                    token).ConfigureAwait(false);
+                ThrowIfStartAborted(token);
                 foreach (DiagnosticWarning warning in lwfWarnings)
                 {
                     _log.Warn($"[{warning.Code}] {warning.Message}");
@@ -606,6 +681,10 @@ public sealed class HotspotEngine : IDisposable
             StartDhcpNameListener(preflight.Scope, downstream.Guid);
 
             // 3) Activar ICS: upstream pública, downstream privada.
+            // EnablePair (COM, sin token en su firma) no es cancelable
+            // en vuelo: se comprueba antes y después; si la
+            // cancelación llegó durante, el rollback desactiva el par.
+            ThrowIfStartAborted(token);
             IcsActivation activation = await Task.Run(
                 () => IcsManager.EnablePair(
                     preflight.Upstream.Name, preflight.Upstream.Guid,
@@ -615,7 +694,7 @@ public sealed class HotspotEngine : IDisposable
             _upstreamConnectionName = activation.UpstreamName;
             _downstreamConnectionName = activation.DownstreamName;
 
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfStartAborted(token);
 
             // Estado en caliente para ohctl + vigilante de stop-request.
             // Se borra primero cualquier stop-request viejo para no
@@ -633,7 +712,9 @@ public sealed class HotspotEngine : IDisposable
             _startedAt = DateTimeOffset.Now;
             _activeNetworkMode = NetworkMode.Ics;
             _gatewayAddress = preflight.Scope;
+            _activeSettings = settings.Clone();
 
+            ThrowIfStartAborted(token);
             SetState(HotspotState.Activo);
             StartStopWatcher();
             StartClientPoller();
@@ -647,6 +728,8 @@ public sealed class HotspotEngine : IDisposable
             _log.Warn("Arranque cancelado; revirtiendo lo que hubiera arrancado.");
             await CleanupAfterFailedStartAsync().ConfigureAwait(false);
             SetState(HotspotState.Detenido);
+            if (_apAbortError is { } abortError)
+                throw ApAbortedException(abortError);
             throw;
         }
         catch (HotspotException ex)
@@ -671,7 +754,11 @@ public sealed class HotspotEngine : IDisposable
         }
         finally
         {
+            if (ReferenceEquals(_startAbortCts, abortCts))
+                _startAbortCts = null;
             _gate.Release();
+            linkedCts.Dispose();
+            abortCts.Dispose();
         }
     }
 
@@ -681,9 +768,55 @@ public sealed class HotspotEngine : IDisposable
     /// Idempotente y no lanza: los fallos parciales se registran y se
     /// avisan por <see cref="WarningRaised"/>.
     /// </summary>
-    public async Task StopAsync()
+    public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        Task stopTask;
+        lock (_stopGate)
+        {
+            if (_stopTask is { IsCompleted: false } pending)
+            {
+                stopTask = pending;
+            }
+            else
+            {
+                // Registro síncrono: un StartAsync posterior ve la
+                // parada en curso y la espera (A-15). El token del
+                // llamante solo acota su espera, no cancela la parada
+                // compartida a mitad de deshacer la red.
+                stopTask = StopCoreAsync();
+                _stopTask = stopTask;
+            }
+        }
+        await stopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task StopCoreAsync()
+    {
+        // Espera del gate con deadline (M-10): si un arranque en
+        // vuelo no suelta el gate en 90 s se registra y se sale en
+        // vez de colgar la parada (y el wait-hint del SCM) para
+        // siempre. Dispose cancela ese arranque vía _lifetimeCts,
+        // así que en la práctica el gate se libera mucho antes.
+        using var gateCts = new CancellationTokenSource(
+            TimeSpan.FromSeconds(90));
+        try
+        {
+            await _gate.WaitAsync(gateCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _log.Error(
+                "Parada: el arranque/operación en curso no soltó el " +
+                "motor en 90 s; no se ha podido detener limpiamente. " +
+                "Revisa si quedó ICS/NAT activo y reinicia el servicio.");
+            RaiseWarning(new DiagnosticWarning(
+                "StopGateTimeout",
+                "La parada no pudo entrar en el motor en 90 segundos " +
+                "porque otra operación sigue en curso. Revisa el log " +
+                "y, si la red sigue activa, reinicia el servicio.",
+                IsBlocking: false));
+            return;
+        }
         try
         {
             if (_state == HotspotState.Detenido
@@ -699,6 +832,7 @@ public sealed class HotspotEngine : IDisposable
             SetState(HotspotState.Deteniendo);
             _log.Info("Deteniendo el hotspot...");
             StopWatcher();
+            await AwaitWatchersAsync().ConfigureAwait(false);
             StopDhcpNameListener();
 
             // Red propia: NAT propio primero (consumo apagado =
@@ -762,6 +896,7 @@ public sealed class HotspotEngine : IDisposable
             _currentSsid = null;
             _startedAt = null;
             _gatewayAddress = null;
+            _activeSettings = null;
             _clientTracker.FlushHistory();
             SetState(HotspotState.Detenido);
             _log.Info("Hotspot detenido.");
@@ -817,41 +952,99 @@ public sealed class HotspotEngine : IDisposable
             macAddress, customName, hotspotActive: _state == HotspotState.Activo);
 
     /// <summary>
-    /// Detiene el hotspot si estaba en marcha (best-effort, con espera
-    /// acotada) y libera el motor. No llamarlo desde un handler de eventos
-    /// del propio motor durante un arranque/parada en curso.
+    /// Parada + liberación asíncrona (A-11): marca disposed y cancela
+    /// el arranque en vuelo ANTES de esperar el gate, así un
+    /// StartAsync en curso aborta en su próximo checkpoint y revierte
+    /// en vez de activar la red tras el Dispose. Espera watchers/
+    /// poller y dispone los CTS solo cuando sus tareas terminaron.
+    /// Idempotente y single-flight; el token acota la espera del
+    /// llamante sin cancelar la limpieza compartida.
+    /// </summary>
+    public async Task StopAndDisposeAsync(
+        CancellationToken cancellationToken = default)
+    {
+        Task disposeTask;
+        lock (_stopGate)
+        {
+            if (_disposeTask is { } pending)
+            {
+                disposeTask = pending;
+            }
+            else
+            {
+                _disposed = true;
+                // Cancelar primero: el arranque en vuelo sale por su
+                // token enlazado y suelta el gate para la parada.
+                try { _lifetimeCts.Cancel(); } catch { /* best-effort */ }
+                try { _startAbortCts?.Cancel(); } catch { /* best-effort */ }
+                disposeTask = StopAndDisposeCoreAsync();
+                _disposeTask = disposeTask;
+            }
+        }
+        await disposeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task StopAndDisposeCoreAsync()
+    {
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Dispose: falló la parada del hotspot.", ex);
+        }
+        StopWatcher();
+        await AwaitWatchersAsync().ConfigureAwait(false);
+        StopDhcpNameListener();
+        // CTS de vida al final: hasta aquí cualquier operación en
+        // vuelo pudo consultar su token.
+        _lifetimeCts.Dispose();
+        // No disponer _gate nunca: una operación en cola puede estar
+        // esperando en él y su Release lanzaría
+        // ObjectDisposedException. Un SemaphoreSlim sin WaitHandle
+        // materializado lo recoge el GC sin problema.
+    }
+
+    public ValueTask DisposeAsync() => new(StopAndDisposeAsync());
+
+    /// <summary>
+    /// Liberación síncrona para llamantes que no pueden esperar
+    /// (cierre de la app): cancela el arranque en vuelo de inmediato
+    /// y espera la parada asíncrona como máximo 15 s, en vez de los
+    /// 45 s de antes bloqueando el hilo (A-11). Preferir
+    /// <see cref="StopAndDisposeAsync"/> donde se pueda esperar.
     /// </summary>
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        StopWatcher();
-        StopDhcpNameListener();
-
-        bool stopped = true;
-        if (_state is HotspotState.Activo or HotspotState.Arrancando
-            or HotspotState.Deteniendo or HotspotState.Error)
+        Task disposeTask;
+        lock (_stopGate)
         {
-            try
+            if (_disposeTask is { } pending)
             {
-                stopped = StopAsync().Wait(TimeSpan.FromSeconds(45));
-                if (!stopped)
-                    _log.Warn("Dispose: la parada del hotspot no terminó en 45 s.");
+                disposeTask = pending;
             }
-            catch (Exception ex)
+            else
             {
-                _log.Error("Dispose: falló la parada del hotspot.", ex);
+                _disposed = true;
+                try { _lifetimeCts.Cancel(); } catch { /* best-effort */ }
+                try { _startAbortCts?.Cancel(); } catch { /* best-effort */ }
+                disposeTask = StopAndDisposeCoreAsync();
+                _disposeTask = disposeTask;
             }
         }
-
-        // No disponer _gate nunca: un StartAsync/Reconcile en vuelo o
-        // en cola (estado aún Detenido durante el preflight) lo está
-        // usando y su Release final lanzaría ObjectDisposedException,
-        // dejando el motor inutilizable. Un SemaphoreSlim sin
-        // WaitHandle materializado lo recoge el GC sin problema.
-        _ = stopped;
+        try
+        {
+            if (!disposeTask.Wait(TimeSpan.FromSeconds(15)))
+                _log.Warn(
+                    "Dispose: la parada no terminó en 15 s; sigue en " +
+                    "segundo plano y el proceso no debe salir hasta " +
+                    "que acabe o puede quedar red activa.");
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Dispose: falló la parada del hotspot.", ex);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -906,9 +1099,11 @@ public sealed class HotspotEngine : IDisposable
             IPAddress gateway = IPAddress.Parse(settings.OwnNetworkGatewayAddress);
 
             // Preflight 1 (COM): upstream, ICS ajeno, conflicto de subred, LWF.
+            ThrowIfStartAborted(cancellationToken);
             PreflightResult preflight = await Task.Run(
-                () => PreflightOwnNetwork(settings, gateway), cancellationToken)
-                .ConfigureAwait(false);
+                () => PreflightOwnNetwork(settings, gateway, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            ThrowIfStartAborted(cancellationToken);
             _scopeAddress = gateway;
             _upstreamConnectionName = preflight.Upstream.Name;
             _log.Info(
@@ -981,8 +1176,10 @@ public sealed class HotspotEngine : IDisposable
             WinNatQueryResult? query = null;
             if (backend == OwnNetworkNatBackend.WinNat)
             {
+            ThrowIfStartAborted(cancellationToken);
             query = await _winNatManager.QueryAsync(
                 preflight.Upstream.Name, gateway: gateway).ConfigureAwait(false);
+            ThrowIfStartAborted(cancellationToken);
             bool adoptNat = _winNatManager.ValidateNatPreflight(
                 query, plan.SubnetPrefix);
             _log.Info(adoptNat
@@ -1037,7 +1234,7 @@ public sealed class HotspotEngine : IDisposable
                     "SharedAccess (DHCP standalone de ICS) durante la sesión.");
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfStartAborted(cancellationToken);
 
             // 1) AP Wi-Fi Direct legacy (mismo orden probado que ICS).
             var ap = new WifiDirectAp(_log);
@@ -1047,12 +1244,15 @@ public sealed class HotspotEngine : IDisposable
             await ap.StartAsync(settings.Ssid, settings.Password, cancellationToken)
                 .ConfigureAwait(false);
             apStarted = true;
+            ThrowIfStartAborted(cancellationToken);
             _log.Info("Red propia: AP Wi-Fi Direct en marcha.");
 
             // 2) Adaptador virtual downstream.
-            ConnectionInfo downstream = await Task.Run(
-                () => FindDownstream(preflight.Upstream.Guid, cancellationToken),
-                CancellationToken.None).ConfigureAwait(false);
+            ConnectionInfo downstream =
+                await FindDownstreamAsync(
+                    preflight.Upstream.Guid, cancellationToken)
+                    .ConfigureAwait(false);
+            ThrowIfStartAborted(cancellationToken);
             _downstreamConnectionName = downstream.Name;
             _log.Info(
                 $"Red propia: downstream localizado «{downstream.Name}» " +
@@ -1063,7 +1263,8 @@ public sealed class HotspotEngine : IDisposable
                 List<DiagnosticWarning> lwfWarnings = await Task.Run(
                     () => Diagnostics.FindForeignLwfWarnings(
                         new[] { downstream }, _log),
-                    CancellationToken.None).ConfigureAwait(false);
+                    cancellationToken).ConfigureAwait(false);
+                ThrowIfStartAborted(cancellationToken);
                 foreach (DiagnosticWarning warning in lwfWarnings)
                 {
                     _log.Warn($"[{warning.Code}] {warning.Message}");
@@ -1086,13 +1287,21 @@ public sealed class HotspotEngine : IDisposable
             // 3) Puertos 67/53: si el DHCP standalone de ICS apareció con
             // el AP (puerta 3 del spike D), parar SharedAccess durante la
             // sesión y comprobar que el AP sobrevive.
+            ThrowIfStartAborted(cancellationToken);
             bool sharedAccessWasRunning = await Task.Run(
-                () => SharedAccessService.IsRunning(_log)).ConfigureAwait(false);
-            await EnsureOwnNetworkPortsFreeAsync(gateway, downstream)
+                () => SharedAccessService.IsRunning(_log), cancellationToken)
+                .ConfigureAwait(false);
+            await EnsureOwnNetworkPortsFreeAsync(
+                gateway, downstream, plan.SubnetPrefix,
+                downstreamIndex.Value, preflight.Upstream.Name,
+                upstreamIndex ?? 0, backend, cancellationToken)
                 .ConfigureAwait(false);
 
             // 4) IP gateway + firewall (+RSC con driver; +forwarding
-            // y WinNAT sin el).
+            // y WinNAT sin el). SetupAsync no acepta token (firma de
+            // WinNatManager): checkpoint antes y después; si la
+            // cancelación llegó durante, el rollback deshace el estado.
+            ThrowIfStartAborted(cancellationToken);
             OwnNetworkState ownState = await _winNatManager.SetupAsync(
                 new OwnNetworkSetupRequest(
                     Gateway: gateway,
@@ -1108,7 +1317,7 @@ public sealed class HotspotEngine : IDisposable
             _ownNetworkState = ownState;
             _ownNetworkBackend = backend.ToString();
 
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfStartAborted(cancellationToken);
 
             // 5) DNS propio en la gateway.
             _log.Info(
@@ -1131,9 +1340,10 @@ public sealed class HotspotEngine : IDisposable
             _dnsBlocklistPath = settings.DnsBlocklistPath;
             var dnsServer = new DnsServer(dnsOptions, _log);
             _dnsServer = dnsServer;
+            ThrowIfStartAborted(cancellationToken);
             try
             {
-                await dnsServer.StartAsync(CancellationToken.None)
+                await dnsServer.StartAsync(cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is InvalidOperationException
@@ -1156,10 +1366,12 @@ public sealed class HotspotEngine : IDisposable
             // primer paquete del cliente ya se traduce).
             if (backend == OwnNetworkNatBackend.DriverNat)
             {
+                ThrowIfStartAborted(cancellationToken);
                 await StartDriverNatAsync(
                     preflight.Upstream, downstream,
-                    upstreamIndex, downstreamIndex.Value, gateway)
-                    .ConfigureAwait(false);
+                    upstreamIndex, downstreamIndex.Value, gateway,
+                    cancellationToken).ConfigureAwait(false);
+                ThrowIfStartAborted(cancellationToken);
 
                 // 5U) UPnP IGD sobre los mapeos explicitos del NAT
                 // propio (T012-T014): la Xbox descubre la gateway y
@@ -1217,8 +1429,10 @@ public sealed class HotspotEngine : IDisposable
             dhcpServer.LeaseReleased += OnDhcpLeaseEnded;
             dhcpServer.LeaseExpired += OnDhcpLeaseEnded;
             _dhcpServer = dhcpServer;
-            await dhcpServer.StartAsync(CancellationToken.None)
+            ThrowIfStartAborted(cancellationToken);
+            await dhcpServer.StartAsync(cancellationToken)
                 .ConfigureAwait(false);
+            ThrowIfStartAborted(cancellationToken);
             _log.Info("Red propia: DHCP propio en marcha.");
             // Sembrar en el NAT las concesiones recuperadas de disco:
             // sin esto, un cliente con lease vigente que aun no
@@ -1227,7 +1441,7 @@ public sealed class HotspotEngine : IDisposable
             foreach (DhcpLeaseInfo lease in dhcpServer.GetActiveLeases())
                 LearnNatClient(lease.IpAddress, lease.MacAddress);
 
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfStartAborted(cancellationToken);
 
             RuntimeStateStore.DeleteStopRequest();
             RuntimeStateStore.WriteState(new HotspotRuntimeState(
@@ -1244,7 +1458,9 @@ public sealed class HotspotEngine : IDisposable
             _startedAt = DateTimeOffset.Now;
             _activeNetworkMode = NetworkMode.OwnNetwork;
             _gatewayAddress = gateway;
+            _activeSettings = settings.Clone();
 
+            ThrowIfStartAborted(cancellationToken);
             SetState(HotspotState.Activo);
             StartStopWatcher();
             StartClientPoller();
@@ -1263,6 +1479,8 @@ public sealed class HotspotEngine : IDisposable
             _log.Warn("Arranque en red propia cancelado; revirtiendo todo.");
             await CleanupAfterFailedStartAsync().ConfigureAwait(false);
             SetState(HotspotState.Detenido);
+            if (_apAbortError is { } abortError)
+                throw ApAbortedException(abortError);
             throw;
         }
         catch (HotspotException ex)
@@ -1294,13 +1512,16 @@ public sealed class HotspotEngine : IDisposable
     /// competirían con los nuestros y no se toca configuración ajena.
     /// </summary>
     private PreflightResult PreflightOwnNetwork(
-        HotspotSettings settings, IPAddress gateway)
+        HotspotSettings settings, IPAddress gateway,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var manager = new IcsManager();
         if (!manager.SharingInstalled)
             throw IcsManager.IcsUnavailableException();
 
         List<IcsConnection> connections = manager.Enumerate();
+        cancellationToken.ThrowIfCancellationRequested();
         List<ConnectionInfo> infos = connections.Select(c => c.Info).ToList();
 
         List<IcsConnection> sharing = connections
@@ -1376,8 +1597,13 @@ public sealed class HotspotEngine : IDisposable
     /// (<see cref="_stoppedSharedAccess"/> + estado persistente).
     /// </summary>
     private async Task EnsureOwnNetworkPortsFreeAsync(
-        IPAddress gateway, ConnectionInfo downstream)
+        IPAddress gateway, ConnectionInfo downstream,
+        string natPrefix, int downstreamIndex,
+        string upstreamAlias, int upstreamIndex,
+        OwnNetworkNatBackend backend,
+        CancellationToken cancellationToken)
     {
+        ThrowIfStartAborted(cancellationToken);
         IReadOnlyList<string> conflicts =
             OwnNetworkPortProbe.FindConflicts(gateway);
         if (conflicts.Count == 0)
@@ -1394,17 +1620,34 @@ public sealed class HotspotEngine : IDisposable
             ". Probable DHCP/DNS standalone de ICS (SharedAccess).");
 
         bool sharedAccessRunning = await Task.Run(
-            () => SharedAccessService.IsRunning(_log)).ConfigureAwait(false);
+            () => SharedAccessService.IsRunning(_log), cancellationToken)
+            .ConfigureAwait(false);
+        // Checkpoint antes del paso irreversible (parar SharedAccess).
+        ThrowIfStartAborted(cancellationToken);
         if (!sharedAccessRunning)
         {
             throw PortsInUseException(conflicts);
         }
 
+        // A-13: estado persistente ANTES de parar SharedAccess; si
+        // lanza OwnNetworkStateSaveFailed, abortar sin pararlo, para
+        // no dejarlo parado sin registro si el proceso muere entre
+        // la parada y el SaveState de SetupAsync.
+        // Guardarlo como estado de la sesion: si el arranque muere
+        // antes de SetupAsync, el rollback lo deshace con
+        // TeardownAsync (idempotente) y borra el archivo; SetupAsync
+        // lo sobrescribe con el estado completo si llega.
+        _ownNetworkState = _winNatManager.SavePendingSharedAccessStopState(
+            gateway, natPrefix, downstream.Name, downstreamIndex,
+            upstreamAlias, upstreamIndex, backend,
+            sharedAccessWasRunning: true);
+
         _log.Info(
             "Red propia: parando SharedAccess durante la sesión para liberar " +
             "los puertos 67/53 (se restaurará al detener el hotspot; " +
             "mientras tanto no habrá hotspot móvil de Windows ni red WSL2 nueva).");
-        bool stopped = await Task.Run(() => SharedAccessService.Stop(_log))
+        bool stopped = await Task.Run(
+            () => SharedAccessService.Stop(_log), CancellationToken.None)
             .ConfigureAwait(false);
         if (!stopped)
         {
@@ -1420,7 +1663,8 @@ public sealed class HotspotEngine : IDisposable
 
         // ¿Sobrevive el AP sin SharedAccess? (puerta 3 del spike D: no se
         // puede saber sin probar en este hardware; si muere, rollback.)
-        await Task.Delay(1000).ConfigureAwait(false);
+        await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+        ThrowIfStartAborted(cancellationToken);
         bool apAlive = await Task.Run(() =>
         {
             using var manager = new IcsManager();
@@ -1429,7 +1673,8 @@ public sealed class HotspotEngine : IDisposable
                 .Any(c => IcsManager.NormalizeGuid(c.Guid)
                           == IcsManager.NormalizeGuid(downstream.Guid)
                           && c.IsConnected);
-        }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        ThrowIfStartAborted(cancellationToken);
         if (!apAlive)
         {
             throw new HotspotException(
@@ -1456,7 +1701,7 @@ public sealed class HotspotEngine : IDisposable
             }
             if (DateTime.UtcNow >= deadline)
                 throw PortsInUseException(conflicts);
-            await Task.Delay(500).ConfigureAwait(false);
+            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1664,8 +1909,10 @@ public sealed class HotspotEngine : IDisposable
     /// </summary>
     private async Task StartDriverNatAsync(
         ConnectionInfo upstream, ConnectionInfo downstream,
-        int? upstreamIndex, int downstreamIndex, IPAddress gateway)
+        int? upstreamIndex, int downstreamIndex, IPAddress gateway,
+        CancellationToken cancellationToken)
     {
+        ThrowIfStartAborted(cancellationToken);
         FilterDriverClient driver = FilterDriverClient.TryOpen(
             out string reason)
             ?? throw new HotspotException(
@@ -1686,7 +1933,7 @@ public sealed class HotspotEngine : IDisposable
                 if (down?.MacAddress is { Length: 6 }
                     && up?.MacAddress is { Length: 6 })
                     break;
-                await Task.Delay(500).ConfigureAwait(false);
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
             }
             if (down is null || up is null)
             {
@@ -1704,6 +1951,7 @@ public sealed class HotspotEngine : IDisposable
             (IPAddress external, string upstreamCidr, IPAddress? upstreamGateway,
              int mtu) = ResolveUpstreamNetwork(upstream);
 
+            ThrowIfStartAborted(cancellationToken);
             var natGateway = new DriverNatGateway(_log, OnDriverNatFatal);
             _driverNatGateway = natGateway;
             natGateway.Start(driver, new DriverNatConfig(
@@ -1915,13 +2163,16 @@ public sealed class HotspotEngine : IDisposable
     /// conexión ajena. El conflicto de subred y los LWF salen como avisos:
     /// decide el llamante (forzar o no) antes de arrancar el AP.
     /// </summary>
-    private PreflightResult Preflight(HotspotSettings settings)
+    private PreflightResult Preflight(
+        HotspotSettings settings, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var manager = new IcsManager();
         if (!manager.SharingInstalled)
             throw IcsManager.IcsUnavailableException();
 
         List<IcsConnection> connections = manager.Enumerate();
+        cancellationToken.ThrowIfCancellationRequested();
         List<ConnectionInfo> infos = connections.Select(c => c.Info).ToList();
         IPAddress scope = Diagnostics.ScopeAddress();
 
@@ -1979,7 +2230,8 @@ public sealed class HotspotEngine : IDisposable
     /// AP, con reintentos durante ~10 s (Windows tarda un poco en crearlo
     /// o en marcarlo conectado).
     /// </summary>
-    private ConnectionInfo FindDownstream(string upstreamGuid, CancellationToken cancellationToken)
+    private async Task<ConnectionInfo> FindDownstreamAsync(
+        string upstreamGuid, CancellationToken cancellationToken)
     {
         DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
         string? seenButDisconnected = null;
@@ -2025,7 +2277,7 @@ public sealed class HotspotEngine : IDisposable
                 _log.Info("Esperando a que aparezca el adaptador virtual Wi-Fi Direct conectado...");
                 loggedWaiting = true;
             }
-            Thread.Sleep(500);
+            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
         }
 
         throw new HotspotException(
@@ -2048,6 +2300,7 @@ public sealed class HotspotEngine : IDisposable
     private async Task CleanupAfterFailedStartAsync()
     {
         StopWatcher();
+        await AwaitWatchersAsync().ConfigureAwait(false);
         StopDhcpNameListener();
 
         await StopOwnNetworkServersAsync().ConfigureAwait(false);
@@ -2103,6 +2356,7 @@ public sealed class HotspotEngine : IDisposable
         _currentSsid = null;
         _startedAt = null;
         _gatewayAddress = null;
+        _activeSettings = null;
         _clientTracker.FlushHistory();
     }
 
@@ -2115,10 +2369,13 @@ public sealed class HotspotEngine : IDisposable
     private void StartStopWatcher()
     {
         StopWatcher();
+        // La sesión anterior ya pasó por StopCore/Cleanup, que
+        // esperó y dispuso los vigilantes; si quedara algo, no se
+        // pierde la referencia sin cancelar (StopWatcher ya lo hizo).
         var cts = new CancellationTokenSource();
         _stopWatcherCts = cts;
 
-        _ = Task.Run(async () =>
+        _stopWatcherTask = Task.Run(async () =>
         {
             try
             {
@@ -2147,7 +2404,10 @@ public sealed class HotspotEngine : IDisposable
                         _log.Info(
                             "Detectada petición de parada externa (stop-request, " +
                             "p. ej. ohctl stop); deteniendo el hotspot.");
-                        _ = StopAsync();
+                        // Parada observada y registrada síncronamente
+                        // (single-flight): un start inmediato la espera
+                        // en vez de devolver Activo y apagarse después.
+                        ObserveStop(StopAsync(), "stop-request");
                         return;
                     }
                 }
@@ -2165,14 +2425,49 @@ public sealed class HotspotEngine : IDisposable
 
     private void StopWatcher()
     {
-        // No se dispone el CTS: el vigilante puede estar consultando su
-        // token; sin temporizadores asociados, dejarlo al GC es seguro.
+        // Solo cancelar aquí: los CTS se disponen en
+        // AwaitWatchersAsync cuando sus tareas ya terminaron (A-11),
+        // nunca mientras un vigilante puede consultar su token.
         try { _stopWatcherCts?.Cancel(); }
         catch { /* best-effort */ }
-        _stopWatcherCts = null;
-
         try { _clientPollerCts?.Cancel(); }
         catch { /* best-effort */ }
+    }
+
+    /// <summary>
+    /// Espera (acotado) a vigilante y poller ya cancelados y dispone
+    /// sus CTS. No llamarlo desde el propio vigilante: este lanza la
+    /// parada observada y retorna, así que la parada sí puede
+    /// esperarlo sin reentrancia.
+    /// </summary>
+    private async Task AwaitWatchersAsync()
+    {
+        Task? watcher = _stopWatcherTask;
+        Task? poller = _clientPollerTask;
+        _stopWatcherTask = null;
+        _clientPollerTask = null;
+        foreach (Task? task in new[] { watcher, poller })
+        {
+            if (task is null)
+                continue;
+            try
+            {
+                await task.WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (
+                ex is TimeoutException or OperationCanceledException)
+            {
+                _log.Warn("Un vigilante del motor no terminó en 5 s al parar.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Falló un vigilante del motor al parar.", ex);
+            }
+        }
+        _stopWatcherCts?.Dispose();
+        _stopWatcherCts = null;
+        _clientPollerCts?.Dispose();
         _clientPollerCts = null;
     }
 
@@ -2187,7 +2482,7 @@ public sealed class HotspotEngine : IDisposable
         var cts = new CancellationTokenSource();
         _clientPollerCts = cts;
 
-        _ = Task.Run(async () =>
+        _clientPollerTask = Task.Run(async () =>
         {
             try
             {
@@ -2296,11 +2591,20 @@ public sealed class HotspotEngine : IDisposable
 
     private void OnWifiApAborted(string error)
     {
-        // Solo si el hotspot estaba activo: durante el arranque el
-        // propio StartAsync ya convierte el aborto en error accionable,
-        // y durante la parada es esperado.
-        if (_state != HotspotState.Activo)
+        if (_state == HotspotState.Arrancando)
+        {
+            // A-15: latchear y cancelar el arranque en vuelo; sin
+            // esto el evento se descartaba y el motor quedaba Activo
+            // sin AP. El rollback del propio StartAsync limpia todo.
+            _apAbortError = error;
+            _log.Error(
+                $"El AP Wi-Fi Direct se abortó durante el arranque " +
+                $"(error: {error}); cancelando el arranque y revirtiendo.");
+            try { _startAbortCts?.Cancel(); } catch { /* best-effort */ }
             return;
+        }
+        if (_state != HotspotState.Activo)
+            return; // durante la parada es esperado
         _log.Error(
             $"El AP Wi-Fi Direct se abortó en marcha (error: {error}); " +
             "se detiene el hotspot limpio en vez de quedar activo sin red.");
@@ -2310,7 +2614,119 @@ public sealed class HotspotEngine : IDisposable
             $"(error: {error}). Open Hotspot se ha detenido; vuelve a " +
             "arrancarlo.",
             IsBlocking: true));
-        _ = StopAsync();
+        // Observada con try/catch y registrada síncronamente: un
+        // start inmediato espera esta parada (A-15).
+        ObserveStop(StopAsync(), "aborto del AP");
+    }
+
+    /// <summary>Observa una parada lanzada desde un evento: ninguna
+    /// excepción queda sin observar (A-15).</summary>
+    private void ObserveStop(Task stopTask, string origin)
+    {
+        _ = stopTask.ContinueWith(
+            t =>
+            {
+                if (t.IsFaulted)
+                    _log.Error(
+                        $"Falló la parada automática ({origin}).",
+                        t.Exception!.GetBaseException());
+            },
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Espera a que termine una parada registrada, si la hay, para
+    /// que un start no compita con ella (A-15). El token solo acota
+    /// la espera de este llamante.
+    /// </summary>
+    private async Task WaitForPendingStopAsync(
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task? pending;
+            lock (_stopGate)
+                pending = _stopTask is { IsCompleted: false } task
+                    ? task : null;
+            if (pending is null)
+                return;
+            _log.Info(
+                "Start: hay una parada en curso; se espera a que " +
+                "termine antes de arrancar.");
+            try
+            {
+                await pending.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log.Error("La parada en curso falló; se sigue con el arranque.", ex);
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Checkpoint de arranque (A-11/A-15/M-10): aborto del AP
+    /// latcheado (incluido el que el propio AP registró), Dispose o
+    /// cancelación de la petición abortan antes del siguiente paso
+    /// irreversible.
+    /// </summary>
+    private void ThrowIfStartAborted(CancellationToken token)
+    {
+        string? abort = _apAbortError ?? _wifiAp?.AbortError;
+        if (abort is not null && _state == HotspotState.Arrancando)
+            throw ApAbortedException(abort);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        token.ThrowIfCancellationRequested();
+    }
+
+    private static HotspotException ApAbortedException(string error) => new(
+        "WifiApAborted",
+        "El punto de acceso Wi-Fi se detuvo inesperadamente durante " +
+        $"el arranque (error: {error}), así que Open Hotspot no ha " +
+        "quedado activo y ha revertido lo que hubiera montado. " +
+        "Comprueba que el Wi-Fi sigue encendido y vuelve a arrancarlo.");
+
+    /// <summary>
+    /// A-14: un start con el hotspot ya activo solo es éxito si pide
+    /// la misma configuración que corre; si difiere, error claro en
+    /// vez de devolver Activo con otra red.
+    /// </summary>
+    private void ThrowIfActiveConfigDiffers(HotspotSettings requested)
+    {
+        HotspotSettings? active = _activeSettings;
+        if (active is null)
+            return;
+        bool differs =
+            !string.Equals(requested.Ssid, active.Ssid, StringComparison.Ordinal)
+            || !string.Equals(
+                requested.Password, active.Password, StringComparison.Ordinal)
+            || !string.Equals(
+                requested.UpstreamConnectionName ?? "",
+                active.UpstreamConnectionName ?? "",
+                StringComparison.OrdinalIgnoreCase)
+            || requested.NetworkMode != active.NetworkMode
+            || (requested.NetworkMode == NetworkMode.OwnNetwork
+                && !string.Equals(
+                    requested.OwnNetworkGatewayAddress,
+                    active.OwnNetworkGatewayAddress,
+                    StringComparison.OrdinalIgnoreCase));
+        if (differs)
+        {
+            throw new HotspotException(
+                "HotspotActive",
+                $"El hotspot ya está activo con la red «{active.Ssid}» " +
+                $"({active.NetworkMode}) y la configuración pedida es " +
+                "distinta. Detenlo antes de arrancar con otro SSID, " +
+                "clave, conexión a compartir o modo de red, para que " +
+                "lo guardado coincida con la red real.");
+        }
     }
 
     private void RaiseClientSeen(HotspotClient client)

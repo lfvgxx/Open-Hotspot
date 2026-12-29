@@ -56,7 +56,7 @@ public interface IHotspotIpcHandler
         CancellationToken cancellationToken);
 }
 
-public sealed class HotspotIpcServer : IDisposable
+public sealed class HotspotIpcServer : IDisposable, IAsyncDisposable
 {
     private const int MaxServerInstances = 8;
 
@@ -68,8 +68,16 @@ public sealed class HotspotIpcServer : IDisposable
     // Conexiones en curso, para esperarlas (acotado) al parar: sin
     // esto un saveSettings en vuelo podía aplicar tras el Dispose
     // del motor.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte>
-        _connections = new();
+    // Handler -> su pipe, para poder cerrar los pipes si un handler
+    // no termina dentro del deadline de parada (M-09). El registro
+    // y la foto de parada se sincronizan con _connectionsGate: el
+    // accept loop no puede registrar tras la foto.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<
+        Task, NamedPipeServerStream> _connections = new();
+    private readonly object _connectionsGate = new();
+    private readonly object _stopGate = new();
+    private Task? _stopTask;
+    private volatile bool _stopping;
     private long _lastAcceptWarnTicks;
     // Fallos seguidos creando/aceptando instancias del pipe, para
     // backoff creciente y log sin spam (regresion fase 2: el mismo
@@ -102,6 +110,9 @@ public sealed class HotspotIpcServer : IDisposable
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stopping)
+            throw new InvalidOperationException(
+                "El servidor IPC ya se está parando; no se puede reiniciar.");
         if (_acceptLoop is not null)
             return;
 
@@ -113,53 +124,140 @@ public sealed class HotspotIpcServer : IDisposable
             "Administradores + usuario interactivo local).");
     }
 
-    /// <summary>Deja de aceptar conexiones y espera a que el bucle salga.</summary>
-    public async Task StopAsync()
+    /// <summary>
+    /// Parada single-flight (M-09): deja de aceptar al instante,
+    /// cancela los handlers (su token enlaza el de apagado), los
+    /// espera hasta el deadline global y, si alguno sigue, cierra
+    /// su pipe para desbloquearlo y espera un margen final. El CTS
+    /// de apagado se dispone solo cuando accept loop y handlers
+    /// terminaron. El token del llamante acota su espera sin
+    /// cancelar la parada compartida.
+    /// </summary>
+    public async Task StopAsync(
+        CancellationToken cancellationToken = default,
+        TimeSpan? deadline = null)
     {
-        if (_shutdownCts is null)
-            return;
+        Task stopTask;
+        lock (_stopGate)
+        {
+            if (_stopTask is { } pending)
+            {
+                stopTask = pending;
+            }
+            else
+            {
+                _stopping = true;
+                stopTask = StopCoreAsync(
+                    deadline ?? TimeSpan.FromSeconds(20));
+                _stopTask = stopTask;
+            }
+        }
+        await stopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        _shutdownCts.Cancel();
-        Task[] connections = _connections.Keys.ToArray();
-        if (connections.Length > 0)
+    private async Task StopCoreAsync(TimeSpan deadline)
+    {
+        using var budget = new CancellationTokenSource(deadline);
+        CancellationTokenSource? shutdownCts = _shutdownCts;
+        bool allFinished = true;
+        // 1) Dejar de aceptar y cancelar handlers en vuelo.
+        try { shutdownCts?.Cancel(); } catch { /* best-effort */ }
+
+        // 2) Accept loop fuera antes de la foto de conexiones: con
+        // _stopping ya puesto no registra handlers nuevos.
+        if (_acceptLoop is { } acceptLoop)
         {
             try
             {
-                await Task.WhenAll(connections)
-                    .WaitAsync(TimeSpan.FromSeconds(5))
+                await acceptLoop.WaitAsync(budget.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                allFinished = false;
+                _log.Warn(
+                    "IPC: el bucle de aceptación no salió dentro del " +
+                    "deadline de parada; se sigue con los handlers.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("IPC: falló el bucle de aceptación al parar.", ex);
+            }
+            _acceptLoop = null;
+        }
+
+        // 3) Esperar handlers hasta agotar el presupuesto; después
+        // cerrar sus pipes (desbloquea lecturas/escrituras) y dar un
+        // margen final corto. Un handler start cancelado revierte el
+        // arranque del motor antes de retornar.
+        Task[] handlers;
+        lock (_connectionsGate)
+            handlers = _connections.Keys.ToArray();
+        if (handlers.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(handlers).WaitAsync(budget.Token)
                     .ConfigureAwait(false);
             }
-            catch (Exception ex) when (
-                ex is TimeoutException or OperationCanceledException)
+            catch (OperationCanceledException)
             {
                 _log.Warn(
-                    "IPC: conexiones en curso no terminaron en 5 s; se sigue.");
+                    $"IPC: {handlers.Count(h => !h.IsCompleted)} " +
+                    "handler(s) no terminaron dentro del deadline de " +
+                    "parada; se cierran sus pipes.");
+                foreach (NamedPipeServerStream pipe in
+                         _connections.Values.ToArray())
+                {
+                    try { pipe.Dispose(); } catch { /* best-effort */ }
+                }
+                try
+                {
+                    await Task.WhenAll(handlers)
+                        .WaitAsync(TimeSpan.FromSeconds(5))
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (
+                    ex is TimeoutException or OperationCanceledException)
+                {
+                    allFinished = false;
+                    _log.Warn(
+                        "IPC: algún handler sigue vivo tras cerrar su " +
+                        "pipe; el proceso sale igualmente y su trabajo " +
+                        "queda registrado en el log del motor.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error("IPC: falló un handler durante la parada.", ex);
             }
         }
-        if (_acceptLoop is not null)
-        {
-            try
-            {
-                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5))
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
-            {
-                _log.Warn("El servidor IPC no terminó de parar en 5 s; se sigue.");
-            }
-        }
-        _acceptLoop = null;
-        _shutdownCts.Dispose();
-        _shutdownCts = null;
+
+        // 4) Solo ahora se dispone el CTS, y solo si accept loop y
+        // handlers terminaron: si alguno sigue vivo puede registrar
+        // en su token enlazado y disponerlo lanzaría
+        // ObjectDisposedException dentro del handler (M-09). En ese
+        // caso se deja al GC, ya cancelado.
+        if (allFinished)
+            shutdownCts?.Dispose();
+        if (ReferenceEquals(_shutdownCts, shutdownCts))
+            _shutdownCts = null;
         _log.Info("Servidor IPC detenido.");
     }
+
+    public ValueTask DisposeAsync() => new(StopAsync());
 
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
-        try { StopAsync().Wait(TimeSpan.FromSeconds(6)); }
+        try
+        {
+            if (!StopAsync().Wait(TimeSpan.FromSeconds(25)))
+                _log.Warn(
+                    "IPC Dispose: la parada no terminó en 25 s; sigue " +
+                    "en segundo plano.");
+        }
         catch { /* best-effort en Dispose */ }
     }
 
@@ -177,13 +275,24 @@ public sealed class HotspotIpcServer : IDisposable
 
                 NamedPipeServerStream connected = pipe;
                 pipe = null;
-                Task handler = Task.Run(
-                    () => HandleConnectionAsync(connected, cancellationToken),
-                    CancellationToken.None);
-                _connections[handler] = 0;
-                _ = handler.ContinueWith(
-                    t => _connections.TryRemove(t, out _),
-                    TaskScheduler.Default);
+                lock (_connectionsGate)
+                {
+                    if (_stopping)
+                    {
+                        // Parada en curso: no registrar handlers tras
+                        // la foto de StopCoreAsync (M-09).
+                        connected.Dispose();
+                        break;
+                    }
+                    Task handler = Task.Run(
+                        () => HandleConnectionAsync(
+                            connected, cancellationToken),
+                        CancellationToken.None);
+                    _connections[handler] = connected;
+                    _ = handler.ContinueWith(
+                        t => _connections.TryRemove(t, out _),
+                        TaskScheduler.Default);
+                }
             }
             catch (OperationCanceledException)
             {

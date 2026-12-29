@@ -46,7 +46,14 @@ internal static class WindowsServiceRunner
     private static readonly ManualResetEventSlim StopSignal = new(false);
     private static IntPtr _statusHandle;
     private static uint _checkPoint;
+    private static readonly object StatusGate = new();
     private static HotspotLogger? _log;
+    // Presupuesto global de parada (A-16): el host se para con
+    // deadline interno de 110 s; aquí se espera como máximo 120 s
+    // reportando checkpoints cada 10 s con wait-hint de 30 s, para
+    // que el SCM nunca dé el servicio por colgado mientras limpia.
+    private static readonly TimeSpan StopBudget = TimeSpan.FromSeconds(120);
+    private const uint StopWaitHintMs = 30_000;
 
     /// <summary>
     /// Entra en el despachador del SCM. Solo vuelve cuando el servicio se
@@ -116,11 +123,14 @@ internal static class WindowsServiceRunner
 
             StopSignal.Wait();
 
-            ReportStatus(ServiceStopPending, waitHintMs: 30_000);
-            host.StopAsync().GetAwaiter().GetResult();
+            ReportStatus(ServiceStopPending, waitHintMs: StopWaitHintMs);
+            bool stopped = StopHostWithCheckpoints(host, log);
             host = null;
 
-            ReportStatus(ServiceStopped);
+            // STOPPED solo al terminar la limpieza o agotar el
+            // presupuesto explícito (con código de salida si se agotó).
+            ReportStatus(
+                ServiceStopped, win32ExitCode: stopped ? 0u : 1u);
         }
         catch (Exception ex)
         {
@@ -128,7 +138,7 @@ internal static class WindowsServiceRunner
             try
             {
                 if (host is not null)
-                    host.StopAsync().GetAwaiter().GetResult();
+                    StopHostWithCheckpoints(host, log);
             }
             catch
             {
@@ -147,7 +157,8 @@ internal static class WindowsServiceRunner
             case ServiceControlShutdown:
                 // Reportar STOP_PENDING aquí mismo: el SCM deja de esperar
                 // al RUNNING y da el wait hint para la parada limpia.
-                ReportStatus(ServiceStopPending, waitHintMs: 30_000);
+                // ServiceMain sigue reportando checkpoints periódicos.
+                ReportStatus(ServiceStopPending, waitHintMs: StopWaitHintMs);
                 StopSignal.Set();
                 return 0;
             case ServiceControlInterrogate:
@@ -155,6 +166,58 @@ internal static class WindowsServiceRunner
             default:
                 return ErrorCallNotImplemented;
         }
+    }
+
+    /// <summary>
+    /// Para el host reportando STOP_PENDING con checkpoint creciente
+    /// cada 10 s (wait-hint 30 s) hasta que termina o se agota el
+    /// presupuesto global. True si la limpieza terminó a tiempo.
+    /// </summary>
+    private static bool StopHostWithCheckpoints(
+        ServiceHost host, HotspotLogger log)
+    {
+        Task stopTask = host.StopAsync();
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + StopBudget;
+        while (!stopTask.IsCompleted)
+        {
+            TimeSpan slice = deadline - DateTimeOffset.UtcNow;
+            if (slice <= TimeSpan.Zero)
+            {
+                log.Error(
+                    $"La parada del servicio no terminó en " +
+                    $"{StopBudget.TotalSeconds:0} s (presupuesto global); " +
+                    "se reporta STOPPED igualmente. Revisa si quedó " +
+                    "ICS/NAT/firewall activo.");
+                _ = stopTask.ContinueWith(
+                    t =>
+                    {
+                        if (t.IsFaulted)
+                            log.Error(
+                                "La parada tardía del servicio falló.",
+                                t.Exception!.GetBaseException());
+                    },
+                    TaskScheduler.Default);
+                return false;
+            }
+            if (slice > TimeSpan.FromSeconds(10))
+                slice = TimeSpan.FromSeconds(10);
+            try
+            {
+                if (stopTask.Wait(slice))
+                    break;
+            }
+            catch (AggregateException ex)
+            {
+                log.Error(
+                    "La parada del servicio falló.",
+                    ex.GetBaseException());
+                return false;
+            }
+            // Checkpoint periódico: el SCM ve progreso y renueva el
+            // wait-hint en vez de matar el proceso a mitad de limpieza.
+            ReportStatus(ServiceStopPending, waitHintMs: StopWaitHintMs);
+        }
+        return true;
     }
 
     private static void ReportStatus(
@@ -167,17 +230,23 @@ internal static class WindowsServiceRunner
             return;
 
         bool pending = currentState is ServiceStartPending or ServiceStopPending;
-        var status = new ServiceStatus
+        // Handler de control, ServiceMain y checkpoints periódicos
+        // reportan desde hilos distintos: serializar checkpoint +
+        // SetServiceStatus para que el SCM vea valores crecientes.
+        lock (StatusGate)
         {
-            ServiceType = ServiceWin32OwnProcess,
-            CurrentState = currentState,
-            ControlsAccepted = controlsAccepted,
-            Win32ExitCode = win32ExitCode,
-            ServiceSpecificExitCode = 0,
-            CheckPoint = pending ? ++_checkPoint : 0,
-            WaitHint = waitHintMs,
-        };
-        SetServiceStatus(_statusHandle, ref status);
+            var status = new ServiceStatus
+            {
+                ServiceType = ServiceWin32OwnProcess,
+                CurrentState = currentState,
+                ControlsAccepted = controlsAccepted,
+                Win32ExitCode = win32ExitCode,
+                ServiceSpecificExitCode = 0,
+                CheckPoint = pending ? ++_checkPoint : 0,
+                WaitHint = waitHintMs,
+            };
+            SetServiceStatus(_statusHandle, ref status);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

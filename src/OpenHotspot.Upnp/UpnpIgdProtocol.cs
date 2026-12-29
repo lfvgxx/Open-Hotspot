@@ -157,6 +157,15 @@ public sealed class UpnpIgdProtocol
     private long _ssdpSearches;
     private long _soapActions;
     private long _rejected;
+    // Apagado (auditoria A-09): bajo _gate, el mismo lock que
+    // serializa el despacho SOAP. Un AddPortMapping en vuelo o bien
+    // entra antes que el apagado (y el apagado borra su mapeo) o
+    // bien entra despues y se rechaza; nunca sobrevive a Stop().
+    // El protocolo nace en marcha (uso directo en tests sin
+    // transporte); UpnpIgdServer lo para al parar y lo reanuda al
+    // arrancar, asi un mismo servidor puede parar y volver a
+    // arrancar.
+    private bool _stopped;
     private readonly Dictionary<IPAddress, Queue<DateTimeOffset>>
         _mappingChangeTimes = new();
     private readonly Dictionary<IPAddress, Queue<DateTimeOffset>>
@@ -172,6 +181,46 @@ public sealed class UpnpIgdProtocol
     /// bajo (Xbox 3074) sobreviviria hasta el refresco periodico.
     /// </summary>
     internal void RaiseMappingsChanged() => MappingsChanged?.Invoke();
+
+    /// <summary>True tras el apagado y hasta el siguiente arranque.</summary>
+    internal bool IsStopped
+    {
+        get { lock (_gate) return _stopped; }
+    }
+
+    /// <summary>
+    /// Reanuda el despacho tras un apagado (arranque del servidor).
+    /// Solo debe llamarse con el transporte ya enlazado y antes de
+    /// aceptar peticiones.
+    /// </summary>
+    internal void MarkRunning()
+    {
+        lock (_gate) _stopped = false;
+    }
+
+    /// <summary>
+    /// Apagado atomico: marca parado (los SOAP y M-SEARCH nuevos se
+    /// rechazan) y borra todos los mapeos explicitos, todo bajo el
+    /// mismo lock que serializa AddPortMapping. Devuelve cuantos
+    /// mapeos se retiraron. Quien llama dispara MappingsChanged
+    /// despues (fuera del lock) para restaurar el rango de consumo.
+    /// </summary>
+    internal int StopAndRemoveExplicitMappings()
+    {
+        lock (_gate)
+        {
+            _stopped = true;
+            int removed = 0;
+            foreach (NatExplicitMapping mapping
+                     in _options.Nat.ListExplicitMappings())
+            {
+                if (_options.Nat.DeleteExplicitMapping(
+                        mapping.Protocol, mapping.ExternalPort))
+                    removed++;
+            }
+            return removed;
+        }
+    }
 
     public UpnpIgdProtocol(UpnpIgdOptions options)
     {
@@ -235,6 +284,8 @@ public sealed class UpnpIgdProtocol
             return Array.Empty<string>();
         lock (_gate)
         {
+            if (_stopped)
+                return Array.Empty<string>();
             if (!WithinRateLimitLocked(
                     _ssdpSearchTimes, remoteAddress,
                     _options.MaxSsdpSearchesPerMinutePerClient))
@@ -482,6 +533,14 @@ public sealed class UpnpIgdProtocol
         Interlocked.Increment(ref _soapActions);
         lock (_gate)
         {
+            if (_stopped)
+            {
+                // SOAP que llego antes del apagado pero se despacha
+                // despues (o nuevo tras parar): no crea mapeos ni
+                // contesta como si el IGD siguiera en marcha.
+                Interlocked.Increment(ref _rejected);
+                return Fault(501, "Action Failed");
+            }
             return action switch
             {
                 "AddPortMapping" => AddPortMapping(remoteAddress, args),

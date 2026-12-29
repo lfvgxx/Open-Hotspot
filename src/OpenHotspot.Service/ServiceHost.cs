@@ -32,7 +32,14 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     // Serializa persistir+aplicar el interruptor UPnP: dos toggles
     // concurrentes no deben aplicar en orden inverso al guardado.
     private readonly SemaphoreSlim _upnpGate = new(1, 1);
-    private bool _stopped;
+    // A-14: serializa guardar+arrancar (y stop/saveSettings) como
+    // una sola operación: dos start concurrentes con overrides no
+    // pueden persistir uno y arrancar otro.
+    private readonly SemaphoreSlim _operationGate = new(1, 1);
+    private readonly object _stopGate = new();
+    private Task? _stopTask;
+    private volatile bool _stopped;
+    private readonly CancellationTokenSource _startupCts = new();
     // Reconciliación + autoarranque en segundo plano, en ese orden y
     // en una sola tarea observable: StopAsync la espera (acotado)
     // antes de parar/disponer el motor.
@@ -114,8 +121,12 @@ internal sealed class ServiceHost : IHotspotIpcHandler
         {
             try
             {
-                await _engine.ReconcileOwnNetworkStateAsync()
+                await _engine.ReconcileOwnNetworkStateAsync(_startupCts.Token)
                     .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return; // parada del servicio durante el arranque
             }
             catch (Exception ex)
             {
@@ -128,12 +139,31 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 return;
             try
             {
-                HotspotSettings settings;
-                lock (_settingsGate)
-                    settings = Clone(_settings);
-                await _engine.StartAsync(settings).ConfigureAwait(false);
+                // Misma serialización que un start IPC (A-14): el
+                // autoarranque no compite con overrides concurrentes.
+                await _operationGate.WaitAsync(_startupCts.Token)
+                    .ConfigureAwait(false);
+                try
+                {
+                    if (_stopped)
+                        return;
+                    HotspotSettings settings;
+                    lock (_settingsGate)
+                        settings = Clone(_settings);
+                    await _engine.StartAsync(
+                        settings, cancellationToken: _startupCts.Token)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    _operationGate.Release();
+                }
                 _log.Info("Autoarranque del hotspot completado.");
                 Mirror("Hotspot activo por autoarranque.");
+            }
+            catch (OperationCanceledException)
+            {
+                _log.Info("Autoarranque cancelado por la parada del servicio.");
             }
             catch (Exception ex)
             {
@@ -147,32 +177,68 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     }
 
     /// <summary>
-    /// Parada limpia: primero se cierra el IPC (nadie manda órdenes nuevas)
-    /// y después se detiene el hotspot con espera acotada.
+    /// Parada limpia single-flight con deadline global (A-16/M-09):
+    /// primero se cierra el IPC (nadie manda órdenes nuevas, los
+    /// handlers en vuelo se cancelan y se esperan), se cancela el
+    /// autoarranque y después se detiene y dispone el motor, todo
+    /// dentro de un presupuesto explícito de 110 s. El token del
+    /// llamante acota su espera sin cancelar la parada compartida.
     /// </summary>
-    public async Task StopAsync()
+    public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        if (_stopped)
-            return;
-        _stopped = true;
+        Task stopTask;
+        lock (_stopGate)
+        {
+            if (_stopTask is { } pending)
+            {
+                stopTask = pending;
+            }
+            else
+            {
+                _stopped = true;
+                stopTask = StopCoreAsync();
+                _stopTask = stopTask;
+            }
+        }
+        await stopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
 
+    private async Task StopCoreAsync()
+    {
         _log.Info("Parando el servicio Open Hotspot...");
         Mirror("Parando...");
 
-        await _ipcServer.StopAsync().ConfigureAwait(false);
+        DateTimeOffset deadlineUtc =
+            DateTimeOffset.UtcNow + TimeSpan.FromSeconds(110);
+        using var budget = new CancellationTokenSource(
+            TimeSpan.FromSeconds(110));
+        // Cancelar reconciliación/autoarranque en vuelo: su token
+        // llega al motor y revierte en vez de competir con la parada.
+        try { _startupCts.Cancel(); } catch { /* best-effort */ }
+
+        try
+        {
+            await _ipcServer.StopAsync(
+                deadline: Remaining(deadlineUtc, TimeSpan.FromSeconds(25)))
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Falló la parada del servidor IPC.", ex);
+        }
 
         if (_startupTask is { } startupTask)
         {
             try
             {
-                await startupTask.WaitAsync(TimeSpan.FromSeconds(60))
+                await startupTask.WaitAsync(budget.Token)
                     .ConfigureAwait(false);
             }
-            catch (TimeoutException)
+            catch (OperationCanceledException)
             {
                 _log.Warn(
-                    "La reconciliación/autoarranque no terminó en 60 s; " +
-                    "se sigue con la parada del motor.");
+                    "La reconciliación/autoarranque no terminó dentro " +
+                    "del presupuesto de parada; se sigue con el motor.");
             }
             catch (Exception ex)
             {
@@ -182,25 +248,37 @@ internal sealed class ServiceHost : IHotspotIpcHandler
 
         try
         {
-            await _engine.StopAsync()
-                .WaitAsync(TimeSpan.FromSeconds(60))
+            await _engine.StopAndDisposeAsync(budget.Token)
                 .ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        catch (OperationCanceledException)
         {
             _log.Warn(
-                "La parada del hotspot no terminó en 60 s; el servicio sale " +
-                "igualmente. Revisa si quedó ICS activo en alguna conexión.");
+                "La parada del hotspot no terminó dentro del " +
+                "presupuesto global de 110 s; el servicio sale " +
+                "igualmente. Revisa si quedó ICS/NAT activo.");
         }
         catch (Exception ex)
         {
             _log.Error("Falló la parada limpia del hotspot.", ex);
         }
 
-        _engine.Dispose();
-        _ipcServer.Dispose();
+        try { await _ipcServer.DisposeAsync().ConfigureAwait(false); }
+        catch { /* ya parado arriba */ }
+        // Solo disponer si la tarea de arranque terminó: si sigue
+        // viva tras el presupuesto puede consultar su token.
+        if (_startupTask is null or { IsCompleted: true })
+            _startupCts.Dispose();
         _log.Info("Servicio Open Hotspot detenido.");
         Mirror("Detenido.");
+    }
+
+    private static TimeSpan Remaining(DateTimeOffset deadlineUtc, TimeSpan cap)
+    {
+        TimeSpan left = deadlineUtc - DateTimeOffset.UtcNow;
+        if (left < TimeSpan.FromSeconds(5))
+            left = TimeSpan.FromSeconds(5);
+        return left < cap ? left : cap;
     }
 
     // ---- Métodos IPC ----
@@ -234,8 +312,19 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             {
                 HotspotSettings incoming = DeserializeParams<HotspotSettings>(
                     parameters, method);
-                HotspotSettings saved = SaveSettings(incoming);
-                return new IpcSettingsResult(Clone(saved));
+                // Serializado con start/stop (A-14): un guardado no
+                // puede intercalarse entre persistir y arrancar.
+                await _operationGate.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                try
+                {
+                    HotspotSettings saved = SaveSettings(incoming);
+                    return new IpcSettingsResult(Clone(saved));
+                }
+                finally
+                {
+                    _operationGate.Release();
+                }
             }
 
             case "listConnections":
@@ -253,8 +342,23 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             }
 
             case "stop":
-                await _engine.StopAsync().ConfigureAwait(false);
-                return BuildStatus();
+            {
+                // Serializado con start y con cancelación propagada
+                // (A-14): si un start va delante, el stop espera su
+                // turno o se cancela con la conexión/parada IPC.
+                await _operationGate.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                try
+                {
+                    await _engine.StopAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    return BuildStatus();
+                }
+                finally
+                {
+                    _operationGate.Release();
+                }
+            }
 
             case "clients":
             {
@@ -322,14 +426,22 @@ internal sealed class ServiceHost : IHotspotIpcHandler
             {
                 IpcReserveClientParams reserveParams =
                     DeserializeParams<IpcReserveClientParams>(parameters, method);
-                return ReserveClient(reserveParams);
+                // Bajo el gate de operación: su persistencia no puede
+                // pisarla un start/saveSettings concurrente (A-14).
+                await _operationGate.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                try { return ReserveClient(reserveParams); }
+                finally { _operationGate.Release(); }
             }
 
             case "unreserveClient":
             {
                 IpcUnreserveClientParams unreserveParams =
                     DeserializeParams<IpcUnreserveClientParams>(parameters, method);
-                return UnreserveClient(unreserveParams.MacAddress);
+                await _operationGate.WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                try { return UnreserveClient(unreserveParams.MacAddress); }
+                finally { _operationGate.Release(); }
             }
 
             case "natStats":
@@ -343,8 +455,14 @@ internal sealed class ServiceHost : IHotspotIpcHandler
                 IpcSetUpnpEnabledParams upnpParams =
                     DeserializeParams<IpcSetUpnpEnabledParams>(
                         parameters, method);
-                return await SetUpnpEnabledAsync(upnpParams.Enabled)
+                await _operationGate.WaitAsync(cancellationToken)
                     .ConfigureAwait(false);
+                try
+                {
+                    return await SetUpnpEnabledAsync(upnpParams.Enabled)
+                        .ConfigureAwait(false);
+                }
+                finally { _operationGate.Release(); }
             }
 
             case "reloadDnsBlocklist":
@@ -362,41 +480,108 @@ internal sealed class ServiceHost : IHotspotIpcHandler
     private async Task<HotspotStatusSnapshot> StartHotspotAsync(
         IpcStartParams startParams, CancellationToken cancellationToken)
     {
-        HotspotSettings settings = ReloadSettings();
-        bool hasOverrides = startParams.Ssid is not null
-                            || startParams.Password is not null
-                            || startParams.UpstreamConnectionName is not null
-                            || startParams.NetworkMode is not null;
-
-        if (hasOverrides)
+        // Single-flight guardar+arrancar (A-14): todo el ciclo
+        // leer ajustes -> aplicar overrides -> persistir -> arrancar
+        // va bajo el mismo gate, así dos start concurrentes se
+        // ordenan y lo persistido es lo que corre.
+        await _operationGate.WaitAsync(cancellationToken)
+            .ConfigureAwait(false);
+        try
         {
-            if (startParams.Ssid is not null)
-                settings.Ssid = startParams.Ssid;
-            if (startParams.Password is not null)
-                settings.Password = startParams.Password;
-            if (startParams.UpstreamConnectionName is not null)
+            HotspotSettings settings = ReloadSettings();
+            bool hasOverrides = startParams.Ssid is not null
+                                || startParams.Password is not null
+                                || startParams.UpstreamConnectionName is not null
+                                || startParams.NetworkMode is not null;
+
+            if (hasOverrides)
             {
-                settings.UpstreamConnectionName =
-                    string.IsNullOrWhiteSpace(startParams.UpstreamConnectionName)
-                        ? null
-                        : startParams.UpstreamConnectionName;
+                if (startParams.Ssid is not null)
+                    settings.Ssid = startParams.Ssid;
+                if (startParams.Password is not null)
+                    settings.Password = startParams.Password;
+                if (startParams.UpstreamConnectionName is not null)
+                {
+                    settings.UpstreamConnectionName =
+                        string.IsNullOrWhiteSpace(
+                            startParams.UpstreamConnectionName)
+                            ? null
+                            : startParams.UpstreamConnectionName;
+                }
+                if (startParams.NetworkMode is { } mode)
+                    settings.NetworkMode = mode;
             }
-            if (startParams.NetworkMode is { } mode)
-                settings.NetworkMode = mode;
-            // Los overrides se persisten (SaveSettings valida y protege la
-            // clave con DPAPI, y rechaza cambios con el hotspot activo).
-            settings = SaveSettings(settings);
-        }
 
-        if (_engine.State == HotspotState.Activo)
+            bool busy = _engine.State is HotspotState.Activo
+                or HotspotState.Arrancando or HotspotState.Deteniendo;
+            if (busy)
+            {
+                // Ya hay red (o va a haberla): solo es éxito si lo
+                // pedido coincide con lo configurado/en marcha. Si
+                // difiere, error claro SIN persistir los overrides,
+                // para que settings.json no discrepe de la red real.
+                // El motor repite la comprobación contra su
+                // configuración aplicada al salir de su gate.
+                HotspotSettings current = CurrentSettings();
+                if (!LiveConfigEqual(settings, current))
+                {
+                    throw new HotspotException(
+                        "HotspotActive",
+                        "El hotspot ya está activo (o arrancando) con " +
+                        $"la red «{current.Ssid}» y la configuración " +
+                        "pedida es distinta; no se ha guardado nada. " +
+                        "Detenlo antes de arrancar con otro SSID, " +
+                        "clave, conexión a compartir o modo de red.");
+                }
+                if (_engine.State == HotspotState.Activo)
+                    return BuildStatus();
+                // Arrancando con la misma configuración: esperar a
+                // que el motor termine y devolver lo aplicado.
+                await _engine.StartAsync(
+                    Clone(settings),
+                    new StartOptions
+                    {
+                        ForceSubnetConflict = startParams.ForceSubnetConflict,
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                return BuildStatus();
+            }
+
+            if (hasOverrides)
+            {
+                // Los overrides se persisten (SaveSettings valida y
+                // protege la clave con DPAPI) solo cuando van a ser
+                // la configuración que arranca.
+                settings = SaveSettings(settings);
+            }
+
+            await _engine.StartAsync(
+                Clone(settings),
+                new StartOptions
+                {
+                    ForceSubnetConflict = startParams.ForceSubnetConflict,
+                },
+                cancellationToken).ConfigureAwait(false);
+            // Estado con la configuración aplicada (SSID/modo del
+            // motor, no de los ajustes).
             return BuildStatus();
-
-        await _engine.StartAsync(
-            Clone(settings),
-            new StartOptions { ForceSubnetConflict = startParams.ForceSubnetConflict },
-            cancellationToken).ConfigureAwait(false);
-        return BuildStatus();
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
     }
+
+    /// <summary>Igualdad de la configuración viva (la que no puede
+    /// diferir de la red en marcha).</summary>
+    private static bool LiveConfigEqual(
+        HotspotSettings a, HotspotSettings b) =>
+        string.Equals(a.Ssid, b.Ssid, StringComparison.Ordinal)
+        && string.Equals(a.Password, b.Password, StringComparison.Ordinal)
+        && string.Equals(
+            a.UpstreamConnectionName ?? "", b.UpstreamConnectionName ?? "",
+            StringComparison.OrdinalIgnoreCase)
+        && OwnNetworkSettingsEqual(a, b);
 
     private HotspotSettings SaveSettings(HotspotSettings incoming)
     {

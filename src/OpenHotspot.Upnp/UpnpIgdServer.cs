@@ -40,9 +40,16 @@ public sealed class UpnpIgdServer : IDisposable
 
     private readonly UpnpIgdProtocol _protocol;
     private readonly object _gate = new();
+    // Serializa Start/Stop enteros (no solo el flag): un arranque no
+    // puede intercalarse con la limpieza de una parada en curso.
+    private readonly object _lifecycleGate = new();
     // Tope de clientes HTTP simultáneos: sin él, una ráfaga de
     // conexiones (o clientes que no envían) agota hilos/sockets.
     private readonly SemaphoreSlim _httpSlots = new(32, 32);
+    // Handlers HTTP en vuelo, para esperarlos al parar (A-09). Se
+    // registran bajo _gate solo si el servidor sigue en marcha, asi
+    // la foto que toma Stop() los incluye todos.
+    private readonly HashSet<Task> _httpHandlers = new();
     private CancellationTokenSource? _cts;
     private Socket? _ssdpSocket;
     private TcpListener? _httpListener;
@@ -70,6 +77,7 @@ public sealed class UpnpIgdServer : IDisposable
     /// </summary>
     public void Start()
     {
+        lock (_lifecycleGate)
         lock (_gate)
         {
             if (_running)
@@ -108,6 +116,10 @@ public sealed class UpnpIgdServer : IDisposable
                 _ssdpSocket = ssdp;
                 _httpListener = http;
                 _running = true;
+                // Reanudar el protocolo solo con los sockets ya
+                // enlazados: si el bind falla, un servidor parado
+                // sigue parado y no acepta SOAP sin transporte.
+                _protocol.MarkRunning();
             }
             catch
             {
@@ -129,55 +141,91 @@ public sealed class UpnpIgdServer : IDisposable
     }
 
     /// <summary>
-    /// Retira el anuncio (byebye), cierra sockets y borra los mapeos
-    /// explicitos del motor NAT. Idempotente y nunca lanza.
+    /// Retira el anuncio (byebye), cierra sockets, espera/cancela los
+    /// handlers HTTP en vuelo y borra los mapeos explicitos del motor
+    /// NAT bajo el lock del protocolo. Al retornar no queda ningun
+    /// mapeo explicito ni se acepta SOAP nuevo: un AddPortMapping en
+    /// vuelo o se creo antes del apagado (y se borra aqui) o se
+    /// rechaza despues (auditoria A-09). Idempotente y nunca lanza.
     /// </summary>
     public void Stop()
     {
-        CancellationTokenSource? cts;
-        Socket? ssdp;
-        TcpListener? http;
-        lock (_gate)
+        lock (_lifecycleGate)
         {
-            if (!_running)
-                return;
-            _running = false;
-            cts = _cts;
-            ssdp = _ssdpSocket;
-            http = _httpListener;
-            _cts = null;
-            _ssdpSocket = null;
-            _httpListener = null;
-        }
+            CancellationTokenSource? cts;
+            Socket? ssdp;
+            TcpListener? http;
+            Task[] handlers;
+            lock (_gate)
+            {
+                if (!_running)
+                    return;
+                _running = false;
+                cts = _cts;
+                ssdp = _ssdpSocket;
+                http = _httpListener;
+                handlers = _httpHandlers.ToArray();
+                _cts = null;
+                _ssdpSocket = null;
+                _httpListener = null;
+            }
 
-        // Byebye antes de cerrar (best-effort, con el socket aun vivo).
-        if (ssdp is not null)
-        {
-            try { SendNotify(ssdp, alive: false); }
-            catch { /* el cliente expirara el anuncio solo */ }
-        }
-        try { cts?.Cancel(); } catch { /* best-effort */ }
-        try { http?.Stop(); } catch { /* best-effort */ }
-        try { ssdp?.Dispose(); } catch { /* best-effort */ }
-        cts?.Dispose();
+            // Byebye antes de cerrar (best-effort, con el socket aun
+            // vivo). Un Add que entre mientras tanto lo borra el
+            // apagado atomico de abajo; no sobrevive a Stop().
+            if (ssdp is not null)
+            {
+                try { SendNotify(ssdp, alive: false); }
+                catch { /* el cliente expirara el anuncio solo */ }
+            }
+            try { cts?.Cancel(); } catch { /* best-effort */ }
+            try { http?.Stop(); } catch { /* best-effort */ }
+            try { ssdp?.Dispose(); } catch { /* best-effort */ }
 
-        // Limpieza de mapeos: sin UPnP no deben quedar puertos abiertos.
-        int removed = 0;
-        foreach (NatExplicitMapping mapping
-                 in _protocol.Options.Nat.ListExplicitMappings())
-        {
-            if (_protocol.Options.Nat.DeleteExplicitMapping(
-                    mapping.Protocol, mapping.ExternalPort))
-                removed++;
+            // Esperar a los handlers en vuelo con deadline: la
+            // cancelacion corta sus lecturas/escrituras, asi que lo
+            // normal es que drenen en milisegundos. Si alguno se
+            // queda colgado (p. ej. un callback de log), no se bloquea
+            // la parada del hotspot: el apagado atomico del protocolo
+            // garantiza igualmente que su SOAP se rechaza y que
+            // ningun mapeo sobrevive.
+            bool drained = true;
+            if (handlers.Length > 0)
+            {
+                try
+                {
+                    drained = Task.WhenAll(handlers)
+                        .Wait(TimeSpan.FromSeconds(3));
+                }
+                catch (AggregateException)
+                {
+                    // Los handlers ya registran sus errores; aqui solo
+                    // importa que hayan terminado.
+                    drained = true;
+                }
+            }
+            if (drained)
+                cts?.Dispose();
+            else
+                _protocol.Options.LogWarn?.Invoke(
+                    "UPnP: handlers HTTP sin drenar al parar; se sigue " +
+                    "con el apagado (su SOAP quedara rechazado).");
+
+            // Apagado y limpieza de mapeos bajo el lock del protocolo:
+            // sin UPnP no deben quedar puertos abiertos ni el rango de
+            // consumo ensanchado.
+            int removed = _protocol.StopAndRemoveExplicitMappings();
+            if (removed > 0)
+                _protocol.Options.LogInfo?.Invoke(
+                    $"UPnP: {removed} mapeo(s) explicito(s) retirados al parar.");
+            // Avisar como en Add/Delete: quien integra restaura el
+            // rango de consumo del driver al instante en vez de
+            // esperar al refresco periodico (interruptor ohctl upnp
+            // off en caliente). Tras el apagado atomico ningun Add
+            // puede colarse entre el borrado y este aviso.
+            _protocol.RaiseMappingsChanged();
+            _protocol.Options.LogInfo?.Invoke("UPnP IGD detenido.");
         }
-        if (removed > 0)
-            _protocol.Options.LogInfo?.Invoke(
-                $"UPnP: {removed} mapeo(s) explicito(s) retirados al parar.");
-        // Avisar como en Add/Delete: quien integra restaura el rango
-        // de consumo del driver al instante en vez de esperar al
-        // refresco periodico (interruptor ohctl upnp off en caliente).
-        _protocol.RaiseMappingsChanged();
-        _protocol.Options.LogInfo?.Invoke("UPnP IGD detenido.");
     }
 
     public UpnpIgdStatus GetStatus()
@@ -284,17 +332,25 @@ public sealed class UpnpIgdServer : IDisposable
 
     private void TrySendNotify(bool alive)
     {
-        Socket? socket;
-        lock (_gate) socket = _ssdpSocket;
-        if (socket is null)
-            return;
-        try { SendNotify(socket, alive); }
-        catch (Exception ex) when (ex is SocketException
-                                   or ObjectDisposedException)
+        Exception? error = null;
+        lock (_gate)
         {
-            _protocol.Options.LogWarn?.Invoke(
-                $"UPnP SSDP: no se pudo anunciar ({ex.Message}).");
+            // Bajo _gate tambien el envio: o el alive sale entero
+            // antes de que Stop() marque parado y mande el byebye, o
+            // no sale. Sin esto un alive capturado antes de parar
+            // podia anunciarse despues del byebye.
+            if (!_running || _ssdpSocket is null)
+                return;
+            try { SendNotify(_ssdpSocket, alive); }
+            catch (Exception ex) when (ex is SocketException
+                                       or ObjectDisposedException)
+            {
+                error = ex;
+            }
         }
+        if (error is not null)
+            _protocol.Options.LogWarn?.Invoke(
+                $"UPnP SSDP: no se pudo anunciar ({error.Message}).");
     }
 
     private void SendNotify(Socket socket, bool alive)
@@ -334,18 +390,40 @@ public sealed class UpnpIgdServer : IDisposable
                 client.Dispose();
                 continue;
             }
-            _ = Task.Run(async () =>
+            Task handler;
+            lock (_gate)
             {
-                try
-                {
-                    await HandleHttpClientAsync(client, token)
-                        .ConfigureAwait(false);
-                }
-                finally
+                if (!_running || token.IsCancellationRequested)
                 {
                     _httpSlots.Release();
+                    client.Dispose();
+                    continue;
                 }
-            }, CancellationToken.None);
+                // Registrar bajo _gate: Stop() marca parado bajo el
+                // mismo lock y fotografia los handlers, asi ninguno
+                // aceptado antes de parar queda fuera de la espera.
+                handler = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await HandleHttpClientAsync(client, token)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _httpSlots.Release();
+                    }
+                }, CancellationToken.None);
+                _httpHandlers.Add(handler);
+            }
+            _ = handler.ContinueWith(
+                completed =>
+                {
+                    lock (_gate) _httpHandlers.Remove(completed);
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -371,6 +449,11 @@ public sealed class UpnpIgdServer : IDisposable
                     await ReadHttpRequestAsync(stream, timeout.Token)
                         .ConfigureAwait(false);
                 if (method.Length == 0)
+                    return;
+                // Parada en curso: no despachar peticiones nuevas. La
+                // que ya estuviera despachando la decide el lock del
+                // protocolo (se crea y se borra, o se rechaza).
+                if (token.IsCancellationRequested)
                     return;
 
                 (int status, string contentType, string responseBody) =

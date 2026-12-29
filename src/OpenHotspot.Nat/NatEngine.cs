@@ -343,7 +343,8 @@ public sealed class NatEngine
             return NatExplicitMappingResult.Invalid;
         uint internalIp = ToUInt(internalAddress);
         if (_checkInternalSource
-            && (internalIp & _internalMask) != _internalNetwork)
+            && ((internalIp & _internalMask) != _internalNetwork
+                || IsNetworkOrBroadcast(internalIp)))
             return NatExplicitMappingResult.Invalid;
 
         lock (_gate)
@@ -477,7 +478,14 @@ public sealed class NatEngine
         {
             var now = _clock();
             if (!TryParse(packet, out var p, out var drop)) return DropLocked(drop);
-            if (_checkInternalSource && (p.SrcIp & _internalMask) != _internalNetwork)
+            // La IP de red y la de broadcast estan "en" la red interna
+            // pero no son de ningun cliente: sin excluirlas se les
+            // creaba mapeo y cuota como a un cliente mas (A-08). El
+            // router ya exige un origen legitimo; esto es la segunda
+            // barrera para quien llame al motor directamente.
+            if (_checkInternalSource
+                && ((p.SrcIp & _internalMask) != _internalNetwork
+                    || IsNetworkOrBroadcast(p.SrcIp)))
                 return DropLocked(NatDropReason.SourceNotInternal);
             if (p.Ttl <= 1) return DropLocked(NatDropReason.TtlExpired);
 
@@ -552,6 +560,16 @@ public sealed class NatEngine
     }
 
     // ---- internos ----
+
+    /// <summary>
+    /// True si la IP es la de red o la de broadcast de la red interna.
+    /// En /31 y /32 esas direcciones son de host (o la unica), asi
+    /// que no se excluyen.
+    /// </summary>
+    private bool IsNetworkOrBroadcast(uint ip) =>
+        ~_internalMask > 1
+        && (ip == _internalNetwork
+            || ip == (_internalNetwork | ~_internalMask));
 
     private NatResult DropLocked(NatDropReason reason)
     {

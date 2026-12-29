@@ -563,3 +563,93 @@ Verificacion: solucion Release 0 errores, 0 avisos; tests NAT 104,
 DHCP/DNS/etc 85 (8 nuevos), UPnP 56. Driver e INF intactos.
 Pendiente: reinstalar servicio en el PC de Leo y confirmar
 start/status/clients como administrador y sin administrador.
+
+### Fase 3 de la auditoria externa: fiabilidad del servicio y del motor (2026-12-28, noche)
+
+Corregidos A-08 a A-16, M-09 y M-10 de la auditoria completa
+externa, verificados vigentes contra el codigo antes de tocarlos.
+Driver e INF intactos.
+
+- **A-08 corregido**: el router NAT exige cliente legitimo
+  (MAC unicast, IP de cliente) para cualquier salida/hairpin;
+  MAC multicast/broadcast/cero, IP de red/broadcast, gateway
+  suplantada y origen ajeno se descartan contados antes de
+  TranslateOutbound, sin aprender MAC ni crear mapeo. El motor
+  NAT tambien excluye red/broadcast en TranslateOutbound y en
+  mapeos explicitos (guarda /31 y /32). DHCP/DNS a la gateway,
+  cliente-a-cliente, mDNS/SSDP y ARP siguen locales. +25 checks.
+- **A-09 corregido**: el apagado UPnP marca parado y borra los
+  mapeos explicitos bajo el mismo lock que despacha SOAP; un
+  AddPortMapping en vuelo o entra antes (y se borra) o se
+  rechaza tras parar. Stop espera handlers HTTP en vuelo con
+  deadline de 3 s y restaura el rango de consumo al instante.
+  Test de carrera Add vs Stop (8 hilos, 5 vueltas). +9 checks.
+- **A-10 corregido**: nuevo ProcessRunner unico: lecturas async
+  concurrentes stdout/stderr, WaitForExitAsync con timeout,
+  muerte del arbol y espera de las tareas de lectura con limite
+  duro. sc.exe (run 30 s, query 10 s) y PowerShell pasan por el;
+  ningun proceso hijo puede bloquear el gate sin timeout real.
+- **A-11 corregido**: motor IAsyncDisposable/StopAndDisposeAsync
+  single-flight; dispose cancela el arranque en vuelo antes de
+  esperar el gate y este aborta en su checkpoint revirtiendo.
+  Watchers/poller se esperan y sus CTS se disponen al terminar.
+  Dispose sincrono acotado a 15 s.
+- **A-12 corregido**: la reconciliacion huerfana no deshace si
+  el PID sigue vivo y es Open Hotspot (imagen y arranque
+  anterior al estado; PID reutilizado no protege). Estado
+  saneado (nulls, listas, CIDR, gateway, backend, PID);
+  corrupto/no autenticado/oversize/reparse va a cuarentena
+  .bak-<fecha> sin procesarse. Mutex de propietario unico
+  Global\OpenHotspot.OwnNetworkOwner. Formato DPAPI de la
+  fase 2 respetado.
+- **A-13 corregido**: SaveState aborta lanzando si no puede
+  persistir; persistencia atomica tras cada paso. El motor
+  guarda estado minimo (SavePendingSharedAccessStopState)
+  ANTES de parar SharedAccess y aborta sin pararlo si no puede;
+  ese estado queda como estado de sesion para que el rollback
+  lo deshaga si el arranque muere antes de SetupAsync. Hijos
+  PowerShell/sc.exe en Job Object kill-on-close
+  (CreateJobObjectW con EntryPoint exacto): si el servicio
+  muere, el arbol hijo muere con el.
+- **A-14 corregido**: single-flight guardar+arrancar en el
+  servicio (start/stop/saveSettings/reserve/setUpnp y
+  autoarranque serializados). Start con el hotspot activo y
+  configuracion distinta devuelve error HotspotActive sin
+  persistir overrides; si coincide, devuelve la aplicada. El
+  motor repite la comprobacion contra su configuracion real.
+  El stop IPC propaga cancelacion.
+- **A-15 corregido**: aborto del AP latcheado; en Arrancando
+  cancela el arranque con rollback y error WifiApAborted; en
+  Activo, parada observada con try/catch. Stop single-flight;
+  un start durante la parada espera y arranca sobre estado
+  consistente.
+- **A-16 corregido**: checkpoint SCM cada 10 s durante la
+  parada con wait-hint 30 s; presupuesto global 120 s en el
+  runner y 110 s internos (IPC, autoarranque cancelado, motor
+  con token). STOPPED solo al terminar o agotar presupuesto
+  (exit code 1 y log si se agoto).
+- **M-09 corregido**: parada IPC single-flight con deadline;
+  no se registran handlers tras la foto, se cancelan y se
+  esperan, se cierran pipes si no drenan y el CTS solo se
+  dispone cuando accept loop y handlers terminaron.
+- **M-10 corregido**: token efectivo (peticion+vida+aborto)
+  propagado a preflights, FindDownstream con Task.Delay
+  cancelable, LWF, puertos propios, DNS/DHCP, NAT propio y
+  checkpoints antes de cada paso irreversible. La espera del
+  gate en la parada tiene deadline de 90 s con aviso.
+  EnablePair/SetupAsync no aceptan token (firmas en
+  IcsManager/WinNatManager): checkpoints antes/despues y
+  rollback si la cancelacion llego durante.
+
+Comportamiento visible: start con otra configuracion estando
+activo ahora es error (antes exito silencioso con settings
+discrepantes); start durante una parada espera; aborto del AP
+arrancando cancela con error accionable; parada del servicio
+acotada a ~110-120 s con checkpoints.
+
+Verificacion: solucion Release 0 errores, 0 avisos; tests
+NAT 129 (104+25), DHCP/DNS/etc 85, UPnP 65 (56+9 en esta VM;
+tramo loopback saltado por politica de red). Job Object,
+mutex Global, DPAPI y la concurrencia COM/WinRT quedan
+pendientes de la prueba en el PC de Leo. T014 sigue abierta.
+Fase 4 pendiente.

@@ -839,35 +839,34 @@ internal static class SharedAccessService
     {
         try
         {
-            string scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
+            // A-10: ProcessRunner lee stdout/stderr concurrentemente y
+            // el timeout de 30 s es efectivo (antes ReadToEnd() antes
+            // de WaitForExit bloqueaba para siempre si sc.exe se
+            // colgaba, con el _gate del motor tomado). Al vencer mata
+            // el arbol, espera la salida y las tareas de lectura; el
+            // hijo va en Job Object kill-on-close.
+            ProcessRunResult result = ProcessRunner.Run(
+                new ProcessStartInfo
                 {
-                    FileName = scPath,
+                    FileName = Path.Combine(
+                        Environment.SystemDirectory, "sc.exe"),
                     Arguments = $"{verb} {service}",
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
                 },
-            };
-
-            process.Start();
-            string output = process.StandardOutput.ReadToEnd();
-            string error = process.StandardError.ReadToEnd();
-            if (!process.WaitForExit(30_000))
+                TimeSpan.FromSeconds(30),
+                warn: message => log.Warn(message));
+            if (result.TimedOut)
             {
-                log.Warn($"sc.exe {verb} {service} no terminó en 30 s.");
-                try { process.Kill(); } catch { /* best-effort */ }
+                log.Warn(
+                    $"sc.exe {verb} {service} no terminó en 30 s; se ha " +
+                    "matado su árbol de procesos.");
                 return;
             }
 
             // sc stop devuelve 1062 si el servicio ya estaba parado: no es
             // un problema para nuestro reinicio, solo se registra.
             log.Info(
-                $"sc.exe {verb} {service} -> código {process.ExitCode}. " +
-                $"{output.Trim()} {error.Trim()}".Trim());
+                $"sc.exe {verb} {service} -> código {result.ExitCode}. " +
+                $"{result.Stdout.Trim()} {result.Stderr.Trim()}".Trim());
         }
         catch (Exception ex)
         {
@@ -878,38 +877,52 @@ internal static class SharedAccessService
     private static bool WaitForState(HotspotLogger log, string state, TimeSpan timeout)
     {
         DateTime deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline)
+        while (true)
         {
-            if (QueryState(log) == state)
+            TimeSpan remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                return false;
+            // Cada consulta acotada al tiempo que queda: una sola
+            // QueryState colgada no puede estirar la espera total mas
+            // alla del timeout pedido (+ gracia de muerte del helper).
+            if (QueryState(log, remaining) == state)
                 return true;
-            Thread.Sleep(500);
+            remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                return false;
+            Thread.Sleep(
+                remaining < TimeSpan.FromMilliseconds(500)
+                    ? remaining
+                    : TimeSpan.FromMilliseconds(500));
         }
-        return QueryState(log) == state;
     }
 
-    private static string? QueryState(HotspotLogger log)
+    private static string? QueryState(HotspotLogger log) =>
+        QueryState(log, TimeSpan.FromSeconds(10));
+
+    private static string? QueryState(HotspotLogger log, TimeSpan timeout)
     {
         try
         {
-            string scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
+            // A-10: timeout efectivo y muerte del arbol al vencer
+            // (antes, en timeout ni se mataba el proceso).
+            ProcessRunResult result = ProcessRunner.Run(
+                new ProcessStartInfo
                 {
-                    FileName = scPath,
+                    FileName = Path.Combine(
+                        Environment.SystemDirectory, "sc.exe"),
                     Arguments = $"query {ServiceName}",
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
                 },
-            };
-
-            process.Start();
-            string output = process.StandardOutput.ReadToEnd();
-            process.StandardError.ReadToEnd();
-            if (!process.WaitForExit(10_000))
+                timeout,
+                warn: message => log.Warn(message));
+            if (result.TimedOut)
+            {
+                log.Warn(
+                    $"sc.exe query {ServiceName} no terminó en " +
+                    $"{timeout.TotalSeconds:0} s; se ha matado su árbol.");
                 return null;
+            }
+            string output = result.Stdout;
 
             // La salida trae una línea tipo "STATE : 4 RUNNING".
             foreach (string line in output.Split('\n'))
