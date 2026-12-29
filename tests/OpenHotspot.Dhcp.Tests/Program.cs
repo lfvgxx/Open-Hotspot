@@ -858,6 +858,82 @@ const string Other = "AA:BB:CC:DD:EE:FF";
     }
 }
 
+// Regresion fase 2 (2026-12-28): CreateNamedPipe y CreateFile se
+// declararon con CharSet.Unicode + ExactSpelling=true y sin
+// EntryPoint, asi que el runtime buscaba el nombre sin sufijo y
+// lanzaba EntryPointNotFoundException en Windows (servicio RUNNING,
+// IPC muerto). Sin Windows real no se puede cargar kernel32, pero si
+// escanear las fuentes: todo DllImport Unicode+ExactSpelling debe
+// fijar EntryPoint acabado en W, y las APIs conocidas con sufijo W
+// deben declarar EntryPoint = nombre + "W" siempre.
+{
+    string? repoRoot = null;
+    foreach (string start in new[]
+        { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+    {
+        var dir = new DirectoryInfo(start);
+        while (dir is not null && repoRoot is null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "OpenHotspot.sln")))
+                repoRoot = dir.FullName;
+            dir = dir.Parent;
+        }
+    }
+    Check(repoRoot is not null,
+        "P/Invoke: se localiza la raiz del repo para escanear fuentes");
+    if (repoRoot is not null)
+    {
+        var needsW = new HashSet<string>
+        {
+            "CreateNamedPipe", "CreateFile", "GetFinalPathNameByHandle",
+            "ConvertSidToStringSid", "OpenSCManager", "OpenService",
+            "QueryServiceConfig", "StartServiceCtrlDispatcher",
+            "RegisterServiceCtrlHandlerEx",
+        };
+        var offenders = new List<string>();
+        int scanned = 0;
+        var pattern = new System.Text.RegularExpressions.Regex(
+            @"\[DllImport\((?<attrs>.*?)\)\]\s*(?:\[[^\]]*\]\s*)?" +
+            @"(?:private|internal|public|protected)\s+static\s+extern\s+" +
+            @"[\w<>\.\[\]]+\s+(?<name>\w+)\s*\(",
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+        foreach (string file in Directory.EnumerateFiles(
+            Path.Combine(repoRoot, "src"), "*.cs",
+            SearchOption.AllDirectories))
+        {
+            if (file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}")
+                || file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
+                continue;
+            foreach (System.Text.RegularExpressions.Match m in
+                pattern.Matches(File.ReadAllText(file)))
+            {
+                scanned++;
+                string attrs = m.Groups["attrs"].Value;
+                string name = m.Groups["name"].Value;
+                var entry = System.Text.RegularExpressions.Regex.Match(
+                    attrs, @"EntryPoint\s*=\s*""(?<ep>[^""]+)""");
+                string? entryPoint = entry.Success
+                    ? entry.Groups["ep"].Value : null;
+                bool unicode = attrs.Contains("CharSet = CharSet.Unicode");
+                bool exact = attrs.Contains("ExactSpelling = true");
+                if (needsW.Contains(name) && entryPoint != name + "W")
+                    offenders.Add(
+                        $"{Path.GetFileName(file)}:{name} sin EntryPoint {name}W");
+                else if (unicode && exact
+                    && (entryPoint is null || !entryPoint.EndsWith('W')))
+                    offenders.Add(
+                        $"{Path.GetFileName(file)}:{name} Unicode+ExactSpelling sin EntryPoint W");
+            }
+        }
+        Check(scanned >= 30,
+            $"P/Invoke: escaneo de fuentes encuentra {scanned} DllImport");
+        Check(offenders.Count == 0,
+            "P/Invoke: ningun Unicode+ExactSpelling sin EntryPoint W"
+            + (offenders.Count > 0
+                ? " -> " + string.Join("; ", offenders) : ""));
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

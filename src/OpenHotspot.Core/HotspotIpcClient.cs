@@ -598,7 +598,9 @@ public sealed class HotspotIpcClient
         IntPtr tokenHandle, int tokenInformationClass, IntPtr tokenInformation,
         int tokenInformationLength, out int returnLength);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "ConvertSidToStringSidW",
+        SetLastError = true, CharSet = CharSet.Unicode,
+        ExactSpelling = true)]
     private static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr stringSid);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]

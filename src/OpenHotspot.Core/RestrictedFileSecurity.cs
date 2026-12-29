@@ -453,7 +453,12 @@ internal static class RestrictedFileSecurity
         public bool InheritHandle;
     }
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode,
+    // OJO: el export real es CreateFileW; sin EntryPoint y con
+    // ExactSpelling=true se buscaria "CreateFile" y lanzaria
+    // EntryPointNotFoundException (mismo bug que CreateNamedPipe,
+    // regresion fase 2, 2026-12-28).
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW",
+        SetLastError = true, CharSet = CharSet.Unicode,
         ExactSpelling = true)]
     private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
         string fileName, uint desiredAccess, uint shareMode,

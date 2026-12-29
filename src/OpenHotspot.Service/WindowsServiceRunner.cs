@@ -199,10 +199,10 @@ internal static class WindowsServiceRunner
         public uint WaitHint;
     }
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "StartServiceCtrlDispatcherW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool StartServiceCtrlDispatcher(IntPtr serviceTable);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "RegisterServiceCtrlHandlerExW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr RegisterServiceCtrlHandlerEx(
         string serviceName, ServiceControlHandlerEx handler, IntPtr context);
 

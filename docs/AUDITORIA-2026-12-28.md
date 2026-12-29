@@ -466,3 +466,56 @@ fail-closed), UPnP 56. Sin pwsh en la VM: sintaxis PowerShell revisada
 a mano, pendiente de la prueba en el PC de Leo (reinstalar servicio
 desde ProgramFiles, app/ohctl sin administrador como propietario,
 telefono navegando). T014 sigue abierta. Fases 3-4 pendientes.
+
+### Regresion de la fase 2 y correccion (2026-12-28, noche)
+
+Al probar la fase 2 en el PC de Leo el servicio arranco RUNNING
+desde ProgramFiles pero el IPC quedo muerto: el log repetia cada
+~0,5 s `EntryPointNotFoundException: Unable to find an entry point
+named 'CreateNamedPipe' in DLL 'kernel32.dll'`. Causa: el P/Invoke
+nuevo de M-03 declaraba `CreateNamedPipe` con `CharSet.Unicode` +
+`ExactSpelling=true` y sin `EntryPoint`; con ExactSpelling el
+runtime NO anade el sufijo W y busca el nombre a secas, que no es
+un export real (es `CreateNamedPipeW`). Mismo patron que el bug
+`timeBeginPeriod` del mismo dia. Corregido con
+`EntryPoint="CreateNamedPipeW"`.
+
+Revision de todos los P/Invoke de la fase 2 y del resto de `src/`:
+- Mismo bug latente en `RestrictedFileSecurity.CreateFile`
+  (Unicode+ExactSpelling sin EntryPoint; export real `CreateFileW`):
+  corregido igual. Habria fallado al escribir el primer archivo
+  restringido.
+- `DnsBlocklist.GetFinalPathNameByHandle` y
+  `HotspotIpcClient.ConvertSidToStringSid` dependian del sufijo W
+  automatico (sin ExactSpelling, correctos); ahora fijan
+  `EntryPoint="...W"` + ExactSpelling.
+- Igualados a EntryPoint W explicito los antiguos que dependian del
+  sufijo automatico: `OpenSCManager`, `OpenService`,
+  `QueryServiceConfig`, `StartServiceCtrlDispatcher`,
+  `RegisterServiceCtrlHandlerEx` y `CreateFile` en
+  FilterDriverClient/FilterDevice (comportamiento identico).
+- Verificados correctos sin sufijo (exports reales): 
+  `GetTokenInformation`, `GetNamedPipeClientProcessId`,
+  `GetNamedPipeServerProcessId`, `OpenProcess`, `OpenProcessToken`,
+  `LocalFree`, `CloseHandle`, `QueryServiceStatusEx`,
+  `CloseServiceHandle`, `SetServiceStatus`, `DeviceIoControl`,
+  `SendARP`, `GetIpNetTable2`, `FreeMibTable`, `CryptProtectData`,
+  `CryptUnprotectData`, `DwmSetWindowAttribute`, `WSASendMsg`,
+  `timeBeginPeriod`/`timeEndPeriod`. OwnerSidStore, SecurityPolicy
+  y WinNatManager no declaran P/Invoke.
+- El bucle de aceptacion IPC ya no inunda el log: primer fallo
+  completo, resumen como maximo uno por minuto con la cuenta de
+  fallos seguidos, y backoff creciente (500 ms duplicando; tope
+  2 s para IOException transitorio, 30 s para el resto). El
+  contador se reinicia al aceptar una conexion.
+- Test nuevo en OpenHotspot.Dhcp.Tests: escanea las fuentes de
+  `src/` y exige que todo DllImport Unicode+ExactSpelling fije
+  EntryPoint acabado en W y que las APIs conocidas con sufijo W
+  declaren `EntryPoint = nombre + "W"`. Habria cazado esta
+  regresion sin Windows real. No prueba que el export exista en la
+  DLL; eso solo lo confirma el PC de Leo.
+
+Verificacion: solucion Release 0 errores, 0 avisos; tests NAT 104,
+DHCP/DNS/etc 77 (3 nuevos del escaneo P/Invoke), UPnP 56. Driver e
+INF intactos. Pendiente: reinstalar servicio en el PC de Leo y
+confirmar IPC (start/status/clients y app/ohctl sin administrador).

@@ -246,7 +246,7 @@ internal sealed class FilterDevice : IDisposable
 
     public void Dispose() => _handle.Dispose();
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFile(
         string fileName,
         uint desiredAccess,

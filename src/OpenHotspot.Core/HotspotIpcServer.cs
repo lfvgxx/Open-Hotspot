@@ -68,6 +68,10 @@ public sealed class HotspotIpcServer : IDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte>
         _connections = new();
     private long _lastAcceptWarnTicks;
+    // Fallos seguidos creando/aceptando instancias del pipe, para
+    // backoff creciente y log sin spam (regresion fase 2: el mismo
+    // EntryPointNotFoundException cada 0,5 s inundaba el log).
+    private int _acceptFailures;
     private bool _disposed;
     private bool _firstInstanceCreated;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int>
@@ -166,6 +170,7 @@ public sealed class HotspotIpcServer : IDisposable
                 pipe = CreatePipeInstance();
                 await pipe.WaitForConnectionAsync(cancellationToken)
                     .ConfigureAwait(false);
+                _acceptFailures = 0;
 
                 NamedPipeServerStream connected = pipe;
                 pipe = null;
@@ -182,29 +187,43 @@ public sealed class HotspotIpcServer : IDisposable
                 pipe?.Dispose();
                 break;
             }
-            catch (IOException ex)
+            catch (Exception ex)
             {
-                // Todas las instancias ocupadas u otro proceso tiene el
-                // nombre: esperar un poco y reintentar, sin matar el servicio.
+                // Todas las instancias ocupadas, otro proceso tiene el
+                // nombre o un fallo permanente (p. ej. P/Invoke mal
+                // declarado): reintentar sin matar el servicio, pero
+                // con backoff creciente y sin inundar el log con el
+                // mismo error cada 0,5 s. El primer fallo se registra
+                // completo; los siguientes, un resumen por minuto.
                 pipe?.Dispose();
+                _acceptFailures++;
                 long nowTicks = DateTimeOffset.UtcNow.Ticks;
                 long last = Interlocked.Read(ref _lastAcceptWarnTicks);
-                if (nowTicks - last > TimeSpan.FromMinutes(1).Ticks
+                if (_acceptFailures == 1)
+                {
+                    Interlocked.Exchange(ref _lastAcceptWarnTicks, nowTicks);
+                    _log.Error(
+                        "IPC: fallo aceptando conexiones; el canal de " +
+                        "control no responde hasta que se resuelva. Se " +
+                        "reintenta con espera creciente.", ex);
+                }
+                else if (nowTicks - last > TimeSpan.FromMinutes(1).Ticks
                     && Interlocked.CompareExchange(
                         ref _lastAcceptWarnTicks, nowTicks, last) == last)
                 {
                     _log.Warn(
-                        $"IPC: no se pudo crear instancia del pipe: {ex.Message} " +
-                        "(aviso limitado a uno por minuto).");
+                        $"IPC: sigue sin poder aceptar conexiones " +
+                        $"({_acceptFailures} fallos seguidos, ultimo: " +
+                        $"{ex.GetType().Name}: {ex.Message}). Resumen " +
+                        "limitado a uno por minuto.");
                 }
-                try { await Task.Delay(500, cancellationToken).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
-            }
-            catch (Exception ex)
-            {
-                pipe?.Dispose();
-                _log.Error("IPC: fallo inesperado aceptando conexiones.", ex);
-                try { await Task.Delay(500, cancellationToken).ConfigureAwait(false); }
+                // IOException (instancias ocupadas/nombre en uso) suele
+                // ser transitorio: tope corto. El resto puede ser
+                // permanente: tope de 30 s para no quemar CPU ni log.
+                int capMs = ex is IOException ? 2_000 : 30_000;
+                int delayMs = (int)Math.Min(
+                    capMs, 500d * Math.Pow(2, Math.Min(_acceptFailures - 1, 6)));
+                try { await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
         }
@@ -305,7 +324,13 @@ public sealed class HotspotIpcServer : IDisposable
         public bool InheritHandle;
     }
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode,
+    // OJO: el export real es CreateNamedPipeW. Con ExactSpelling=true
+    // y sin EntryPoint, el runtime busca "CreateNamedPipe" a secas y
+    // lanza EntryPointNotFoundException (regresion fase 2, 2026-12-28:
+    // servicio RUNNING pero IPC muerto). Mismo patron que
+    // timeBeginPeriod. EntryPoint + ExactSpelling fijan el nombre real.
+    [DllImport("kernel32.dll", EntryPoint = "CreateNamedPipeW",
+        SetLastError = true, CharSet = CharSet.Unicode,
         ExactSpelling = true)]
     private static extern Microsoft.Win32.SafeHandles.SafePipeHandle CreateNamedPipe(
         string name, uint openMode, uint pipeMode, uint maxInstances,

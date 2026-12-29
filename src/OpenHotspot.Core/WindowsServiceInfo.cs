@@ -165,11 +165,11 @@ public static class WindowsServiceInfo
         public uint ServiceFlags;
     }
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "OpenSCManagerW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr OpenSCManager(
         string? machineName, string? databaseName, uint desiredAccess);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "OpenServiceW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr OpenService(
         IntPtr scManager, string serviceName, uint desiredAccess);
 
@@ -178,7 +178,7 @@ public static class WindowsServiceInfo
         IntPtr service, int infoLevel, ref ServiceStatusProcess buffer,
         int bufferSize, out int bytesNeeded);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", EntryPoint = "QueryServiceConfigW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool QueryServiceConfig(
         IntPtr service, IntPtr buffer, int bufferSize, out int bytesNeeded);
 

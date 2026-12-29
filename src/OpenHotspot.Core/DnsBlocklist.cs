@@ -321,7 +321,9 @@ public sealed class DnsBlocklist
         return true;
     }
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW",
+        SetLastError = true, CharSet = CharSet.Unicode,
+        ExactSpelling = true)]
     private static extern uint GetFinalPathNameByHandle(
         IntPtr file, StringBuilder filePath, uint filePathLength, uint flags);
 
