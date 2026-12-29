@@ -652,4 +652,116 @@ NAT 129 (104+25), DHCP/DNS/etc 85, UPnP 65 (56+9 en esta VM;
 tramo loopback saltado por politica de red). Job Object,
 mutex Global, DPAPI y la concurrencia COM/WinRT quedan
 pendientes de la prueba en el PC de Leo. T014 sigue abierta.
-Fase 4 pendiente.
+Fase 4: ver seccion final.
+
+## Fase 4 de la auditoria externa: medios/bajos, CI y versionado (2026-12-28, noche)
+
+Ultima fase del informe externo. Fases 1-3 validadas en el PC
+de Leo (driver 0.5, seguridad IPC/ACL, fiabilidad; internet
+confirmado tras parada/rearranque). Driver e INF intactos en
+esta fase.
+
+- **M-05 corregido**: la tabla IP->MAC solo aprende IPs nuevas
+  desde trafico/ARP; cambiar una MAC conocida exige concesion
+  DHCP autoritativa. Suplantar a cualquier cliente conocido
+  (sembrado o aprendido) se descarta contado sin crear mapeo.
+  Compromiso: IP estatica que cambia de MAC sin DHCP queda
+  rechazada hasta siembra autoritativa o reinicio (fail-closed).
+- **M-06 corregido**: DNS upstream con QDCOUNT=0 solo se acepta
+  para FORMERR/SERVFAIL/REFUSED; NXDOMAIN/NOERROR exigen
+  pregunta coincidente. ID upstream con RandomNumberGenerator.
+- **M-07 corregido**: RefreshConsumeStatus entero bajo
+  _consumeRangeGate; el ensanchado por mapeo 3074 ya no puede
+  quedar re-estrechado por el refresco de contadores.
+- **M-08 corregido**: hairpin ICMP echo reply restaura el
+  identificador original sin crear mapeo espurio.
+- **M-11 corregido**: EnablePair guarda estado ICS completo
+  (habilitado+tipo) y RestorePair lo restaura exacto con
+  verificacion final reenumerando.
+- **M-12 corregido**: historial con cupo 512 y poda (conserva
+  renombrados y recientes), E/S fuera de locks con snapshot y
+  debounce, _lastProbe limpio por sesion, logs con retencion
+  30 dias/50 MiB y rotacion a 16 MiB. La ACL ya estaba (fase 2).
+- **M-15 corregido**: ReadCapture reutiliza buffer persistente
+  con lock; sin 256 KiB de basura LOH por sondeo.
+- **M-16 corregido**: NatActiveGuard retiene el mismo mutex
+  Global del NAT durante todo el comando; si el NAT arranca
+  despues, el servicio aborta limpio; con --force y NAT activo
+  la herramienta ya no apaga la captura del NAT al terminar.
+  Residual: nat-dry-run --force no revalida en su bucle (en modo
+  normal el lease lo cubre entero).
+- **M-17 corregido**: nombres con prioridad personalizado >
+  DHCP > resolvedor > Wi-Fi Direct, coherente sesion/historial.
+- **B-01 corregido**: hostnames DHCP con cupo LRU 512 y purga
+  con la concesion expirada.
+- **B-02 corregido**: oyente pasivo DHCP fail-closed por
+  interfaz, rate limit 120/min, dedupe 1 min, LRU 512.
+- **B-03 corregido**: HTTP UPnP con cuota 4 conexiones por IP y
+  plazo absoluto de cabecera de 5 s, ademas del tope global 32.
+- **B-04 corregido**: AddPortMapping con puerto externo 0
+  revalida el asignado (rango/reservados/HTTP/SSDP) y borra el
+  mapeo si no cumple, rechazo 501 fail-closed.
+- **B-07 corregido**: ohctl start --direct valida antes de
+  guardar y guarda solo tras arrancar bien.
+- **B-08 corregido salvo INF**: Directory.Build.props unico,
+  version 0.5.0 en todo src/tests (Core ya no reporta 1.0.0.0).
+  DriverVer del INF sigue 0.1.0.0: tocarlo invalida el catalogo
+  firmado; solo se actualiza al regenerar el paquete completo
+  en la fase de distribucion. El .sys ya lleva 0.5.0.0.
+- **B-09 corregido**: los artefactos viejos ya no existen en el
+  arbol; .gitignore los pone en cuarentena si reaparecen, sin
+  borrar rollbacks, y driver/packages/README.md documenta la
+  unica ruta vigente. Extra: excepcion para que driver/packages
+  no quede tapado por la regla generica packages/.
+- **B-10 parcial**: nuevo workflow build-test.yml (windows,
+  build Release + 3 suites, artefacto de resultados) y
+  build.ps1 -Test opcional. Acciones quedan en @v4 sin fijar
+  por SHA: no se pudo verificar el SHA real desde este entorno
+  y un SHA inventado seria peor; pendiente documentado en los
+  workflows. Paquetes NuGet del WDK: verificacion estructural
+  (firma .signature.p7s + nuspec id/version) y SHA-256 impreso
+  en log, con tabla de hashes esperados lista para fijar
+  contrastando con nuget.org; hashes no fijados aun.
+- **B-11 corregido**: ClientNameResolver con CTS por intento,
+  token a cada metodo y tarea abandonada observada.
+- **B-12 corregido**: restauracion SharedAccess reintenta y
+  limpia el flag solo al exito; timeout de escritura IPC ya
+  estaba (fase 2, M-03); listener Wi-Fi Direct se cierra en
+  Stop/Cleanup.
+
+### Estado final de la auditoria externa
+
+Corregidos: C-01; A-01 a A-16; M-01 a M-17; B-01 a B-13,
+con las salvedades de B-08 (DriverVer INF), B-10 (SHA de
+acciones y hashes NuGet sin fijar) y el residual M-16
+--force. Las dos regresiones de la fase 2 (CreateNamedPipeW,
+impersonacion del cliente IPC) corregidas y validadas.
+
+Pendientes con motivo:
+
+- **Ligadura DHCP chaddr<->MAC Ethernet**: invasivo; exige que
+  el driver exponga la MAC real de la trama al servicio o
+  validar contra la tabla aprendida por captura, con driver
+  nuevo, firma y prueba con riesgo de pantallazo. Mitigado hoy
+  por limite de clientes nuevos/min, anti-spoofing NAT (A-08,
+  M-05) y siembra DHCP autoritativa. Plan: hacerlo junto al
+  siguiente driver que se firme por otra razon.
+- **Rangos discretos de consumo en el driver**: mismo motivo;
+  hoy un mapeo UPnP bajo ensancha el consumo intermedio
+  (documentado en docs/UPNP.md). Plan: contrato nuevo en el
+  siguiente driver firmado.
+- **Fragmentos IP e ICMP no-echo**: descarte contado por
+  diseno documentado en docs/NAT.md; reensamblado y PTB quedan
+  para una fase de paridad avanzada si se decide.
+- **SHA de acciones CI y hashes NuGet WDK**: fijarlos cuando se
+  puedan contrastar con la fuente oficial; el mecanismo ya
+  esta en los archivos.
+- **T014 sigue abierta**: validacion UPnP/NAT abierto en la
+  laptop de casa por cable, donde el NAT de Open Hotspot sea
+  el unico NAT (la prueba actual es doble NAT por tethering).
+
+Verificacion fase 4: solucion Release 0 errores, 0 avisos
+(EnableWindowsTargeting en la VM Linux); tests NAT 150,
+DHCP/DNS/etc 119, UPnP 72 (tramo loopback B-03 saltado en la
+VM por politica de red; corre en el PC de Leo). Pendiente la
+prueba en el PC de Leo.

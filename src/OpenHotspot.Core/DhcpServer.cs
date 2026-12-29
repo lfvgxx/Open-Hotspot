@@ -340,7 +340,11 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<uint, Offer> _offersByIp = new();
     private readonly Dictionary<uint, DhcpQuarantinedAddress> _quarantineByIp = new();
-    private readonly Dictionary<string, string> _lastHostnameByMac =
+    // B-01: hostname anunciado por MAC, con su ultima vez visto para
+    // poder purgar/LRU. Antes era un diccionario sin cota que
+    // CleanupLocked nunca tocaba: rotar chaddr lo hacia crecer sin fin.
+    private const int MaxTrackedHostnames = 512;
+    private readonly Dictionary<string, TrackedHostname> _lastHostnameByMac =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<DateTimeOffset> _globalPacketTimes = new();
     private readonly Dictionary<string, Queue<DateTimeOffset>> _packetTimesByMac =
@@ -883,6 +887,18 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
 
     private sealed record Offer(string MacAddress, DateTimeOffset ExpiresAt);
 
+    private sealed class TrackedHostname
+    {
+        public required string Hostname { get; set; }
+        public DateTimeOffset LastSeen { get; set; }
+    }
+
+    /// <summary>Hostnames rastreados ahora (tests B-01: nunca pasa del cupo).</summary>
+    internal int TrackedHostnameCount
+    {
+        get { lock (_gate) return _lastHostnameByMac.Count; }
+    }
+
     /// <summary>
     /// Procesa un paquete de cliente y, si procede, produce la respuesta.
     /// Es el núcleo testeable sin socket: el bucle UDP lo llama con lo
@@ -1418,12 +1434,26 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
     {
         if (client.Hostname is null)
             return;
-        if (_lastHostnameByMac.TryGetValue(client.MacAddress, out string? previous)
-            && string.Equals(previous, client.Hostname, StringComparison.Ordinal))
+        if (_lastHostnameByMac.TryGetValue(
+                client.MacAddress, out TrackedHostname? previous))
         {
-            return; // Ya anunciado en esta sesión; no repetir en renovaciones.
+            previous.LastSeen = now;
+            if (string.Equals(
+                    previous.Hostname, client.Hostname, StringComparison.Ordinal))
+            {
+                return; // Ya anunciado en esta sesión; no repetir en renovaciones.
+            }
+            previous.Hostname = client.Hostname;
         }
-        _lastHostnameByMac[client.MacAddress] = client.Hostname;
+        else
+        {
+            _lastHostnameByMac[client.MacAddress] = new TrackedHostname
+            {
+                Hostname = client.Hostname,
+                LastSeen = now,
+            };
+            EvictHostnamesLocked();
+        }
 
         uint? ip = client.Ciaddr != 0 ? client.Ciaddr : client.RequestedIp;
         if (ip is null
@@ -1438,6 +1468,33 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         IPAddress? ipAddress = ip is { } value ? DhcpIpMath.FromUInt32(value) : null;
         pendingEvents.Add(() => HostnameDiscovered?.Invoke(
             this, new DhcpHostnameDiscoveredEventArgs(mac, hostname, ipAddress)));
+    }
+
+    /// <summary>
+    /// Cupo duro de hostnames rastreados (B-01): al superarlo salen
+    /// los vistos hace mas tiempo (LRU por LastSeen). El coste es
+    /// escanear como mucho cupo+1 entradas y solo al insertar una MAC
+    /// nueva por encima del cupo, ya acotado por el rate limit global.
+    /// Llamar con _gate adquirido.
+    /// </summary>
+    private void EvictHostnamesLocked()
+    {
+        while (_lastHostnameByMac.Count > MaxTrackedHostnames)
+        {
+            string? oldestMac = null;
+            DateTimeOffset oldest = DateTimeOffset.MaxValue;
+            foreach ((string mac, TrackedHostname tracked) in _lastHostnameByMac)
+            {
+                if (tracked.LastSeen < oldest)
+                {
+                    oldest = tracked.LastSeen;
+                    oldestMac = mac;
+                }
+            }
+            if (oldestMac is null)
+                return;
+            _lastHostnameByMac.Remove(oldestMac);
+        }
     }
 
     /// <summary>
@@ -1489,8 +1546,23 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
         foreach (string mac in purgeMacs)
         {
             _leasesByMac.Remove(mac);
+            // B-01: el hostname rastreado muere con su concesion; si
+            // el cliente vuelve, se anuncia de nuevo.
+            _lastHostnameByMac.Remove(mac);
             changed = true;
         }
+
+        // B-01: hostnames de MAC sin concesion (DISCOVER que nunca
+        // llego a lease, RELEASE/DECLINE ya procesados) se purgan
+        // tras la misma retencion que una concesion expirada.
+        List<string> staleHostnames = _lastHostnameByMac
+            .Where(pair => !_leasesByMac.ContainsKey(pair.Key)
+                           && now - pair.Value.LastSeen
+                               > _options.ExpiredLeaseRetention)
+            .Select(pair => pair.Key)
+            .ToList();
+        foreach (string mac in staleHostnames)
+            _lastHostnameByMac.Remove(mac);
 
         return changed;
     }
@@ -1526,6 +1598,7 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 if (clash.Info.ExpiresAt >= lease.ExpiresAt)
                     continue;
                 _leasesByMac.Remove(clash.Info.MacAddress);
+                _lastHostnameByMac.Remove(clash.Info.MacAddress);
             }
 
             bool isReservation = _reservationByMac.TryGetValue(
@@ -1537,8 +1610,16 @@ public sealed class DhcpServer : IAsyncDisposable, IDisposable
                 ExpiryNotified = !lease.IsActiveAt(now),
             };
             if (lease.Hostname is not null)
-                _lastHostnameByMac[lease.MacAddress] = lease.Hostname;
+            {
+                _lastHostnameByMac[lease.MacAddress] = new TrackedHostname
+                {
+                    Hostname = lease.Hostname,
+                    // Recencia aproximada para el LRU: cuando expira.
+                    LastSeen = lease.ExpiresAt,
+                };
+            }
         }
+        EvictHostnamesLocked();
 
         foreach (DhcpQuarantinedAddress entry in quarantined)
         {

@@ -1,0 +1,36 @@
+<Project>
+
+  <!--
+    Versionado unico de Open Hotspot (auditoria 2026-12-28, B-08).
+
+    Esta es la UNICA fuente de version para todos los proyectos .NET
+    (src/ y tests/): ningun .csproj debe declarar Version,
+    AssemblyVersion, FileVersion ni InformationalVersion propios.
+    Antes cada proyecto llevaba la suya (App/Cli 0.3.0, Service
+    0.2.0, FilterCtl 0.4.0, Nat/Upnp 0.1.0) y Core no declaraba
+    ninguna, asi que el ensamblado Core salia 1.0.0.0 por defecto y
+    esa era la "version del servicio" que reportaba la app
+    (HotspotBackend usa typeof(HotspotEngine).Assembly).
+
+    0.5.0 va alineada con el driver ohfilter 0.5 (recurso de version
+    0.5.0.0 en driver/ohfilter/ohfilter.rc). Al subir de version:
+    cambiar aqui, en ohfilter.rc y en driver/packages/README.md.
+
+    OJO: el DriverVer del INF (driver/ohfilter/ohfilter.inf,
+    12/24/2026,0.1.0.0) NO se toca aqui ni a mano: forma parte del
+    paquete firmado y cambiarlo invalida el catalogo ohfilter.cat.
+    Solo se actualiza cuando se regenera el paquete completo
+    (nuevo .cat firmado), en la misma operacion.
+  -->
+  <PropertyGroup>
+    <Version>0.5.0</Version>
+    <AssemblyVersion>0.5.0.0</AssemblyVersion>
+    <FileVersion>0.5.0.0</FileVersion>
+    <InformationalVersion>0.5.0</InformationalVersion>
+    <!-- Sin sufijo +<hash-git>: la version reportada es 0.5.0 exacta
+         tambien en CI, donde hay repo git. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>Open Hotspot</Product>
+  </PropertyGroup>
+
+</Project>

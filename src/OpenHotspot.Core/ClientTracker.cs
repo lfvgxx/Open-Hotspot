@@ -46,6 +46,9 @@ internal sealed class ClientTracker
         public required string MacAddress { get; init; }
         public string? IpAddress { get; set; }
         public string? DeviceName { get; set; }
+        // Prioridad de la fuente de DeviceName (M-17): una fuente
+        // debil (Wi-Fi Direct) no pisa a una fuerte (DHCP).
+        public ClientNamePriority DeviceNamePriority { get; set; }
         public DateTimeOffset FirstSeen { get; init; }
         public DateTimeOffset LastSeen { get; set; }
         public DateTimeOffset ConnectedSince { get; set; }
@@ -148,6 +151,10 @@ internal sealed class ClientTracker
             _session.Clear();
             // Sesión nueva: quien siga sin nombre merece un intento inmediato.
             _nameAttempts.Clear();
+            // M-12: sin esto _lastProbe acumulaba una entrada por MAC
+            // para siempre entre sesiones. Las sondas en vuelo
+            // (_probing) se retiran solas al terminar.
+            _lastProbe.Clear();
         }
     }
 
@@ -175,6 +182,9 @@ internal sealed class ClientTracker
 
         var newClients = new List<HotspotClient>();
         var toResolve = new List<(string Mac, string Ip)>();
+        // M-12: ni log ni escritura de historial bajo _gate; se
+        // recogen aqui y se emiten al soltarlo.
+        var logLines = new List<string>();
         DateTimeOffset now = Clock();
 
         lock (_gate)
@@ -192,7 +202,7 @@ internal sealed class ClientTracker
                     // (p. ej. el telefono que se cae solo del hotspot).
                     if (fresh && existing.GoneLogged)
                     {
-                        log.Info(
+                        logLines.Add(
                             $"Cliente {mac} ({ip}) vuelve a verse en el " +
                             $"hotspot tras {gap.TotalSeconds:0} s sin verse " +
                             "en ARP.");
@@ -224,7 +234,7 @@ internal sealed class ClientTracker
                     bool firstEver = _history.NoteSeen(mac, ip, newSession: true, now);
                     HotspotClient client = Enrich(entry, now, hotspotActive: true);
                     newClients.Add(client);
-                    log.Info(
+                    logLines.Add(
                         $"Cliente {(firstEver ? "nuevo" : "conocido")} en el hotspot: " +
                         $"{client.MacAddress} ({client.IpAddress})" +
                         (client.Vendor is not null ? $", fabricante {client.Vendor}" : "") +
@@ -248,7 +258,7 @@ internal sealed class ClientTracker
                     && now - entry.LastSeen > ConnectedWindow)
                 {
                     entry.GoneLogged = true;
-                    log.Info(
+                    logLines.Add(
                         $"Cliente {entry.MacAddress} ({entry.IpAddress}) " +
                         $"deja de verse en el hotspot (ultima vez en ARP " +
                         $"hace {(now - entry.LastSeen).TotalSeconds:0} s; " +
@@ -257,6 +267,12 @@ internal sealed class ClientTracker
                 }
             }
         }
+
+        foreach (string line in logLines)
+            log.Info(line);
+        // Escritura del historial fuera de _gate (M-12): NoteSeen solo
+        // toco memoria dentro del lock.
+        _history.PersistIfNeeded();
 
         // Sondas ARP activas a quien lleva unos segundos sin verse:
         // convierte la expiracion pasiva de la tabla de Windows en una
@@ -284,10 +300,17 @@ internal sealed class ClientTracker
         if (_resolvingNames.Contains(mac))
             return false;
 
+        // Solo un nombre de prioridad Resolver o superior cierra la
+        // busqueda (M-17): si solo hay nombre Wi-Fi Direct, mDNS/
+        // NetBIOS/LLMNR aun pueden mejorarlo.
+        ClientHistoryRecord? record = _history.Find(mac);
         bool hasName =
             (_session.TryGetValue(mac, out SessionEntry? entry)
-                && !string.IsNullOrWhiteSpace(entry.DeviceName))
-            || !string.IsNullOrWhiteSpace(_history.Find(mac)?.DeviceName);
+                && !string.IsNullOrWhiteSpace(entry.DeviceName)
+                && entry.DeviceNamePriority >= ClientNamePriority.Resolver)
+            || (!string.IsNullOrWhiteSpace(record?.DeviceName)
+                && record!.DeviceNamePriority
+                    >= (int)ClientNamePriority.Resolver);
         if (hasName)
             return false;
 
@@ -335,7 +358,7 @@ internal sealed class ClientTracker
 
             if (result is not null)
             {
-                NoteName(mac, result.Name);
+                NoteName(mac, result.Name, ClientNamePriority.Resolver);
                 log.Info(
                     $"Nombre de dispositivo descubierto para {mac} ({ip}): " +
                     $"«{result.Name}» vía {result.Method}.");
@@ -374,7 +397,21 @@ internal sealed class ClientTracker
         string? mac = MacAddressInfo.Normalize(macAddress);
         if (mac is null)
             return null;
+
+        // Prioridad de la fuente del nombre (M-17): el motor pasa
+        // "concesion/renovacion DHCP" (hostname opcion 12, la fuente
+        // mas fiable) o "asociacion Wi-Fi Direct" (la mas debil, no
+        // debe pisar al hostname DHCP/mDNS ya conocido).
+        ClientNamePriority priority =
+            source.Contains("DHCP", StringComparison.OrdinalIgnoreCase)
+                ? ClientNamePriority.Dhcp
+                : source.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase)
+                    ? ClientNamePriority.WifiDirect
+                    : ClientNamePriority.Resolver;
+
         DateTimeOffset now = Clock();
+        HotspotClient? result = null;
+        string? logLine = null;
         lock (_gate)
         {
             if (_session.TryGetValue(mac, out SessionEntry? existing))
@@ -382,10 +419,10 @@ internal sealed class ClientTracker
                 TimeSpan gap = now - existing.LastSeen;
                 if (existing.GoneLogged || existing.Disconnected)
                 {
-                    log.Info(
+                    logLine =
                         $"Cliente {mac} ({ipAddress ?? existing.IpAddress}) " +
                         $"vuelve a verse en el hotspot tras " +
-                        $"{gap.TotalSeconds:0} s sin verse (evento {source}).");
+                        $"{gap.TotalSeconds:0} s sin verse (evento {source}).";
                     if (gap > ReconnectGap)
                         existing.ConnectedSince = now;
                 }
@@ -394,34 +431,66 @@ internal sealed class ClientTracker
                 existing.LastSeen = now;
                 if (!string.IsNullOrWhiteSpace(ipAddress))
                     existing.IpAddress = ipAddress;
-                if (!string.IsNullOrWhiteSpace(deviceName))
-                    existing.DeviceName = deviceName.Trim();
+                ApplySessionNameLocked(existing, deviceName, priority);
                 _history.NoteSeen(mac, existing.IpAddress,
                     newSession: gap > ReconnectGap, now);
-                return null;
+                if (!string.IsNullOrWhiteSpace(deviceName))
+                    _history.NoteDeviceName(mac, deviceName, priority);
             }
-
-            var entry = new SessionEntry
+            else
             {
-                MacAddress = mac,
-                IpAddress = ipAddress,
-                DeviceName = string.IsNullOrWhiteSpace(deviceName)
-                    ? null : deviceName.Trim(),
-                FirstSeen = now,
-                LastSeen = now,
-                ConnectedSince = now,
-            };
-            _session[mac] = entry;
-            bool firstEver = _history.NoteSeen(mac, ipAddress,
-                newSession: true, now);
-            HotspotClient client = Enrich(entry, now, hotspotActive: true);
-            log.Info(
-                $"Cliente {(firstEver ? "nuevo" : "conocido")} en el hotspot: " +
-                $"{client.MacAddress} ({client.IpAddress ?? "sin IP aun"})" +
-                (client.Name is not null ? $", «{client.Name}»" : "") +
-                $" (evento {source}, tiempo real).");
-            return client;
+                var entry = new SessionEntry
+                {
+                    MacAddress = mac,
+                    IpAddress = ipAddress,
+                    FirstSeen = now,
+                    LastSeen = now,
+                    ConnectedSince = now,
+                };
+                ApplySessionNameLocked(entry, deviceName, priority);
+                _session[mac] = entry;
+                bool firstEver = _history.NoteSeen(mac, ipAddress,
+                    newSession: true, now);
+                if (!string.IsNullOrWhiteSpace(deviceName))
+                    _history.NoteDeviceName(mac, deviceName, priority);
+                HotspotClient client = Enrich(entry, now, hotspotActive: true);
+                logLine =
+                    $"Cliente {(firstEver ? "nuevo" : "conocido")} en el hotspot: " +
+                    $"{client.MacAddress} ({client.IpAddress ?? "sin IP aun"})" +
+                    (client.Name is not null ? $", «{client.Name}»" : "") +
+                    $" (evento {source}, tiempo real).";
+                result = client;
+            }
         }
+
+        // M-12: log y escritura de historial fuera de _gate.
+        if (logLine is not null)
+            log.Info(logLine);
+        _history.PersistIfNeeded();
+        return result;
+    }
+
+    /// <summary>
+    /// Aplica un nombre a la entrada de sesion solo si su fuente es
+    /// igual o mas fiable que la del nombre actual (M-17). Llamar con
+    /// _gate adquirido.
+    /// </summary>
+    private static void ApplySessionNameLocked(
+        SessionEntry entry, string? deviceName, ClientNamePriority priority)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName)
+            || priority == ClientNamePriority.None)
+        {
+            return;
+        }
+        string trimmed = deviceName.Trim();
+        if (!string.IsNullOrWhiteSpace(entry.DeviceName)
+            && priority < entry.DeviceNamePriority)
+        {
+            return;
+        }
+        entry.DeviceName = trimmed;
+        entry.DeviceNamePriority = priority;
     }
 
     /// <summary>
@@ -436,6 +505,7 @@ internal sealed class ClientTracker
         string? mac = MacAddressInfo.Normalize(macAddress);
         if (mac is null)
             return;
+        string? logLine = null;
         lock (_gate)
         {
             if (_session.TryGetValue(mac, out SessionEntry? entry)
@@ -443,11 +513,13 @@ internal sealed class ClientTracker
             {
                 entry.Disconnected = true;
                 entry.GoneLogged = true;
-                log.Info(
+                logLine =
                     $"Cliente {mac} ({entry.IpAddress}) desconectado " +
-                    $"({reason}, evento en tiempo real).");
+                    $"({reason}, evento en tiempo real).";
             }
         }
+        if (logLine is not null)
+            log.Info(logLine);
     }
 
     /// <summary>
@@ -489,21 +561,25 @@ internal sealed class ClientTracker
                     if (!ProbeArp(ip))
                         return;
                     DateTimeOffset seenAt = Clock();
+                    string? logLine = null;
                     lock (_gate)
                     {
-                        if (!_session.TryGetValue(mac, out SessionEntry? entry))
-                            return;
-                        TimeSpan gap = seenAt - entry.LastSeen;
-                        if (entry.GoneLogged)
+                        if (_session.TryGetValue(mac, out SessionEntry? entry))
                         {
-                            log.Info(
-                                $"Cliente {mac} ({ip}) vuelve a verse en el " +
-                                $"hotspot tras {gap.TotalSeconds:0} s sin " +
-                                "verse (sonda ARP).");
-                            entry.GoneLogged = false;
+                            TimeSpan gap = seenAt - entry.LastSeen;
+                            if (entry.GoneLogged)
+                            {
+                                logLine =
+                                    $"Cliente {mac} ({ip}) vuelve a verse en el " +
+                                    $"hotspot tras {gap.TotalSeconds:0} s sin " +
+                                    "verse (sonda ARP).";
+                                entry.GoneLogged = false;
+                            }
+                            entry.LastSeen = seenAt;
                         }
-                        entry.LastSeen = seenAt;
                     }
+                    if (logLine is not null)
+                        log.Info(logLine);
                 }
                 catch
                 {
@@ -541,16 +617,30 @@ internal sealed class ClientTracker
     /// que el dispositivo llegara a unirse por la clave WPA2; aparecerá en
     /// sesión cuando ARP lo vea, ya con nombre desde el historial. El
     /// historial sí crea el registro si faltaba, porque el DISCOVER DHCP
-    /// llega antes que la IP/ARP. Con
-    /// <paramref name="overwriteExisting"/> (DHCP, fuente más fiable) un
-    /// nombre distinto sustituye al detectado antes; el personalizado
-    /// nunca se toca. Devuelve true si el nombre era nuevo o cambió.
+    /// llega antes que la IP/ARP. La prioridad de la fuente manda
+    /// (M-17): <paramref name="overwriteExisting"/> equivale a fuente
+    /// DHCP (la más fiable, sustituye a mDNS/Wi-Fi Direct); sin él, a
+    /// mDNS/NetBIOS/LLMNR, que no pisa un hostname DHCP. El
+    /// personalizado nunca se toca. Devuelve true si el nombre era
+    /// nuevo o cambió.
     /// </summary>
     public bool NoteName(
-        string macAddress, string name, bool overwriteExisting = false)
+        string macAddress, string name, bool overwriteExisting = false) =>
+        NoteName(
+            macAddress, name,
+            overwriteExisting
+                ? ClientNamePriority.Dhcp
+                : ClientNamePriority.Resolver);
+
+    /// <summary>NoteName con prioridad de fuente explícita (M-17).</summary>
+    internal bool NoteName(
+        string macAddress, string name, ClientNamePriority priority)
     {
-        if (string.IsNullOrWhiteSpace(name))
+        if (string.IsNullOrWhiteSpace(name)
+            || priority == ClientNamePriority.None)
+        {
             return false;
+        }
 
         string? normalized = MacAddressInfo.Normalize(macAddress);
         if (normalized is null)
@@ -560,18 +650,18 @@ internal sealed class ClientTracker
         bool sessionChanged = false;
         lock (_gate)
         {
-            if (_session.TryGetValue(normalized, out SessionEntry? existing)
-                && (string.IsNullOrWhiteSpace(existing.DeviceName)
-                    || (overwriteExisting
-                        && !string.Equals(
-                            existing.DeviceName, trimmed, StringComparison.Ordinal))))
+            if (_session.TryGetValue(normalized, out SessionEntry? existing))
             {
-                existing.DeviceName = trimmed;
-                sessionChanged = true;
+                string? before = existing.DeviceName;
+                ApplySessionNameLocked(existing, trimmed, priority);
+                sessionChanged = !string.Equals(
+                    before, existing.DeviceName, StringComparison.Ordinal);
             }
         }
         bool historyChanged = _history.NoteDeviceName(
-            normalized, trimmed, overwriteExisting);
+            normalized, trimmed, priority);
+        // M-12: la escritura, fuera de _gate (NoteDeviceName es memoria).
+        _history.PersistIfNeeded();
         return sessionChanged || historyChanged;
     }
 
@@ -600,7 +690,18 @@ internal sealed class ClientTracker
             && now - entry.LastSeen <= ConnectedWindow;
         DateTimeOffset sessionEnd = isConnected ? now : entry.LastSeen;
         string? customName = record?.CustomName;
-        string? deviceName = entry.DeviceName ?? record?.DeviceName;
+        // M-17: entre el nombre de sesion y el del historial gana el de
+        // fuente mas fiable (una asociacion Wi-Fi Direct de esta sesion
+        // no tapa el hostname DHCP guardado); a igual prioridad, el de
+        // sesion, que es el mas reciente.
+        string? deviceName =
+            string.IsNullOrWhiteSpace(entry.DeviceName)
+                ? record?.DeviceName
+                : string.IsNullOrWhiteSpace(record?.DeviceName)
+                    || (int)entry.DeviceNamePriority
+                        >= record!.DeviceNamePriority
+                    ? entry.DeviceName
+                    : record.DeviceName;
 
         return new HotspotClient(
             MacAddress: entry.MacAddress,

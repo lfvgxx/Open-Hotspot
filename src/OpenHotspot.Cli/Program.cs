@@ -332,24 +332,17 @@ internal static class Program
         }
 
         // Base: ajustes guardados; las opciones de la línea de comandos mandan.
+        // B-07: Load devuelve una copia en memoria; se aplican las
+        // opciones y se valida TODO sobre esa copia antes de guardar
+        // nada. Antes se guardaba antes de validar SSID/clave, así
+        // que un arranque rechazado persistía la configuración
+        // inválida (la de las opciones o la ya guardada).
         var settings = SettingsStore.Load();
         if (ssid is not null) settings.Ssid = ssid;
         if (password is not null) settings.Password = password;
         if (upstream is not null) settings.UpstreamConnectionName = upstream;
         if (networkMode is { } wantedMode) settings.NetworkMode = wantedMode;
         HotspotValidation.NormalizeOwnNetwork(settings);
-        if (settings.NetworkMode == NetworkMode.OwnNetwork
-            && HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
-        {
-            Console.Error.WriteLine($"Error: {ownError}");
-            return 1;
-        }
-        if (ssid is not null || password is not null || upstream is not null
-            || networkMode is not null)
-        {
-            SettingsStore.Save(settings);
-        }
-
         if (HotspotValidation.ValidateSsid(settings.Ssid) is { } ssidError)
         {
             Console.Error.WriteLine($"Error: {ssidError}");
@@ -360,6 +353,14 @@ internal static class Program
             Console.Error.WriteLine($"Error: {passwordError}");
             return 1;
         }
+        if (settings.NetworkMode == NetworkMode.OwnNetwork
+            && HotspotValidation.ValidateOwnNetwork(settings) is { } ownError)
+        {
+            Console.Error.WriteLine($"Error: {ownError}");
+            return 1;
+        }
+        bool settingsChanged = ssid is not null || password is not null
+            || upstream is not null || networkMode is not null;
 
         var logger = new HotspotLogger();
         using var engine = new HotspotEngine(logger);
@@ -385,6 +386,27 @@ internal static class Program
             (settings.UpstreamConnectionName is { } up ? $" compartiendo «{up}»…" : "…"));
 
         await engine.StartAsync(settings, new StartOptions { ForceSubnetConflict = force });
+
+        // B-07: guardar solo tras arrancar bien. El motor recibe los
+        // ajustes en memoria y no lee settings.json al arrancar, así
+        // que no hace falta persistir antes; si el arranque falla,
+        // la configuración guardada queda como estaba. Si guardar
+        // falla con el hotspot ya activo, se avisa pero no se tumba
+        // la sesión que funciona.
+        if (settingsChanged)
+        {
+            try
+            {
+                SettingsStore.Save(settings);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"Aviso: el hotspot arrancó pero no se pudieron " +
+                    $"guardar los ajustes ({ex.Message}); la próxima " +
+                    "vez se usarán los anteriores.");
+            }
+        }
 
         Console.WriteLine("Hotspot activo. Pulsa Enter o Ctrl+C para detenerlo; " +
                           "también puedes ejecutar «ohctl stop» desde otra consola.");

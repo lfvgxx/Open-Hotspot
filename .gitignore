@@ -17,6 +17,11 @@ artifacts/
 # NuGet
 *.nupkg
 packages/
+# ...pero driver/packages/ SI es del repo (paquete vigente en .zip.b64,
+# ver driver/packages/README.md): sin esta excepcion, "packages/" a
+# secas tambien lo tapaba y un archivo nuevo ahi no se versionaba.
+!/driver/packages/
+!/driver/packages/**
 
 # Salidas de scripts locales
 scripts/inventario-*.txt
@@ -38,7 +43,18 @@ Desktop.ini
 graphify-out/
 
 # Paquetes del driver desempaquetados localmente (desempaquetar.ps1)
+# y el .zip decodificado: lo versionado es el .zip.b64, no el .zip.
 driver/packages/listos/
+driver/packages/*.zip
+
+# Cuarentena B-09 (auditoria 2026-12-28): artefactos antiguos del
+# driver que ya no existen en el repo y no deben volver a versionarse
+# si reaparecen en un PC (copias locales viejas). La unica ruta de
+# paquete vigente es driver/packages/ (ver su README.md). Esto no
+# borra nada del disco: un rollback local sigue ahi, solo no se sube.
+driver/ohfilter/package/
+driver/ohfilter-min/
+driver/ohfilter/ohfilter.inf.txt
 
 # Grafo Graphify generado (regenerable, ver docs/graphify/README.md)
 docs/graphify/graph.json

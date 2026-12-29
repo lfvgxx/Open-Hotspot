@@ -607,21 +607,13 @@ public sealed class UpnpIgdProtocol
             return Reject(remoteAddress, 501,
                 $"intento de mapear hacia otro cliente ({internalClient})");
 
-        if (externalPort != 0
-            && (externalPort < _options.MinExternalPort
-                || externalPort > _options.MaxExternalPort))
+        if (externalPort != 0 && !IsExternalPortAllowed(externalPort))
         {
             return Reject(remoteAddress, 501,
                 $"puerto externo {externalPort} fuera del rango mapeable " +
-                $"{_options.MinExternalPort}-{_options.MaxExternalPort}");
-        }
-        if (ReservedHostPorts.Contains(externalPort)
-            || externalPort == _options.HttpPort
-            || externalPort == _options.SsdpPort)
-        {
-            return Reject(remoteAddress, 501,
-                $"puerto externo {externalPort} reservado a servicios " +
-                "del propio PC; no se mapea hacia un cliente");
+                $"{_options.MinExternalPort}-{_options.MaxExternalPort} " +
+                "o reservado a servicios del propio PC; no se mapea " +
+                "hacia un cliente");
         }
 
         long leaseSeconds = 0;
@@ -661,6 +653,23 @@ public sealed class UpnpIgdProtocol
             out ushort assigned);
         switch (result)
         {
+            case NatExplicitMappingResult.Ok
+                when !IsExternalPortAllowed(assigned):
+                // B-04: con NewExternalPort=0 el motor asigna (el
+                // interno si cae en su rango, o el cursor), y ese
+                // puerto no habia pasado las comprobaciones de
+                // arriba: con HttpPort/SsdpPort personalizados dentro
+                // del rango, limites no estandar o un cursor sobre
+                // un puerto reservado, el mapeo podia entregar un
+                // servicio del host a un cliente. Fail-closed: se
+                // borra el mapeo recien creado/movido y se rechaza.
+                _options.Nat.DeleteExplicitMapping(protocol, assigned);
+                MappingsChanged?.Invoke();
+                return Reject(remoteAddress, 501,
+                    $"puerto externo asignado {assigned} fuera del " +
+                    $"rango mapeable {_options.MinExternalPort}-" +
+                    $"{_options.MaxExternalPort} o reservado a " +
+                    "servicios del propio PC; mapeo retirado");
             case NatExplicitMappingResult.Ok:
                 _options.LogInfo?.Invoke(
                     $"UPnP: mapeo {protocol} {assigned} -> " +
@@ -677,6 +686,19 @@ public sealed class UpnpIgdProtocol
                 return Fault(402, "Invalid Args");
         }
     }
+
+    /// <summary>
+    /// Puerto externo mapeable: dentro de
+    /// MinExternalPort..MaxExternalPort y no reservado a servicios
+    /// del host ni al HTTP/SSDP del propio IGD. Se aplica tanto al
+    /// puerto pedido como al asignado cuando se pide 0 (B-04).
+    /// </summary>
+    private bool IsExternalPortAllowed(int externalPort) =>
+        externalPort >= _options.MinExternalPort
+        && externalPort <= _options.MaxExternalPort
+        && !ReservedHostPorts.Contains(externalPort)
+        && externalPort != _options.HttpPort
+        && externalPort != _options.SsdpPort;
 
     private UpnpSoapResponse DeletePortMapping(
         IPAddress remoteAddress, Dictionary<string, string> args)

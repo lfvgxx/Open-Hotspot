@@ -17,8 +17,10 @@
 // Filtro de interfaz: atar a 0.0.0.0 escucharía también el DHCP de otras
 // redes (p. ej. clientes de la Wi-Fi upstream en modo repetidor). Por eso
 // se pide IP_PKTINFO y se acepta solo lo que entra por la interfaz
-// downstream (adaptador virtual Wi-Fi Direct) cuando su índice se conoce;
-// si no se puede resolver, se filtra por lo que el paquete declara
+// downstream (adaptador virtual Wi-Fi Direct) cuando su índice se conoce
+// (fail-closed, B-02: si el paquete no trae interfaz verificable, 0, se
+// descarta igual que en DhcpServer; antes se aceptaba). Si el índice no
+// se puede resolver, se filtra por lo que el paquete declara
 // (servidor elegido opción 54 = ScopeAddress de ICS, IP origen en la
 // subred ICS). Atar el socket a la ScopeAddress en vez de a 0.0.0.0 no es
 // fiable para recibir el broadcast limitado 255.255.255.255 en Windows,
@@ -62,9 +64,33 @@ internal sealed class DhcpNameListener : IDisposable
     /// </summary>
     private readonly Func<string, string, bool> _onNameDiscovered;
 
+    // B-02: limites del oyente. El trafico legitimo es un anuncio por
+    // conexion/renovacion de cada cliente; de sobra con 120/min en
+    // total, y el mismo MAC|hostname no se reprocesa mas de una vez
+    // por minuto (renovaciones). El registro de vistos es un LRU
+    // acotado: antes _loggedThisSession crecia sin cota con cada
+    // MAC|hostname nuevo y cada uno disparaba callback + log.
+    private const int MaxPacketsPerMinute = 120;
+    private const int MaxTrackedAnnouncements = 512;
+    private static readonly TimeSpan AnnouncementDedupeWindow =
+        TimeSpan.FromMinutes(1);
+
     private readonly object _gate = new();
-    private readonly HashSet<string> _loggedThisSession =
+    private readonly Queue<DateTimeOffset> _packetTimes = new();
+    private readonly Dictionary<string, AnnouncementEntry> _announcements =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _announcementLru = new();
+    private DateTimeOffset _lastRateLimitLog = DateTimeOffset.MinValue;
+
+    private sealed class AnnouncementEntry
+    {
+        public required LinkedListNode<string> Node { get; init; }
+        public DateTimeOffset LastProcessed { get; set; }
+    }
+
+    /// <summary>Reloj inyectable para tests.</summary>
+    internal Func<DateTimeOffset> Clock { get; set; } =
+        () => DateTimeOffset.UtcNow;
 
     private Socket? _socket;
     private CancellationTokenSource? _cts;
@@ -165,7 +191,9 @@ internal sealed class DhcpNameListener : IDisposable
             _socket = null;
             try { _cts?.Cancel(); } catch { /* best-effort */ }
             _cts = null;
-            _loggedThisSession.Clear();
+            _packetTimes.Clear();
+            _announcements.Clear();
+            _announcementLru.Clear();
         }
 
         // Disponer el socket desbloquea el ReceiveAsync en curso.
@@ -221,7 +249,10 @@ internal sealed class DhcpNameListener : IDisposable
         }
     }
 
-    private void HandlePacket(
+    // Internal (no private) para poder ejercitarlo con paquetes
+    // sinteticos sin socket; el bucle de recepcion es el unico
+    // llamante en produccion.
+    internal void HandlePacket(
         ReadOnlySpan<byte> packet, IPEndPoint? source, int receivedOnInterface,
         IPAddress scopeAddress, int? downstreamInterfaceIndex)
     {
@@ -232,18 +263,89 @@ internal sealed class DhcpNameListener : IDisposable
             return;
         }
 
-        // Filtro de interfaz: lo que entra por otra red (upstream) no es
-        // un cliente nuestro aunque anuncie hostname.
-        if (downstreamInterfaceIndex is { } expected
-            && receivedOnInterface != 0
-            && receivedOnInterface != expected)
+        // Filtro de interfaz fail-closed (B-02): conociendo el indice
+        // downstream, lo que entra por otra red (upstream) o sin
+        // interfaz verificable (0, sin pktinfo) no es un cliente
+        // nuestro aunque anuncie hostname. Solo sin indice conocido
+        // se cae al filtro por contenido del paquete.
+        if (downstreamInterfaceIndex is { } expected)
+        {
+            if (receivedOnInterface != expected)
+                return;
+        }
+        else if (!DhcpPacketParser.IsForScope(
+                     announcement, source?.Address, scopeAddress))
         {
             return;
         }
 
-        if (downstreamInterfaceIndex is null
-            && !DhcpPacketParser.IsForScope(announcement, source?.Address, scopeAddress))
+        // Rate limit global + deduplicacion acotada (B-02), reservados
+        // bajo _gate; el callback y el log van fuera.
+        DateTimeOffset now = Clock();
+        string key = announcement.MacAddress + "|" + announcement.Hostname;
+        bool firstThisSession = false;
+        bool rateLimited = false;
+        bool logRateLimit = false;
+        lock (_gate)
         {
+            while (_packetTimes.Count > 0
+                   && now - _packetTimes.Peek() >= TimeSpan.FromMinutes(1))
+            {
+                _packetTimes.Dequeue();
+            }
+            if (_packetTimes.Count >= MaxPacketsPerMinute)
+            {
+                rateLimited = true;
+                logRateLimit =
+                    now - _lastRateLimitLog >= TimeSpan.FromMinutes(1);
+                if (logRateLimit)
+                    _lastRateLimitLog = now;
+            }
+            else if (_announcements.TryGetValue(
+                         key, out AnnouncementEntry? entry)
+                     && now - entry.LastProcessed < AnnouncementDedupeWindow)
+            {
+                // Renovacion repetida del mismo anuncio: ni callback
+                // ni log otra vez dentro de la ventana.
+                return;
+            }
+            else
+            {
+                _packetTimes.Enqueue(now);
+                firstThisSession = entry is null;
+                if (entry is null)
+                {
+                    entry = new AnnouncementEntry
+                    {
+                        Node = _announcementLru.AddLast(key),
+                    };
+                    _announcements[key] = entry;
+                    while (_announcements.Count > MaxTrackedAnnouncements
+                           && _announcementLru.First is { } oldest)
+                    {
+                        _announcementLru.RemoveFirst();
+                        _announcements.Remove(oldest.Value);
+                    }
+                }
+                else
+                {
+                    _announcementLru.Remove(entry.Node);
+                    _announcementLru.AddLast(entry.Node);
+                }
+                entry.LastProcessed = now;
+            }
+        }
+
+        if (rateLimited)
+        {
+            if (logRateLimit)
+            {
+                _log.Warn(
+                    "Escucha pasiva DHCP: limite de anuncios alcanzado " +
+                    $"({MaxPacketsPerMinute}/min); se descartan anuncios " +
+                    "hasta que baje el ritmo. Puede ser un cliente " +
+                    "defectuoso o ruido en la red.");
+            }
             return;
         }
 
@@ -262,11 +364,6 @@ internal sealed class DhcpNameListener : IDisposable
         // Registrar la primera vez por sesión (aunque ya se conociera de
         // antes: sirve para comprobar en el log que la vía funciona) y
         // callar en renovaciones repetidas.
-        bool firstThisSession;
-        lock (_gate)
-            firstThisSession = _loggedThisSession.Add(
-                announcement.MacAddress + "|" + announcement.Hostname);
-
         if (changed || firstThisSession)
         {
             _log.Info(
@@ -279,6 +376,7 @@ internal sealed class DhcpNameListener : IDisposable
                 ").");
         }
     }
+
 }
 
 /// <summary>

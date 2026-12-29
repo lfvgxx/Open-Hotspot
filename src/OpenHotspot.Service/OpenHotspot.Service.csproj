@@ -18,8 +18,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>OpenHotspot.Service</AssemblyName>
     <RootNamespace>OpenHotspot.Service</RootNamespace>
-    <Version>0.2.0</Version>
-    <InformationalVersion>0.2.0-fase2-bloque1</InformationalVersion>
+    <!-- Version: unica en Directory.Build.props de la raiz (B-08). -->
   </PropertyGroup>
 
   <ItemGroup>

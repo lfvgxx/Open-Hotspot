@@ -16,7 +16,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>OpenHotspot.Nat</AssemblyName>
     <RootNamespace>OpenHotspot.Nat</RootNamespace>
-    <Version>0.1.0</Version>
+    <!-- Version: unica en Directory.Build.props de la raiz (B-08). -->
   </PropertyGroup>
 
 </Project>

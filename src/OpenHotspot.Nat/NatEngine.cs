@@ -494,6 +494,28 @@ public sealed class NatEngine
                 && _byExternal.TryGetValue((p.Proto, p.DstPort), out var target)
                 && target.ExpiresAt > now)
             {
+                // ICMP echo reply hairpin (M-08): el identificador
+                // que trae es el externo del emisor original (el
+                // mapeo destino localizado), y hay un solo campo de
+                // identificador. No se crea mapeo del que responde
+                // (antes se creaba uno espurio con ese identificador
+                // como puerto interno, consumiendo cuota) ni se
+                // escribe su externo: se restaura el identificador
+                // interno original para que el ping case en el
+                // emisor. El origen se presenta como la IP externa,
+                // que es a quien el emisor hizo ping.
+                if (p.Proto == ProtoIcmp && p.IcmpType == 0)
+                {
+                    TouchLocked(target, p, now, outbound: false);
+                    var reply = packet[..p.TotalLength].ToArray();
+                    WriteIp(reply, 12, _externalIp);
+                    WriteIp(reply, 16, target.InternalIp);
+                    WritePort(reply, p, src: false, target.InternalPort);
+                    FinishPacket(reply, p);
+                    _stats.HairpinPackets++;
+                    _stats.PacketsOutTranslated++;
+                    return NatResult.Ok(reply, hairpin: true);
+                }
                 // El origen tambien se traduce (mapeo del emisor) para
                 // que la respuesta vuelva por el NAT (RFC 4787 REQ-9).
                 var sender = GetOrCreateMappingLocked(p, now);
@@ -760,6 +782,7 @@ public sealed class NatEngine
         public required int Ttl;
         public required byte TcpFlags;
         public required int TcpDataOffset; // 0 si no es TCP
+        public required byte IcmpType; // 8/0 si ICMP echo; 0 en el resto
     }
 
     private static bool TryParse(ReadOnlySpan<byte> packet, out Parsed parsed, out NatDropReason drop)
@@ -793,6 +816,7 @@ public sealed class NatEngine
         ushort srcPort, dstPort;
         byte tcpFlags = 0;
         int tcpDataOffset = 0;
+        byte icmpType = 0;
         switch (proto)
         {
             case ProtoUdp:
@@ -818,6 +842,7 @@ public sealed class NatEngine
                 byte type = l4[0];
                 if (type is not (8 or 0))
                 { drop = NatDropReason.UnsupportedIcmpType; return false; }
+                icmpType = type;
                 srcPort = ReadU16(l4, 4);
                 dstPort = srcPort;
                 break;
@@ -842,6 +867,7 @@ public sealed class NatEngine
             Ttl = packet[8],
             TcpFlags = tcpFlags,
             TcpDataOffset = tcpDataOffset,
+            IcmpType = icmpType,
         };
         drop = NatDropReason.None;
         return true;

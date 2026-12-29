@@ -36,6 +36,17 @@ public sealed class UpnpIgdServer : IDisposable
         IPAddress.Parse("239.255.255.250");
     private const int MaxHttpHeaderBytes = 16 * 1024;
     private const int MaxHttpBodyBytes = 64 * 1024;
+    // Slowloris (B-03): ademas del tope global, cuota simultanea
+    // por IP y plazo absoluto de cabecera. Sin cuota, un solo
+    // cliente ocupaba los 32 huecos con cabeceras incompletas y
+    // bloqueaba el HTTP UPnP de todos (la Xbox incluida) hasta el
+    // timeout total. 4 por IP sobra para descripcion+SOAP en
+    // paralelo de un cliente legitimo.
+    private const int MaxHttpClientsPerIp = 4;
+    private static readonly TimeSpan HttpHeaderTimeout =
+        TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan HttpTotalTimeout =
+        TimeSpan.FromSeconds(10);
     private static readonly TimeSpan NotifyInterval = TimeSpan.FromMinutes(10);
 
     private readonly UpnpIgdProtocol _protocol;
@@ -46,6 +57,10 @@ public sealed class UpnpIgdServer : IDisposable
     // Tope de clientes HTTP simultáneos: sin él, una ráfaga de
     // conexiones (o clientes que no envían) agota hilos/sockets.
     private readonly SemaphoreSlim _httpSlots = new(32, 32);
+    // Conexiones HTTP vivas por IP remota (cuota B-03), bajo _gate:
+    // se incrementa al aceptar y se decrementa al terminar el
+    // handler, en el mismo lock que registra el handler.
+    private readonly Dictionary<IPAddress, int> _httpClientsByIp = new();
     // Handlers HTTP en vuelo, para esperarlos al parar (A-09). Se
     // registran bajo _gate solo si el servidor sigue en marcha, asi
     // la foto que toma Stop() los incluye todos.
@@ -385,20 +400,25 @@ public sealed class UpnpIgdServer : IDisposable
                 catch (OperationCanceledException) { return; }
                 continue;
             }
-            if (token.IsCancellationRequested || !_httpSlots.Wait(0))
-            {
-                client.Dispose();
-                continue;
-            }
+            IPAddress remote =
+                (client.Client.RemoteEndPoint as IPEndPoint)?.Address
+                ?? IPAddress.None;
             Task handler;
             lock (_gate)
             {
-                if (!_running || token.IsCancellationRequested)
+                // Admision atomica bajo _gate: en marcha, cuota por
+                // IP (B-03) y hueco global. Sin esto un cliente con
+                // conexiones lentas ocupaba los 32 huecos globales.
+                int fromIp = _httpClientsByIp.TryGetValue(
+                    remote, out int count) ? count : 0;
+                if (!_running || token.IsCancellationRequested
+                    || fromIp >= MaxHttpClientsPerIp
+                    || !_httpSlots.Wait(0))
                 {
-                    _httpSlots.Release();
                     client.Dispose();
                     continue;
                 }
+                _httpClientsByIp[remote] = fromIp + 1;
                 // Registrar bajo _gate: Stop() marca parado bajo el
                 // mismo lock y fotografia los handlers, asi ninguno
                 // aceptado antes de parar queda fuera de la espera.
@@ -412,6 +432,15 @@ public sealed class UpnpIgdServer : IDisposable
                     finally
                     {
                         _httpSlots.Release();
+                        lock (_gate)
+                        {
+                            if (_httpClientsByIp.TryGetValue(
+                                    remote, out int left)
+                                && left > 1)
+                                _httpClientsByIp[remote] = left - 1;
+                            else
+                                _httpClientsByIp.Remove(remote);
+                        }
                     }
                 }, CancellationToken.None);
                 _httpHandlers.Add(handler);
@@ -438,7 +467,7 @@ public sealed class UpnpIgdServer : IDisposable
                 client.SendTimeout = 5000;
                 using var timeout = CancellationTokenSource
                     .CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                timeout.CancelAfter(HttpTotalTimeout);
                 NetworkStream stream = client.GetStream();
                 IPAddress remote =
                     (client.Client.RemoteEndPoint as IPEndPoint)?.Address
@@ -545,11 +574,18 @@ public sealed class UpnpIgdServer : IDisposable
         var buffer = new List<byte>(4096);
         var chunk = new byte[4096];
         int headerEnd = -1;
+        // Plazo absoluto de cabecera (B-03), mas corto que el total:
+        // enviar un byte cada pocos segundos no lo renueva; sin
+        // cabecera completa en HttpHeaderTimeout se cierra. El
+        // cuerpo sigue bajo el plazo total del llamador.
+        using var headerTimeout = CancellationTokenSource
+            .CreateLinkedTokenSource(token);
+        headerTimeout.CancelAfter(HttpHeaderTimeout);
         while (headerEnd < 0)
         {
             if (buffer.Count > MaxHttpHeaderBytes)
                 return ("", "", headers, Array.Empty<byte>());
-            int read = await stream.ReadAsync(chunk, token)
+            int read = await stream.ReadAsync(chunk, headerTimeout.Token)
                 .ConfigureAwait(false);
             if (read == 0)
                 return ("", "", headers, Array.Empty<byte>());

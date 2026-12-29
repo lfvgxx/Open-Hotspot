@@ -6,9 +6,22 @@
 #
 # Uso (desde la raiz del proyecto):
 #   powershell -ExecutionPolicy Bypass -File .\build.ps1
+#   powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
+#
+# Sin argumentos compila como siempre (mismo flujo y misma rapidez).
+# Con -Test, tras compilar corre ademas las 3 suites de tests
+# (Nat/Dhcp/Upnp, ejecutables de consola: exit 0 = todo pasa,
+# exit 1 = algo fallo; ya estan compiladas por la solucion, asi que
+# van con --no-build) y sale con codigo 1 si alguna suite falla.
+# Es el mismo chequeo que hace CI en .github/workflows/build-test.yml
+# (auditoria 2026-12-28, B-10).
 #
 # Nota: texto sin acentos a proposito, para que Windows PowerShell 5.1
 # lo lea bien sea cual sea la codificacion del archivo.
+
+param(
+    [switch]$Test
+)
 
 $ErrorActionPreference = 'Stop'
 $raiz = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -76,6 +89,33 @@ Write-Host "CLI       : $cli"
 Write-Host "Servicio  : $servicio"
 Write-Host "ohfilterctl: $filterctl (prueba del driver fase 3 v0; ver docs\FASE3-DRIVER-V0.md)"
 Write-Host ''
+
+if ($Test) {
+    $suites = @(
+        'tests\OpenHotspot.Nat.Tests\OpenHotspot.Nat.Tests.csproj',
+        'tests\OpenHotspot.Dhcp.Tests\OpenHotspot.Dhcp.Tests.csproj',
+        'tests\OpenHotspot.Upnp.Tests\OpenHotspot.Upnp.Tests.csproj'
+    )
+    $fallos = @()
+    foreach ($suite in $suites) {
+        $nombre = [IO.Path]::GetFileNameWithoutExtension($suite)
+        Write-Host "=== Tests: $nombre ==="
+        dotnet run --project (Join-Path $raiz $suite) -c Release --no-build
+        if ($LASTEXITCODE -ne 0) { $fallos += $nombre }
+        Write-Host ''
+    }
+    if ($fallos.Count -gt 0) {
+        Write-Host "ERROR: suites falladas: $($fallos -join ', ')"
+        Write-Host 'La compilacion fue correcta, pero no instales/pruebes'
+        Write-Host 'esta version hasta ver por que fallan los tests.'
+        exit 1
+    }
+    Write-Host 'Las 3 suites de tests pasaron.'
+    Write-Host ''
+} else {
+    Write-Host 'Tests (opcional): .\build.ps1 -Test corre las suites Nat/Dhcp/Upnp.'
+    Write-Host ''
+}
 Write-Host 'Para probar la fase 2 (servicio + app/CLI por IPC):'
 Write-Host '  1. Instala el servicio (PowerShell como administrador, desde la raiz):'
 Write-Host '       powershell -ExecutionPolicy Bypass -File .\scripts\instalar-servicio.ps1'

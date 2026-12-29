@@ -43,6 +43,30 @@ Cada paquete contiene: `ohfilter.sys` firmado, `ohfilter.inf`,
 > con otro nombre, p. ej. `package-full-0.4`. Si el 0.5 diera
 > problemas, desinstálalo e instala ese.
 
+## Única ruta vigente y cuarentena de artefactos viejos (B-09)
+
+La **única** ruta de paquete del driver es esta carpeta:
+`ohfilter-full-package.zip.b64` versionado aquí, desempaquetado en
+`driver\packages\listos\package-full\` (ignorado por git, igual que
+cualquier rollback guardado al lado, p. ej. `package-full-0.4`).
+
+Inventario a 2026-12-28 (auditoría, fase 4): en el repo **ya no
+existen** `driver/ohfilter/package/`, `driver/ohfilter-min/` ni
+`driver/ohfilter/ohfilter.inf.txt`, y no hay ningún `.sys`/`.cat`/
+`.cer` suelto bajo `driver/`; solo quedan referencias históricas en
+`docs/` (FASE3-DRIVER-V0, DRIVER-TOOLCHAIN, decisiones) y en
+`driver/README.md`. Si esas rutas reaparecen en un PC son copias
+locales viejas no versionadas: están en cuarentena en `.gitignore`
+(no se suben) y **no hay que instalar desde ahí**; tampoco hace
+falta borrarlas para trabajar, y un rollback local no se toca.
+
+Versiones (B-08): user-mode unificado en `0.5.0`
+(`Directory.Build.props` de la raíz, única fuente; Core ya no sale
+`1.0.0.0`), recurso del `.sys` en `0.5.0.0` (`ohfilter.rc`). El
+`DriverVer` del INF sigue en `12/24/2026,0.1.0.0` a propósito:
+cambiarlo invalida el catálogo firmado `ohfilter.cat`; solo se
+actualiza al regenerar el paquete completo con catálogo nuevo.
+
 ## Cómo probar
 
 ```powershell

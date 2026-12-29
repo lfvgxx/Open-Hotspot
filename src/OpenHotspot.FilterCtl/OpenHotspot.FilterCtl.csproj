@@ -23,8 +23,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ohfilterctl</AssemblyName>
     <RootNamespace>OpenHotspot.FilterCtl</RootNamespace>
-    <Version>0.4.0</Version>
-    <InformationalVersion>0.4.0-fase3-nat-dry-run</InformationalVersion>
+    <!-- Version: unica en Directory.Build.props de la raiz (B-08). -->
   </PropertyGroup>
 
   <ItemGroup>

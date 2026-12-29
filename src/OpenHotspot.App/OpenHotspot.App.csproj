@@ -9,8 +9,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>OpenHotspot</AssemblyName>
     <RootNamespace>OpenHotspot.App</RootNamespace>
-    <Version>0.3.0</Version>
-    <InformationalVersion>0.3.0-fase2-bloque2</InformationalVersion>
+    <!-- Version: unica en Directory.Build.props de la raiz (B-08). -->
     <!-- Fase 2: la app corre sin administrador (asInvoker) y controla el
          servicio Windows OpenHotspot por IPC. El modo directo elevado de
          la fase 1 queda como fallback cuando no hay servicio: la propia

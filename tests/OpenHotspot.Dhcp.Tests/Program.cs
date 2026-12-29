@@ -1000,6 +1000,318 @@ const string Other = "AA:BB:CC:DD:EE:FF";
     }
 }
 
+
+// ---------- Fase 4 auditoria: M-17 prioridad de nombres ----------
+// personalizado > DHCP > mDNS/NetBIOS/LLMNR > Wi-Fi Direct, en sesion
+// e historial, sea cual sea el orden de llegada de los eventos.
+{
+    var log = new HotspotLogger(tempDir);
+    const string mac = "02:11:22:33:44:55";
+
+    // Wi-Fi Direct primero, DHCP despues: gana DHCP y ya no baja.
+    var history = new ClientHistoryStore(
+        Path.Combine(tempDir, Guid.NewGuid() + ".json"), log);
+    var tracker = new ClientTracker(history);
+    tracker.NoteClientEvent(mac, null, "Telefono-Wifi",
+        "asociacion Wi-Fi Direct", log);
+    Check(tracker.Snapshot(true)[0].DeviceName == "Telefono-Wifi",
+        "M-17: sin nada mejor se muestra el nombre Wi-Fi Direct");
+    tracker.NoteClientEvent(mac, "192.168.138.100", "Galaxy-DHCP",
+        "concesion DHCP", log);
+    Check(tracker.Snapshot(true)[0].DeviceName == "Galaxy-DHCP",
+        "M-17: el hostname DHCP sustituye al Wi-Fi Direct");
+    tracker.NoteClientEvent(mac, null, "Otro-Wifi",
+        "asociacion Wi-Fi Direct", log);
+    tracker.NoteName(mac, "Nombre-mDNS"); // resolvedor, sin overwrite
+    Check(tracker.Snapshot(true)[0].DeviceName == "Galaxy-DHCP",
+        "M-17: Wi-Fi Direct ni mDNS pisan despues al hostname DHCP");
+    Check(history.Find(mac)?.DeviceName == "Galaxy-DHCP"
+        && history.Find(mac)?.DeviceNamePriority
+            == (int)ClientNamePriority.Dhcp,
+        "M-17: el historial guarda el mismo nombre y su prioridad");
+    tracker.Rename(mac, "Mi telefono", hotspotActive: true);
+    var renamed = tracker.Snapshot(true)[0];
+    Check(renamed.Name == "Mi telefono"
+        && renamed.DeviceName == "Galaxy-DHCP",
+        "M-17: el personalizado manda al mostrar, sin borrar el DHCP");
+    // Sesion nueva: la asociacion Wi-Fi no tapa el DHCP del historial.
+    tracker.ClearSession();
+    tracker.NoteClientEvent(mac, null, "Otro-Wifi",
+        "asociacion Wi-Fi Direct", log);
+    Check(tracker.Snapshot(true)[0].DeviceName == "Galaxy-DHCP",
+        "M-17: en sesion nueva el historial DHCP gana al Wi-Fi Direct");
+
+    // DHCP primero: nada debil lo baja despues.
+    var history2 = new ClientHistoryStore(
+        Path.Combine(tempDir, Guid.NewGuid() + ".json"), log);
+    var tracker2 = new ClientTracker(history2);
+    tracker2.NoteClientEvent(mac, "192.168.138.101", "PC-DHCP",
+        "concesion DHCP", log);
+    tracker2.NoteClientEvent(mac, null, "PC-Wifi",
+        "asociacion Wi-Fi Direct", log);
+    tracker2.NoteName(mac, "PC-mDNS");
+    Check(tracker2.Snapshot(true)[0].DeviceName == "PC-DHCP"
+        && history2.Find(mac)?.DeviceName == "PC-DHCP",
+        "M-17: DHCP primero resiste Wi-Fi Direct y mDNS posteriores");
+
+    // Escalera completa: Wi-Fi -> resolvedor -> DHCP.
+    var history3 = new ClientHistoryStore(
+        Path.Combine(tempDir, Guid.NewGuid() + ".json"), log);
+    var tracker3 = new ClientTracker(history3);
+    tracker3.NoteClientEvent(mac, null, "Solo-Wifi",
+        "asociacion Wi-Fi Direct", log);
+    tracker3.NoteName(mac, "Nombre-Resolver");
+    Check(tracker3.Snapshot(true)[0].DeviceName == "Nombre-Resolver",
+        "M-17: mDNS/NetBIOS mejora el nombre Wi-Fi Direct");
+    tracker3.NoteName(mac, "Nombre-DHCP", overwriteExisting: true);
+    Check(tracker3.Snapshot(true)[0].DeviceName == "Nombre-DHCP"
+        && history3.Find(mac)?.DeviceName == "Nombre-DHCP",
+        "M-17: DHCP mejora el nombre del resolvedor");
+}
+
+// ---------- Fase 4 auditoria: M-12 historial acotado y E/S diferida ----------
+{
+    var log = new HotspotLogger(tempDir);
+    string path = Path.Combine(tempDir, Guid.NewGuid() + ".json");
+    var history = new ClientHistoryStore(path, log);
+    DateTimeOffset t0 = DateTimeOffset.Now.AddDays(-2);
+
+    // NoteSeen es memoria: sin PersistIfNeeded no hay archivo.
+    history.NoteSeen("02:00:00:00:00:01", "192.168.138.100", true, t0);
+    Check(!File.Exists(path),
+        "M-12: NoteSeen no escribe en disco (E/S fuera del lock)");
+    history.PersistIfNeeded();
+    Check(File.Exists(path),
+        "M-12: PersistIfNeeded escribe el historial diferido");
+
+    // Cupo con poda: el renombrado antiguo se conserva, los demas
+    // antiguos sin nombre personalizado salen, el reciente queda.
+    const string renamedMac = "02:00:00:00:00:02";
+    history.Rename(renamedMac, "Equipo de Leo");
+    history.NoteSeen(renamedMac, "192.168.138.101", true, t0);
+    string lastMac = "";
+    for (int i = 0; i < ClientHistoryStore.MaxRecords + 100; i++)
+    {
+        lastMac = $"02:01:{i >> 16:X2}:{(i >> 8) & 0xFF:X2}:{i & 0xFF:X2}:{(i * 7) & 0xFF:X2}";
+        history.NoteSeen(
+            lastMac, "192.168.138.102", true, t0.AddSeconds(i + 1));
+    }
+    var snapshot = history.Snapshot();
+    Check(snapshot.Count <= ClientHistoryStore.MaxRecords,
+        $"M-12: historial acotado a {ClientHistoryStore.MaxRecords} "
+        + $"(quedan {snapshot.Count})");
+    Check(history.Find(renamedMac)?.CustomName == "Equipo de Leo",
+        "M-12: la poda conserva el registro con nombre personalizado");
+    Check(history.Find(lastMac) is not null,
+        "M-12: la poda conserva el cliente visto mas recientemente");
+    Check(history.Find("02:01:00:00:00:00") is null,
+        "M-12: la poda retira los antiguos sin nombre personalizado");
+    history.Flush();
+    var reloaded = new ClientHistoryStore(path, log);
+    Check(reloaded.Snapshot().Count == snapshot.Count
+        && reloaded.Find(renamedMac)?.CustomName == "Equipo de Leo",
+        "M-12: el historial podado persiste y recarga igual");
+}
+
+// ---------- Fase 4 auditoria: M-12 retencion/rotacion de logs ----------
+{
+    string dir = Path.Combine(tempDir, "logs-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    var now = new DateTime(2026, 12, 28, 12, 0, 0);
+    string current = Path.Combine(dir, "openhotspot-20261228.log");
+    string old = Path.Combine(dir, "openhotspot-20260101.log");
+    string recent = Path.Combine(dir, "openhotspot-20261220.log");
+    File.WriteAllText(current, new string('c', 100));
+    File.WriteAllText(old, new string('o', 100));
+    File.WriteAllText(recent, new string('r', 100));
+
+    int deleted = HotspotLogger.PruneLogs(
+        dir, current, now, TimeSpan.FromDays(30), long.MaxValue);
+    Check(deleted == 1 && !File.Exists(old)
+        && File.Exists(recent) && File.Exists(current),
+        "M-12: logs de mas de 30 dias borrados, recientes y actual quedan");
+
+    string mid = Path.Combine(dir, "openhotspot-20261221.log");
+    File.WriteAllText(mid, new string('m', 100));
+    deleted = HotspotLogger.PruneLogs(
+        dir, current, now, TimeSpan.FromDays(365), maxTotalBytes: 150);
+    Check(deleted == 2 && File.Exists(current)
+        && !File.Exists(recent) && !File.Exists(mid),
+        "M-12: por tamano total salen los mas antiguos, nunca el actual");
+
+    string big = Path.Combine(dir, "openhotspot-20261228.log");
+    File.WriteAllText(big, new string('b', 2048));
+    Check(HotspotLogger.RotateIfOversized(big, 1024, now)
+        && !File.Exists(big)
+        && Directory.GetFiles(dir, "openhotspot-20261228-*.log").Length == 1,
+        "M-12: log del dia oversize rota con la hora");
+    File.WriteAllText(big, "pequeno");
+    Check(!HotspotLogger.RotateIfOversized(big, 1024, now)
+        && File.Exists(big),
+        "M-12: log del dia pequeno no rota");
+}
+
+// ---------- Fase 4 auditoria: B-01 hostnames DHCP acotados ----------
+{
+    // Cupo duro/LRU: rotar chaddr con hostname no crece sin fin.
+    using DhcpServer server = new(
+        new DhcpServerOptions
+        {
+            ServerAddress = IPAddress.Parse("192.168.138.1"),
+            SubnetMask = IPAddress.Parse("255.255.255.0"),
+            PoolStart = IPAddress.Parse("192.168.138.100"),
+            PoolEnd = IPAddress.Parse("192.168.138.200"),
+            DnsServers = new[] { IPAddress.Parse("192.168.138.1") },
+            LeaseStorePath = Path.Combine(tempDir, Guid.NewGuid() + ".json"),
+            MaxPacketsPerSecond = 10000,
+            MaxNewClientsPerMinute = 0,
+        },
+        new HotspotLogger(tempDir));
+    for (int i = 0; i < 600; i++)
+    {
+        string mac = $"02:02:{(i >> 16) & 0xFF:X2}:{(i >> 8) & 0xFF:X2}:{i & 0xFF:X2}:{(i * 13) & 0xFF:X2}";
+        server.TryHandlePacket(ClientPacket(1, mac), null, 0, out _);
+    }
+    Check(server.TrackedHostnameCount <= 512,
+        $"B-01: hostnames rastreados acotados ({server.TrackedHostnameCount} <= 512)");
+
+    // Purga al expirar la concesion: el hostname se anuncia de nuevo
+    // cuando el cliente vuelve, no queda retenido para siempre.
+    DateTimeOffset now = new(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
+    using DhcpServer expiring = new(
+        new DhcpServerOptions
+        {
+            ServerAddress = IPAddress.Parse("192.168.138.1"),
+            SubnetMask = IPAddress.Parse("255.255.255.0"),
+            PoolStart = IPAddress.Parse("192.168.138.100"),
+            PoolEnd = IPAddress.Parse("192.168.138.200"),
+            DnsServers = new[] { IPAddress.Parse("192.168.138.1") },
+            LeaseStorePath = Path.Combine(tempDir, Guid.NewGuid() + ".json"),
+            LeaseTime = TimeSpan.FromMinutes(1),
+            ExpiredLeaseRetention = TimeSpan.Zero,
+        },
+        new HotspotLogger(tempDir),
+        () => now);
+    int hostnameEvents = 0;
+    expiring.HostnameDiscovered += (_, e) =>
+    {
+        if (e.MacAddress == Phone)
+            hostnameEvents++;
+    };
+    expiring.TryHandlePacket(
+        ClientPacket(3, Phone, requestedIp: "192.168.138.100"),
+        null, 0, out _);
+    Check(hostnameEvents == 1 && expiring.TrackedHostnameCount == 1,
+        "B-01: hostname anunciado una vez al conceder");
+    now += TimeSpan.FromMinutes(2); // lease expirada + retencion 0
+    expiring.TryHandlePacket(ClientPacket(1, Other), null, 0, out _);
+    expiring.TryHandlePacket(
+        ClientPacket(3, Phone, requestedIp: "192.168.138.100"),
+        null, 0, out _);
+    Check(hostnameEvents == 2,
+        "B-01: tras expirar la concesion el hostname se purga y reanuncia");
+}
+
+// ---------- Fase 4 auditoria: B-11 timeout cooperativo del resolvedor ----------
+{
+    bool cancellationSeen = false;
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    ClientNameResolver.Result? slow = await ClientNameResolver.TryAsync(
+        "test",
+        async token =>
+        {
+            try
+            {
+                await Task.Delay(10000, token);
+                return "tarde";
+            }
+            catch (OperationCanceledException)
+            {
+                cancellationSeen = true;
+                throw;
+            }
+        },
+        TimeSpan.FromMilliseconds(100));
+    watch.Stop();
+    Check(slow is null && watch.ElapsedMilliseconds < 2000,
+        $"B-11: intento lento cortado por timeout ({watch.ElapsedMilliseconds} ms)");
+    // La cancelacion llega al intento abandonado (no queda huerfano).
+    for (int i = 0; i < 50 && !cancellationSeen; i++)
+        await Task.Delay(20);
+    Check(cancellationSeen,
+        "B-11: el token del intento se cancela al vencer el timeout");
+
+    // Intento que ignora el token y falla despues: TryAsync devuelve
+    // ya y la excepcion queda observada por la continuacion.
+    bool faulted = false;
+    ClientNameResolver.Result? stubborn = await ClientNameResolver.TryAsync(
+        "test",
+        async _ =>
+        {
+            await Task.Delay(200);
+            faulted = true;
+            throw new InvalidOperationException("fallo tardio");
+        },
+        TimeSpan.FromMilliseconds(50));
+    Check(stubborn is null,
+        "B-11: intento que ignora el token no bloquea al llamante");
+    for (int i = 0; i < 50 && !faulted; i++)
+        await Task.Delay(20);
+    await Task.Delay(100); // margen a la continuacion observadora
+    Check(faulted, "B-11: la tarea abandonada termina observada");
+
+    ClientNameResolver.Result? fast = await ClientNameResolver.TryAsync(
+        "test", _ => Task.FromResult<string?>("Equipo.local"),
+        TimeSpan.FromSeconds(1));
+    Check(fast?.Name == "Equipo",
+        "B-11: intento rapido devuelve el nombre saneado");
+}
+
+
+// B-02: oyente pasivo DHCP fail-closed por interfaz, dedupe y rate limit.
+{
+    var discovered = new List<(string Mac, string Name)>();
+    using var listener = new DhcpNameListener(
+        new HotspotLogger(tempDir),
+        (mac, name) => { discovered.Add((mac, name)); return true; });
+    var now = DateTimeOffset.UtcNow;
+    listener.Clock = () => now;
+    byte[] packet = ClientPacket(1, Phone);
+    var scope = IPAddress.Parse("192.168.138.1");
+    var source = new IPEndPoint(IPAddress.Parse("0.0.0.0"), 68);
+
+    listener.HandlePacket(packet, source, 0, scope, 16);
+    Check(discovered.Count == 0,
+        "B-02: interfaz 0 con downstream conocido se descarta (fail-closed)");
+    listener.HandlePacket(packet, source, 20, scope, 16);
+    Check(discovered.Count == 0,
+        "B-02: interfaz ajena se descarta");
+    listener.HandlePacket(packet, source, 16, scope, 16);
+    Check(discovered.Count == 1,
+        "B-02: interfaz downstream anuncia el hostname");
+    listener.HandlePacket(packet, source, 16, scope, 16);
+    Check(discovered.Count == 1,
+        "B-02: renovacion repetida dentro de 1 min se deduplica");
+    now = now.AddMinutes(2);
+    listener.HandlePacket(packet, source, 16, scope, 16);
+    Check(discovered.Count == 2,
+        "B-02: pasado el dedupe vuelve a anunciar");
+
+    // Rate limit: 120 anuncios distintos por minuto como maximo.
+    var many = new List<string>();
+    using var limited = new DhcpNameListener(
+        new HotspotLogger(tempDir),
+        (mac, name) => { many.Add(mac); return true; });
+    limited.Clock = () => now;
+    for (int i = 0; i < 130; i++)
+    {
+        string mac = $"02:00:00:00:{i >> 8:X2}:{i & 0xFF:X2}";
+        limited.HandlePacket(ClientPacket(1, mac), source, 16, scope, 16);
+    }
+    Check(many.Count == 120,
+        $"B-02: rate limit 120/min (anunciados {many.Count})");
+}
+
 Console.WriteLine();
 Console.WriteLine($"DHCP: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

@@ -28,6 +28,63 @@ $Work = Join-Path $env:TEMP "oh-wdk-nuget"
 New-Item -ItemType Directory -Force $Work, $OutDir | Out-Null
 
 # --- 1. Kits WDK/SDK desde NuGet oficial (flat container) ---
+# Verificacion de los .nupkg descargados (auditoria 2026-12-28, B-10:
+# antes se desempaquetaban sin comprobar nada). Dos capas:
+#  a) Estructural, siempre: el paquete debe traer firma de NuGet
+#     (.signature.p7s; los de Microsoft van firmados) y un .nuspec
+#     cuyo id y version coinciden con lo pedido. Detecta descargas
+#     truncadas/sustituidas por otro paquete, no un compromiso total
+#     de nuget.org.
+#  b) Hash fijado, cuando este relleno: $ExpectedSha256 con el
+#     SHA-256 esperado por paquete+version. PENDIENTE rellenarlo:
+#     en la fase 4 no habia hashes conocidos en el repo ni forma de
+#     verificarlos desde el entorno de trabajo, y no se inventan.
+#     El script imprime el SHA-256 de cada descarga en el log de CI;
+#     para fijarlo, contrastar ese valor con el hash publicado en la
+#     pagina del paquete en nuget.org (no copiarlo a ciegas de la
+#     primera descarga) y anadirlo aqui. Con la tabla vacia avisa.
+# La cache en $env:TEMP (paquete ya desempaquetado) no se reverifica:
+# en CI el runner es efimero y siempre descarga; en local, borrar
+# $env:TEMP\oh-wdk-nuget fuerza descarga + verificacion.
+$ExpectedSha256 = @{
+    # "microsoft.windows.wdk.x64.10.0.26100.6584"     = "<sha256>"
+    # "microsoft.windows.sdk.cpp.10.0.26100.6584"     = "<sha256>"
+    # "microsoft.windows.sdk.cpp.x64.10.0.26100.6584" = "<sha256>"
+}
+function Assert-Nupkg {
+    param([string]$Path, [string]$Id, [string]$Version)
+    $hash = (Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "  SHA256 $hash"
+    $clave = "$Id.$Version"
+    if ($ExpectedSha256.ContainsKey($clave)) {
+        if ($hash -ne $ExpectedSha256[$clave].ToLowerInvariant()) {
+            throw "SHA-256 no coincide para $clave (esperado $($ExpectedSha256[$clave]), obtenido $hash). No se desempaqueta."
+        }
+        Write-Host "  Hash fijado verificado."
+    } else {
+        Write-Host "  AVISO B-10: sin hash fijado para $clave; solo verificacion estructural."
+    }
+    try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $nombres = @($zip.Entries | ForEach-Object { $_.FullName })
+        if ($nombres -notcontains ".signature.p7s") {
+            throw "$clave no trae firma de paquete NuGet (.signature.p7s). No se desempaqueta."
+        }
+        $nuspec = $zip.Entries | Where-Object { $_.FullName -ieq "$Id.nuspec" } | Select-Object -First 1
+        if (-not $nuspec) { throw "$clave no trae $Id.nuspec. No se desempaqueta." }
+        $lector = New-Object System.IO.StreamReader($nuspec.Open())
+        try { [xml]$xml = $lector.ReadToEnd() } finally { $lector.Dispose() }
+        $idReal = $xml.SelectSingleNode("//*[local-name()='metadata']/*[local-name()='id']").InnerText
+        $verReal = $xml.SelectSingleNode("//*[local-name()='metadata']/*[local-name()='version']").InnerText
+        if ($idReal -ine $Id -or $verReal -ne $Version) {
+            throw "Nuspec inesperado: id=$idReal version=$verReal (pedido $Id $Version). No se desempaqueta."
+        }
+        Write-Host "  Firma de paquete presente; nuspec $idReal $verReal OK."
+    } finally {
+        $zip.Dispose()
+    }
+}
 $pkgs = @(
     "microsoft.windows.wdk.x64",
     "microsoft.windows.sdk.cpp",
@@ -39,7 +96,8 @@ foreach ($p in $pkgs) {
     $nupkg = Join-Path $Work "$p.$KitVersion.nupkg"
     $url = "https://api.nuget.org/v3-flatcontainer/$p/$KitVersion/$p.$KitVersion.nupkg"
     Write-Host "Descargando $url"
-    Invoke-WebRequest -Uri $url -OutFile $nupkg
+    Invoke-WebRequest -Uri $url -OutFile $nupkg -UseBasicParsing
+    Assert-Nupkg -Path $nupkg -Id $p -Version $KitVersion
     Expand-Archive -Path $nupkg -DestinationPath $dest -Force
 }
 $Wdk = Join-Path $Work "microsoft.windows.wdk.x64\c"

@@ -838,5 +838,192 @@ NatEngine NewEngine(NatOptions? extra = null) => new(
         "A-08 motor: cliente legitimo sigue traduciendo");
 }
 
+{
+    // M-08: ping hairpin completo. B tiene mapeo ICMP; A hace ping
+    // a la IP externa con el identificador externo de B; B responde
+    // y A debe recibir el reply con SU identificador original, sin
+    // que el reply cree un mapeo espurio del que responde.
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    var bEcho = nat.TranslateOutbound(
+        IcmpEcho(ClientB, Server, 8, 0x1111, new byte[] { 1 }));
+    int bExternalId = Get16(bEcho.Packet!, 24);
+    Check(bEcho.Translated && bExternalId is >= 32768 and <= 49151,
+        "M-08: B abre mapeo ICMP en el rango dedicado");
+
+    var request = nat.TranslateOutbound(
+        IcmpEcho(ClientA, Ext, 8, bExternalId, new byte[] { 2, 3 }));
+    Check(request.Translated && request.Hairpin
+        && GetIp(request.Packet!, 12) == Ext
+        && GetIp(request.Packet!, 16) == ClientB
+        && IpChecksumOk(request.Packet!) && L4ChecksumOk(request.Packet!),
+        "M-08: echo request hairpin llega a B desde la IP externa");
+    int aExternalId = Get16(request.Packet!, 24);
+    Check(aExternalId != bExternalId,
+        "M-08: a B le llega el identificador externo del emisor A");
+    Eq(2, nat.Statistics.ActiveMappings,
+        "M-08: dos mapeos tras el request (B y emisor A)");
+    long createdBeforeReply = nat.Statistics.MappingsCreated;
+
+    var reply = nat.TranslateOutbound(
+        IcmpEcho(ClientB, Ext, 0, aExternalId, new byte[] { 2, 3 }));
+    Check(reply.Translated && reply.Hairpin
+        && reply.Packet![20] == 0
+        && GetIp(reply.Packet!, 12) == Ext
+        && GetIp(reply.Packet!, 16) == ClientA
+        && IpChecksumOk(reply.Packet!) && L4ChecksumOk(reply.Packet!),
+        "M-08: echo reply hairpin vuelve a A desde la IP externa");
+    Eq(bExternalId, Get16(reply.Packet!, 24),
+        "M-08: reply con el identificador original de A restaurado");
+    Eq(2, nat.Statistics.ActiveMappings,
+        "M-08: el reply no crea mapeo espurio");
+    Eq(createdBeforeReply, nat.Statistics.MappingsCreated,
+        "M-08: el reply no consume cuota de mapeos");
+
+    // Un segundo reply identico tampoco crea mapeo.
+    Check(nat.TranslateOutbound(
+            IcmpEcho(ClientB, Ext, 0, aExternalId, new byte[] { 2, 3 }))
+        .Translated
+        && nat.Statistics.MappingsCreated == createdBeforeReply,
+        "M-08: replies repetidos sin mapeos nuevos");
+
+    // Echo reply hacia un servidor externo (no hairpin): reusa el
+    // mapeo de B y sale por upstream con su identificador externo.
+    var replyOut = nat.TranslateOutbound(
+        IcmpEcho(ClientB, Server, 0, 0x1111, new byte[] { 1 }));
+    Check(replyOut.Translated && !replyOut.Hairpin
+        && GetIp(replyOut.Packet!, 12) == Ext
+        && Get16(replyOut.Packet!, 24) == bExternalId,
+        "M-08: echo reply a servidor externo no se trata como hairpin");
+}
+{
+    // M-05: victima NO sembrada, solo aprendida por captura. Un
+    // atacante con su IP y otra MAC no sobrescribe la tabla, no
+    // crea mapeos a su nombre ni desvia respuestas/hairpin; solo
+    // una concesion DHCP autoritativa (LearnClient) cambia la MAC.
+    byte[] Mac4(string s) => s.Split(':').Select(x => Convert.ToByte(x, 16)).ToArray();
+    byte[] Frame4(byte[] dst, byte[] src, ushort type, byte[] payload)
+    {
+        var f = new byte[14 + payload.Length];
+        dst.CopyTo(f, 0); src.CopyTo(f, 6); Put16(f, 12, type);
+        payload.CopyTo(f, 14);
+        return f;
+    }
+    var apMac = Mac4("02:00:00:00:00:01");
+    var upMac = Mac4("02:00:00:00:00:02");
+    var victimMac = Mac4("02:00:00:00:00:0A");
+    var clientBMac = Mac4("02:00:00:00:00:0B");
+    var attackerMac = Mac4("02:00:00:00:00:66");
+    var newOwnerMac = Mac4("02:00:00:00:00:0C");
+    var gwMac = Mac4("02:00:00:00:00:FE");
+    const string ClientC = "192.168.138.163";
+    var nat = NewEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "192.168.138.0/24",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    var router = new NatFrameRouter(new NatRouterConfig
+    {
+        GatewayAddress = IPAddress.Parse("192.168.138.1"),
+        InternalNetworkCidr = "192.168.138.0/24",
+        ExternalAddress = IPAddress.Parse(Ext),
+        UpstreamNetworkCidr = "192.168.1.0/24",
+        UpstreamGateway = IPAddress.Parse("192.168.1.1"),
+        DownstreamIfIndex = 10, DownstreamNetLuid = 100,
+        DownstreamMac = apMac,
+        UpstreamIfIndex = 20, UpstreamNetLuid = 200,
+        UpstreamMac = upMac,
+    }, nat, ip => ip.ToString() == "192.168.1.1" ? gwMac : null);
+    CapturedFrame Down(byte[] f) => new(CapturedDirection.Rx, 10, 100, f);
+    CapturedFrame Up(byte[] f) => new(CapturedDirection.Rx, 20, 200, f);
+
+    // La victima sale sin sembrar: se aprende por captura.
+    var legit = router.Process(Down(Frame4(apMac, victimMac, 0x0800,
+        Udp(ClientA, Server, 50000, 53, new byte[] { 1 }))));
+    Eq(RouteDecisionKind.InjectUpstream, legit.Kind,
+        "M-05: victima no sembrada sale y se aprende por captura");
+    int mapped = Get16(legit.FrameToInject!, 14 + 20);
+    long createdBeforeAttack = nat.Statistics.MappingsCreated;
+
+    // Atacante: misma IP, otra MAC, hacia fuera.
+    Eq(RouteDecisionKind.DropMalformed, router.Process(Down(
+        Frame4(apMac, attackerMac, 0x0800,
+            Udp(ClientA, Server, 50001, 53, new byte[] { 1 })))).Kind,
+        "M-05: salida suplantando IP aprendida no sembrada descartada");
+    Eq(createdBeforeAttack, nat.Statistics.MappingsCreated,
+        "M-05: el atacante no crea mapeo a nombre de la victima");
+
+    // ARP poison del atacante para la IP de la victima.
+    var arp = new byte[28];
+    Put16(arp, 0, 1); Put16(arp, 2, 0x0800); arp[4] = 6; arp[5] = 4;
+    Put16(arp, 6, 2); attackerMac.CopyTo(arp, 8);
+    Ip(ClientA).CopyTo(arp, 14); Ip("192.168.138.1").CopyTo(arp, 24);
+    router.Process(Down(Frame4(apMac, attackerMac, 0x0806, arp)));
+
+    // La respuesta sigue yendo a la MAC de la victima.
+    var inbound = router.Process(Up(Frame4(upMac, gwMac, 0x0800,
+        Udp(Server, Ext, 53, mapped, new byte[] { 7 }))));
+    Check(inbound.Kind == RouteDecisionKind.InjectDownstream
+        && inbound.FrameToInject![..6].SequenceEqual(victimMac),
+        "M-05: respuesta a la victima, sin desviar al atacante");
+
+    // Hairpin suplantado contra el mapeo de B: descartado; el
+    // legitimo de la victima sigue entrando.
+    var bOut = router.Process(Down(Frame4(apMac, clientBMac, 0x0800,
+        Udp(ClientB, Server, 51000, 53, new byte[] { 1 }))));
+    int bPort = Get16(bOut.FrameToInject!, 14 + 20);
+    Eq(RouteDecisionKind.DropMalformed, router.Process(Down(
+        Frame4(apMac, attackerMac, 0x0800,
+            Udp(ClientA, Ext, 52000, bPort, new byte[] { 3 })))).Kind,
+        "M-05: hairpin suplantando IP aprendida descartado");
+    var hairpin = router.Process(Down(Frame4(apMac, victimMac, 0x0800,
+        Udp(ClientA, Ext, 52000, bPort, new byte[] { 3 }))));
+    Check(hairpin.Kind == RouteDecisionKind.InjectDownstream
+        && hairpin.Hairpin
+        && hairpin.FrameToInject![..6].SequenceEqual(clientBMac),
+        "M-05: hairpin legitimo de la victima sigue funcionando");
+
+    // Solo DHCP autoritativo cambia la MAC: la IP se reasigna a
+    // otro cliente y su trafico pasa; la MAC anterior ya no.
+    router.LearnClient(IPAddress.Parse(ClientA), newOwnerMac);
+    Eq(RouteDecisionKind.InjectUpstream, router.Process(Down(
+        Frame4(apMac, newOwnerMac, 0x0800,
+            Udp(ClientA, Server, 50002, 53, new byte[] { 1 })))).Kind,
+        "M-05: tras concesion DHCP, el nuevo dueno de la IP sale");
+    Eq(RouteDecisionKind.DropMalformed, router.Process(Down(
+        Frame4(apMac, victimMac, 0x0800,
+            Udp(ClientA, Server, 50003, 53, new byte[] { 1 })))).Kind,
+        "M-05: la MAC anterior queda rechazada tras la reasignacion");
+    var inbound2 = router.Process(Up(Frame4(upMac, gwMac, 0x0800,
+        Udp(Server, Ext, 53, mapped, new byte[] { 7 }))));
+    Check(inbound2.Kind == RouteDecisionKind.InjectDownstream
+        && inbound2.FrameToInject![..6].SequenceEqual(newOwnerMac),
+        "M-05: respuestas a la MAC sembrada por DHCP");
+
+    // Siembra al arrancar con concesiones activas: aunque el
+    // atacante se hubiera aprendido primero para una IP, la
+    // siembra autoritativa manda y el atacante queda fuera.
+    router.Process(Down(Frame4(apMac, attackerMac, 0x0800,
+        Udp(ClientC, Server, 50000, 53, new byte[] { 1 }))));
+    router.LearnClient(IPAddress.Parse(ClientC), victimMac);
+    Eq(RouteDecisionKind.DropMalformed, router.Process(Down(
+        Frame4(apMac, attackerMac, 0x0800,
+            Udp(ClientC, Server, 50001, 53, new byte[] { 1 })))).Kind,
+        "M-05: siembra DHCP al arrancar desplaza al atacante aprendido");
+    Eq(RouteDecisionKind.InjectUpstream, router.Process(Down(
+        Frame4(apMac, victimMac, 0x0800,
+            Udp(ClientC, Server, 50002, 53, new byte[] { 1 })))).Kind,
+        "M-05: el cliente sembrado al arrancar sale con normalidad");
+}
+
 Console.WriteLine($"NAT tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;

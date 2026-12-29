@@ -278,20 +278,6 @@ internal sealed class IcsManager : IDisposable
         }
     }
 
-    private bool IsSharingNow(IcsConnection connection)
-    {
-        dynamic config = GetIndexed(
-            "INetSharingConfigurationForINetConnection", connection.ComConnection);
-        try
-        {
-            return Convert.ToBoolean(config.SharingEnabled);
-        }
-        finally
-        {
-            Com.Release((object)config);
-        }
-    }
-
     public void Dispose()
     {
         if (_disposed)
@@ -356,20 +342,32 @@ internal sealed class IcsManager : IDisposable
     // ---- Activar / desactivar el par, con reparación ----
 
     /// <summary>
+    /// Estado ICS original de una conexión antes de tocarla (M-11):
+    /// habilitado y tipo. Type es null si estaba deshabilitado o si
+    /// Windows no dejó leer el tipo estando habilitado.
+    /// </summary>
+    private readonly record struct IcsSharingState(bool Enabled, int? Type);
+
+    /// <summary>
     /// Activa ICS: upstream como pública (0) y downstream como privada (1).
     /// Reutiliza si ya estaba exactamente así; normaliza si el par tenía los
     /// tipos cambiados; se niega si ICS está activo en otra conexión ajena.
     /// Ante 0x80040201 aplica la reparación de la fase 0 (limpiar banderas
     /// WMI y reintentar; luego reiniciar SharedAccess y último intento).
-    /// Si todo falla, revierte lo que hubiera activado en este intento.
+    /// Si todo falla, restaura el estado original completo del par (M-11).
     /// </summary>
     internal static IcsActivation EnablePair(
         string upstreamName, string upstreamGuid,
         string downstreamName, string downstreamGuid,
         HotspotLogger log)
     {
-        bool? upstreamWasSharing = null;
-        bool? downstreamWasSharing = null;
+        // Estado completo previo a la primera modificación (M-11):
+        // si el par compartía con el tipo incorrecto y la activación
+        // falla tras normalizarlo, RestorePair debe dejarlo como
+        // estaba (habilitado con su tipo), no apagado. Se captura
+        // una sola vez: las etapas de reparación no lo pisan.
+        IcsSharingState? upstreamOriginal = null;
+        IcsSharingState? downstreamOriginal = null;
 
         // Etapa 0: intento normal. Etapa 1: tras limpiar banderas WMI.
         // Etapa 2: tras reiniciar el servicio SharedAccess.
@@ -402,8 +400,12 @@ internal sealed class IcsManager : IDisposable
                         Diagnostics.IcsInUseElsewhereMessage(elsewhere));
                 }
 
-                upstreamWasSharing ??= upstream.Info.SharingEnabled;
-                downstreamWasSharing ??= downstream.Info.SharingEnabled;
+                upstreamOriginal ??= new IcsSharingState(
+                    upstream.Info.SharingEnabled,
+                    upstream.Info.SharingEnabled ? upstream.SharingType : null);
+                downstreamOriginal ??= new IcsSharingState(
+                    downstream.Info.SharingEnabled,
+                    downstream.Info.SharingEnabled ? downstream.SharingType : null);
 
                 if (upstream.IsSharingPublic && downstream.IsSharingPrivate)
                 {
@@ -446,10 +448,25 @@ internal sealed class IcsManager : IDisposable
                     manager.EnableSharing(downstream, IcsPrivate);
                 }
 
-                if (!manager.IsSharingNow(upstream) || !manager.IsSharingNow(downstream))
+                // Verificación del estado final completo (M-11): no
+                // basta SharingEnabled; el tipo debe ser el pedido
+                // (upstream pública, downstream privada), releído de
+                // una enumeración fresca.
+                List<IcsConnection> after = manager.Enumerate();
+                IcsConnection? upstreamAfter = Find(
+                    after, upstream.Info.Guid, upstream.Info.Name);
+                IcsConnection? downstreamAfter = Find(
+                    after, downstream.Info.Guid, downstream.Info.Name);
+                if (upstreamAfter is not { IsSharingPublic: true }
+                    || downstreamAfter is not { IsSharingPrivate: true })
                 {
                     throw new InvalidOperationException(
-                        "EnableSharing no confirmó que ICS quedara activo en ambas conexiones.");
+                        "EnableSharing no confirmó el estado final de ICS " +
+                        $"(upstream «{upstream.Info.Name}»: " +
+                        $"{DescribeState(upstreamAfter)}; downstream " +
+                        $"«{downstream.Info.Name}»: " +
+                        $"{DescribeState(downstreamAfter)}; se esperaba " +
+                        "pública/privada respectivamente).");
                 }
 
                 log.Info("ICS activado correctamente en el par upstream/downstream.");
@@ -479,13 +496,13 @@ internal sealed class IcsManager : IDisposable
             catch (HotspotException)
             {
                 RestorePair(upstreamName, upstreamGuid, downstreamName, downstreamGuid,
-                    upstreamWasSharing, downstreamWasSharing, log);
+                    upstreamOriginal, downstreamOriginal, log);
                 throw;
             }
             catch (Exception ex)
             {
                 RestorePair(upstreamName, upstreamGuid, downstreamName, downstreamGuid,
-                    upstreamWasSharing, downstreamWasSharing, log);
+                    upstreamOriginal, downstreamOriginal, log);
                 throw new HotspotException(
                     "IcsEnableFailed",
                     "No se pudo activar el uso compartido de internet (ICS) entre " +
@@ -508,14 +525,28 @@ internal sealed class IcsManager : IDisposable
         ex.HResult == HResultIcsStaleFlags
         || ex.InnerException is COMException inner && inner.HResult == HResultIcsStaleFlags;
 
+    private static string DescribeState(IcsConnection? connection) =>
+        connection is null
+            ? "conexión no encontrada"
+            : connection.Info.SharingEnabled
+                ? $"compartiendo (tipo {connection.SharingType?.ToString() ?? "?"})"
+                : "sin compartir";
+
     /// <summary>
-    /// Reversión best-effort tras un EnablePair fallido: desactiva ICS solo
-    /// en las conexiones del par que no compartían antes de este intento.
+    /// Reversión best-effort tras un EnablePair fallido (M-11):
+    /// restaura el estado completo original (habilitado + tipo) de
+    /// cada conexión del par. Antes solo se desactivaba lo que no
+    /// compartía, así que una conexión que compartía con el tipo
+    /// incorrecto quedaba apagada tras normalizarla y fallar. Si el
+    /// estado original no se llegó a capturar (null: el fallo fue
+    /// antes de enumerar el par) no se toca esa conexión. Al final
+    /// se relee el estado y se registra si no coincide.
     /// </summary>
     private static void RestorePair(
         string upstreamName, string upstreamGuid,
         string downstreamName, string downstreamGuid,
-        bool? upstreamWasSharing, bool? downstreamWasSharing,
+        IcsSharingState? upstreamOriginal,
+        IcsSharingState? downstreamOriginal,
         HotspotLogger log)
     {
         try
@@ -524,22 +555,105 @@ internal sealed class IcsManager : IDisposable
             if (!manager.SharingInstalled)
                 return;
 
-            List<IcsConnection> connections = manager.Enumerate();
-
-            void Restore(string guid, string name, bool? wasSharing)
+            var targets = new[]
             {
-                if (wasSharing != false)
-                    return; // compartía antes (o no se sabe): no tocar
-                IcsConnection? conn = Find(connections, guid, name);
-                if (conn is { Info.SharingEnabled: true })
+                (Guid: upstreamGuid, Name: upstreamName,
+                    Original: upstreamOriginal, FallbackType: IcsPublic),
+                (Guid: downstreamGuid, Name: downstreamName,
+                    Original: downstreamOriginal, FallbackType: IcsPrivate),
+            };
+
+            // Fase 1: desactivar lo que no coincida con el original
+            // (quedó activado por nosotros, o con tipo cambiado).
+            // Desactivar todo antes de reactivar evita conflictos de
+            // tipo público/privado entre las dos conexiones.
+            List<IcsConnection> connections = manager.Enumerate();
+            foreach (var target in targets)
+            {
+                if (target.Original is not { } original)
+                    continue;
+                IcsConnection? conn = Find(connections, target.Guid, target.Name);
+                if (conn is null)
                 {
-                    log.Info($"Revirtiendo ICS en «{conn.Info.Name}» tras el fallo de activación.");
-                    manager.DisableSharing(conn);
+                    log.Warn(
+                        $"Al revertir ICS, «{target.Name}» ya no existe; " +
+                        "no se puede restaurar su estado original " +
+                        $"({(original.Enabled ? $"compartiendo, tipo {original.Type?.ToString() ?? "?"}" : "sin compartir")}).");
+                    continue;
+                }
+                bool matches = original.Enabled
+                    ? conn.Info.SharingEnabled
+                      && (original.Type is null
+                          || conn.SharingType == original.Type)
+                    : !conn.Info.SharingEnabled;
+                if (!matches && conn.Info.SharingEnabled)
+                {
+                    log.Info(
+                        $"Revirtiendo ICS en «{conn.Info.Name}» tras el " +
+                        $"fallo de activación (está {DescribeState(conn)}).");
+                    try { manager.DisableSharing(conn); }
+                    catch (Exception ex)
+                    {
+                        log.Error(
+                            $"No se pudo desactivar ICS en «{conn.Info.Name}» al revertir.", ex);
+                    }
                 }
             }
 
-            Restore(upstreamGuid, upstreamName, upstreamWasSharing);
-            Restore(downstreamGuid, downstreamName, downstreamWasSharing);
+            // Fase 2: reactivar con su tipo original las que
+            // compartían antes del intento.
+            connections = manager.Enumerate();
+            foreach (var target in targets)
+            {
+                if (target.Original is not { Enabled: true } original)
+                    continue;
+                IcsConnection? conn = Find(connections, target.Guid, target.Name);
+                if (conn is null || conn.Info.SharingEnabled)
+                    continue;
+                int type = original.Type ?? target.FallbackType;
+                if (original.Type is null)
+                {
+                    log.Warn(
+                        $"«{conn.Info.Name}» compartía antes del intento " +
+                        "pero Windows no dejó leer su tipo; se reactiva " +
+                        $"con el tipo {type} de su rol como mejor esfuerzo.");
+                }
+                log.Info(
+                    $"Restaurando ICS en «{conn.Info.Name}» con su tipo " +
+                    $"original ({type}) tras el fallo de activación.");
+                try { manager.EnableSharing(conn, type); }
+                catch (Exception ex)
+                {
+                    log.Error(
+                        $"No se pudo restaurar ICS en «{conn.Info.Name}» " +
+                        $"(tipo {type}) tras el fallo de activación; " +
+                        "puedes reactivarlo a mano en las propiedades " +
+                        "de la conexión > Uso compartido.", ex);
+                }
+            }
+
+            // Verificación final contra el original capturado.
+            connections = manager.Enumerate();
+            foreach (var target in targets)
+            {
+                if (target.Original is not { } original)
+                    continue;
+                IcsConnection? conn = Find(connections, target.Guid, target.Name);
+                bool ok = original.Enabled
+                    ? conn is { Info.SharingEnabled: true }
+                      && (original.Type is null
+                          || conn.SharingType == original.Type)
+                    : conn is null || !conn.Info.SharingEnabled;
+                if (!ok)
+                {
+                    log.Error(
+                        $"La reversión de ICS en «{target.Name}» no " +
+                        $"dejó el estado original: ahora está " +
+                        $"{DescribeState(conn)} y antes " +
+                        $"{(original.Enabled ? $"compartía (tipo {original.Type?.ToString() ?? "?"})" : "no compartía")}. " +
+                        "Revisa el uso compartido de esa conexión a mano.");
+                }
+            }
         }
         catch (Exception ex)
         {

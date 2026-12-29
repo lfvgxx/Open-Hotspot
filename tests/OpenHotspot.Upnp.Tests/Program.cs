@@ -612,6 +612,207 @@ UpnpSoapResponse Add(UpnpIgdProtocol igd, string from, string proto,
         "A-09: carrera AddPortMapping vs Stop() deja cero mapeos (5 vueltas)");
 }
 
+{
+    // B-04: NewExternalPort=0 no revalidaba el puerto asignado.
+    // El asignado debe cumplir rango/reservados/HTTP/SSDP igual
+    // que uno pedido; si no, se rechaza y no queda mapeo.
+    (NatEngine Nat, UpnpIgdProtocol Igd) NewCustom(
+        ushort natStart = 32768, ushort natEnd = 49151,
+        int httpPort = 5000, int ssdpPort = 1900,
+        ushort minExternal = 1024, ushort maxExternal = 49151)
+    {
+        var nat = new NatEngine(new NatOptions
+        {
+            ExternalAddress = IPAddress.Parse(Ext),
+            InternalNetworkCidr = "192.168.138.0/24",
+            PreserveExternalPort = false,
+            PortRangeStart = natStart,
+            PortRangeEnd = natEnd,
+        }, () => now);
+        var igd = new UpnpIgdProtocol(new UpnpIgdOptions
+        {
+            GatewayAddress = IPAddress.Parse(Gateway),
+            ExternalAddress = IPAddress.Parse(Ext),
+            InternalNetworkCidr = "192.168.138.0/24",
+            Nat = nat,
+            DeviceUuid = "11111111-2222-3333-4444-555555555555",
+            HttpPort = httpPort,
+            SsdpPort = ssdpPort,
+            MinExternalPort = minExternal,
+            MaxExternalPort = maxExternal,
+            Clock = () => now,
+        });
+        return (nat, igd);
+    }
+
+    // Asignado valido: interno 3074 fuera del rango NAT, el motor
+    // asigna del rango dedicado y el mapeo queda.
+    var (natOk, igdOk) = NewCustom();
+    Check(Add(igdOk, Xbox, "UDP", 0, 3074, Xbox).HttpStatusCode == 200
+        && natOk.ListExplicitMappings().Count == 1
+        && natOk.ListExplicitMappings()[0].ExternalPort
+            is >= 32768 and <= 49151,
+        "B-04: external 0 con asignado valido crea el mapeo");
+    // Y el 3074 explicito de la Xbox sigue intacto.
+    Check(Add(igdOk, Xbox, "UDP", 3074, 3074, Xbox).HttpStatusCode == 200,
+        "B-04: AddPortMapping UDP 3074 explicito sigue aceptado");
+
+    // HttpPort personalizado dentro del rango NAT: interno =
+    // HttpPort, el motor lo preserva como asignado -> rechazado.
+    var (natHttp, igdHttp) = NewCustom(httpPort: 40000);
+    var httpClash = Add(igdHttp, Xbox, "TCP", 0, 40000, Xbox);
+    Check(httpClash.HttpStatusCode == 500
+        && natHttp.ListExplicitMappings().Count == 0,
+        "B-04: asignado = HttpPort personalizado rechazado sin mapeo");
+
+    // SsdpPort personalizado dentro del rango NAT: idem.
+    var (natSsdp, igdSsdp) = NewCustom(ssdpPort: 40001);
+    Check(Add(igdSsdp, Xbox, "UDP", 0, 40001, Xbox).HttpStatusCode == 500
+        && natSsdp.ListExplicitMappings().Count == 0,
+        "B-04: asignado = SsdpPort personalizado rechazado sin mapeo");
+
+    // Reservado del host: cursor del motor sobre 5000 (HTTP del
+    // IGD/reservado) al asignar para un interno fuera de rango.
+    var (natReserved, igdReserved) = NewCustom(natStart: 5000, natEnd: 5010);
+    Check(Add(igdReserved, Xbox, "UDP", 0, 60000, Xbox)
+            .HttpStatusCode == 500
+        && natReserved.ListExplicitMappings().Count == 0,
+        "B-04: asignado reservado (5000) rechazado sin mapeo");
+
+    // Fuera del rango mapeable configurado: asignado preservado
+    // por debajo de MinExternalPort / por encima de MaxExternalPort.
+    var (natLow, igdLow) = NewCustom(minExternal: 40000);
+    Check(Add(igdLow, Xbox, "UDP", 0, 35000, Xbox).HttpStatusCode == 500
+        && natLow.ListExplicitMappings().Count == 0,
+        "B-04: asignado bajo MinExternalPort rechazado sin mapeo");
+    var (natHigh, igdHigh) = NewCustom(maxExternal: 40000);
+    Check(Add(igdHigh, Xbox, "UDP", 0, 45000, Xbox).HttpStatusCode == 500
+        && natHigh.ListExplicitMappings().Count == 0,
+        "B-04: asignado sobre MaxExternalPort rechazado sin mapeo");
+}
+{
+    // B-03: cuota HTTP simultanea por IP. Cuatro conexiones lentas
+    // (cabecera incompleta) de una IP se admiten; la quinta se
+    // cierra al aceptar sin ocupar hueco global, y al liberar una
+    // el servidor vuelve a atender a esa IP.
+    var nat = new NatEngine(new NatOptions
+    {
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        PreserveExternalPort = false,
+        PortRangeStart = 32768,
+        PortRangeEnd = 49151,
+    });
+    int httpPort = FreeTcpPort();
+    using var server = new UpnpIgdServer(new UpnpIgdOptions
+    {
+        GatewayAddress = IPAddress.Loopback,
+        AllowGatewayAsClientForTests = true,
+        ExternalAddress = IPAddress.Parse(Ext),
+        InternalNetworkCidr = "127.0.0.0/8",
+        Nat = nat,
+        HttpPort = httpPort,
+        SsdpPort = FreeUdpPort(),
+    });
+    server.Start();
+    var slow = new List<TcpClient>();
+    try
+    {
+        // Sonda: en la VM de desarrollo la politica de red bloquea
+        // TCP incluso a loopback (ver tramo de servidor arriba);
+        // ahi este bloque se salta con aviso. En la PC de Leo la
+        // sonda responde y la cuota se prueba entera.
+        using (var probe = new HttpClient(
+                   new HttpClientHandler { UseProxy = false })
+               { Timeout = TimeSpan.FromSeconds(5) })
+        {
+            await probe.GetStringAsync(
+                $"http://127.0.0.1:{httpPort}" +
+                UpnpIgdProtocol.DescriptionPath);
+        }
+        await Task.Delay(250); // que la sonda libere su cuota
+        for (int i = 0; i < 4; i++)
+        {
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, httpPort);
+            // Cabecera incompleta: slowloris.
+            await client.GetStream().WriteAsync(
+                Encoding.ASCII.GetBytes("GET /upnp/desc.xml HTTP/1.1\r\n"));
+            slow.Add(client);
+        }
+        using var fifth = new TcpClient();
+        await fifth.ConnectAsync(IPAddress.Loopback, httpPort);
+        // La quinta debe cerrarse por cuota: leer da 0 o reseteo.
+        bool fifthClosed;
+        try
+        {
+            using var readTimeout = new CancellationTokenSource(
+                TimeSpan.FromSeconds(5));
+            int read = await fifth.GetStream().ReadAsync(
+                new byte[64], readTimeout.Token);
+            fifthClosed = read == 0;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException)
+        {
+            fifthClosed = true;
+        }
+        catch (OperationCanceledException)
+        {
+            fifthClosed = false; // sigue abierta pasado el plazo
+        }
+        Check(fifthClosed,
+            "B-03: quinta conexion simultanea de la misma IP cerrada por cuota");
+        Check(slow.All(c => !c.Client.Poll(0, SelectMode.SelectRead)
+                || c.Client.Available > 0),
+            "B-03: las cuatro conexiones dentro de cuota siguen abiertas");
+
+        // Al cerrar las lentas, la IP recupera su cuota y el HTTP
+        // responde con normalidad.
+        foreach (TcpClient client in slow)
+            client.Dispose();
+        slow.Clear();
+        string? desc = null;
+        for (int attempt = 0; attempt < 20 && desc is null; attempt++)
+        {
+            try
+            {
+                using var http = new HttpClient(
+                    new HttpClientHandler { UseProxy = false })
+                { Timeout = TimeSpan.FromSeconds(2) };
+                desc = await http.GetStringAsync(
+                    $"http://127.0.0.1:{httpPort}" +
+                    UpnpIgdProtocol.DescriptionPath);
+            }
+            catch (HttpRequestException)
+            {
+                await Task.Delay(100);
+            }
+        }
+        Check(desc is not null
+            && desc.Contains(UpnpIgdProtocol.DeviceTypeIgd),
+            "B-03: liberada la cuota, el HTTP UPnP responde de nuevo");
+    }
+    catch (SocketException ex)
+    {
+        Console.WriteLine(
+            "AVISO: tramo B-03 en loopback saltado en esta VM " +
+            $"({ex.Message}); la cuota queda revisada en codigo.");
+    }
+    catch (HttpRequestException ex)
+        when (ex.Message.Contains("Other TCP connections"))
+    {
+        Console.WriteLine(
+            "AVISO: tramo B-03 en loopback saltado en esta VM " +
+            "(politica de red); la cuota queda revisada en codigo.");
+    }
+    finally
+    {
+        foreach (TcpClient client in slow)
+            client.Dispose();
+        server.Stop();
+    }
+}
+
 Console.WriteLine($"UPnP tests: {passed} pasados, {failed} fallados.");
 return failed == 0 ? 0 : 1;
 

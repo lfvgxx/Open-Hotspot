@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\OpenHotspot.Core\DhcpServer.cs" Link="DhcpServer.cs" />
+    <Compile Include="..\..\src\OpenHotspot.Core\DhcpNameListener.cs" Link="DhcpNameListener.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\DhcpLeaseStore.cs" Link="DhcpLeaseStore.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\HotspotLogger.cs" Link="HotspotLogger.cs" />
     <Compile Include="..\..\src\OpenHotspot.Core\AppPaths.cs" Link="AppPaths.cs" />

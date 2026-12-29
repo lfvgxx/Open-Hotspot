@@ -169,6 +169,11 @@ internal sealed class WifiDirectAp
         {
             try { _listener.ConnectionRequested -= OnConnectionRequested; }
             catch { /* best-effort */ }
+            // B-12: cerrar el listener WinRT (IClosable -> IDisposable
+            // en la proyección C#), no solo desuscribirse: si no, el
+            // objeto de escucha Wi-Fi Direct quedaba vivo tras parar.
+            try { ((object)_listener as IDisposable)?.Dispose(); }
+            catch { /* best-effort */ }
             _listener = null;
         }
 
@@ -199,6 +204,8 @@ internal sealed class WifiDirectAp
         try { publisher.StatusChanged -= statusHandler; } catch { /* best-effort */ }
         try { publisher.StatusChanged -= OnPublisherStatusChanged; } catch { /* best-effort */ }
         try { listener.ConnectionRequested -= OnConnectionRequested; } catch { /* best-effort */ }
+        // B-12: cerrar el listener WinRT también en el arranque fallido.
+        try { ((object)listener as IDisposable)?.Dispose(); } catch { /* best-effort */ }
         try { publisher.Stop(); } catch { /* best-effort */ }
     }
 

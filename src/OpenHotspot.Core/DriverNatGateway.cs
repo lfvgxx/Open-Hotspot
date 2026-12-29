@@ -573,31 +573,48 @@ internal sealed class DriverNatGateway : IDisposable
 
     private void RefreshConsumeStatus()
     {
-        // El rango puede haberse quedado ancho tras expirar un mapeo
-        // UPnP bajo: reajustarlo aqui lo estrecha solo.
-        RefreshConsumeRange();
-        // SET_CONSUME con la misma configuracion es idempotente y
-        // devuelve los contadores; no hay IOCTL de solo lectura.
-        try
+        // Todo bajo _consumeRangeGate (M-07): antes el reajuste de
+        // rango iba bajo el gate pero la lectura de
+        // _consumePortRangeStart y este SET_CONSUME iban fuera. Si
+        // RefreshConsumeRange (hilo UPnP) ensanchaba el rango por un
+        // mapeo bajo (3074) entre la lectura y el SET_CONSUME, este
+        // volvia a estrechar el driver con el valor viejo y, como el
+        // campo ya tenia el valor bajo, el siguiente refresco no lo
+        // corregia hasta el periodico de 15 s: el mapeo UPnP bajo
+        // quedaba sin trafico entrante ese tiempo.
+        lock (_consumeRangeGate)
         {
-            _lastConsumeStatus = _driver!.SetConsume(
-                enabled: true,
-                downstreamIfIndex: _config!.Downstream.IfIndex,
-                downstreamNetLuid: _config.Downstream.NetLuid,
-                upstreamIfIndex: _config.Upstream.IfIndex,
-                upstreamNetLuid: _config.Upstream.NetLuid,
-                internalNetwork: NetworkAddress(_config.Gateway),
-                internalMask: IPAddress.Parse("255.255.255.0"),
-                gateway: _config.Gateway,
-                external: _config.ExternalAddress,
-                portRangeStart: _consumePortRangeStart,
-                portRangeEnd: PortRangeEnd);
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
-                                       or IOException)
-        {
-            _log.Warn($"NAT propio: no se pudieron leer los contadores " +
-                      $"de consumo ({ex.Message}).");
+            if (!_running || _driver is null || _config is null)
+                return;
+            // El rango puede haberse quedado ancho tras expirar un
+            // mapeo UPnP bajo: reajustarlo aqui lo estrecha solo.
+            RefreshConsumeRangeLocked();
+            // SET_CONSUME con la misma configuracion es idempotente
+            // y devuelve los contadores; no hay IOCTL de solo
+            // lectura. Se reaplica el rango vigente leido bajo el
+            // mismo gate, nunca uno ya superado.
+            try
+            {
+                _lastConsumeStatus = _driver.SetConsume(
+                    enabled: true,
+                    downstreamIfIndex: _config.Downstream.IfIndex,
+                    downstreamNetLuid: _config.Downstream.NetLuid,
+                    upstreamIfIndex: _config.Upstream.IfIndex,
+                    upstreamNetLuid: _config.Upstream.NetLuid,
+                    internalNetwork: NetworkAddress(_config.Gateway),
+                    internalMask: IPAddress.Parse("255.255.255.0"),
+                    gateway: _config.Gateway,
+                    external: _config.ExternalAddress,
+                    portRangeStart: _consumePortRangeStart,
+                    portRangeEnd: PortRangeEnd);
+            }
+            catch (Exception ex) when (
+                ex is System.ComponentModel.Win32Exception
+                    or IOException)
+            {
+                _log.Warn($"NAT propio: no se pudieron leer los " +
+                          $"contadores de consumo ({ex.Message}).");
+            }
         }
     }
 

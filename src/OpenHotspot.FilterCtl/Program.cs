@@ -344,6 +344,18 @@ internal static class Program
                    DateTimeOffset.Now < deadline &&
                    shown < maxPackets)
             {
+                // M-16: sin lease (--force) el NAT podria arrancar a
+                // mitad de captura; si aparece, abortar en vez de
+                // seguir robando paquetes ya consumidos. Con lease
+                // retenido esto nunca salta.
+                if (NatActiveGuard.NatBecameActive())
+                {
+                    Console.WriteLine(
+                        "AVISO: el NAT propio acaba de arrancar; se " +
+                        "aborta la captura para no robar paquetes a " +
+                        "los clientes.");
+                    break;
+                }
                 CaptureBatch batch = device.ReadCapture();
                 status = batch.Status;
                 foreach (CapturedPacket packet in batch.Packets)
@@ -378,7 +390,9 @@ internal static class Program
                 }
             }
             // Último drenaje antes de apagar: apagar descarta la cola.
-            if (shown < maxPackets)
+            // Sin drenar si el NAT arrancó entretanto (M-16): esos
+            // registros ya son del bucle NAT.
+            if (shown < maxPackets && !NatActiveGuard.NatBecameActive())
             {
                 CaptureBatch batch = device.ReadCapture();
                 status = batch.Status;
@@ -404,7 +418,14 @@ internal static class Program
         {
             try
             {
-                status = device.SetCapture(enabled: false);
+                // M-16: nunca apagar la captura si el NAT arrancó
+                // después (sin lease, --force); con lease, apaga y
+                // libera la reserva en ese orden.
+                if (NatActiveGuard.TurnOffCaptureIfSafe(device)
+                    is { } offStatus)
+                {
+                    status = offStatus;
+                }
             }
             catch (FilterException ex)
             {
@@ -583,6 +604,15 @@ internal static class Program
             while (DateTimeOffset.Now < deadline &&
                    !(sawArp && sawUp))
             {
+                // M-16: si el NAT arrancó entretanto (sin lease,
+                // --force), dejar de drenar su cola.
+                if (NatActiveGuard.NatBecameActive())
+                {
+                    Console.WriteLine(
+                        "AVISO: el NAT propio acaba de arrancar; se " +
+                        "deja de leer la cola de captura.");
+                    break;
+                }
                 CaptureBatch batch = device.ReadCapture();
                 foreach (CapturedPacket packet in batch.Packets)
                 {
@@ -642,7 +672,9 @@ internal static class Program
         }
         finally
         {
-            try { device.SetCapture(enabled: false); }
+            // M-16: no apagar la captura si el NAT arrancó después
+            // (sin lease, --force); con lease apaga y libera.
+            try { NatActiveGuard.TurnOffCaptureIfSafe(device); }
             catch (FilterException) { /* se apaga sola al cerrar */ }
         }
     }

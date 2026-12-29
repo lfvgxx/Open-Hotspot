@@ -15,11 +15,14 @@
 //    procesarlo seria un bucle.
 //  - RX en el adaptador del AP (downstream), IPv4 de un cliente
 //    legitimo (IP interna que no sea red/broadcast/gateway y MAC
-//    origen unicast no cero, sin impersonar a un cliente sembrado
-//    por DHCP) y destino fuera de la red interna y no
-//    multicast/broadcast: salida de cliente -> NAT outbound. Una
-//    salida con origen ilegitimo se descarta contada, nunca se
-//    traduce (anti-spoofing, auditoria A-08).
+//    origen unicast no cero, sin impersonar a un cliente conocido:
+//    sembrado por DHCP o aprendido antes por captura) y destino
+//    fuera de la red interna y no multicast/broadcast: salida de
+//    cliente -> NAT outbound. Una salida con origen ilegitimo se
+//    descarta contada, nunca se traduce (anti-spoofing, auditorias
+//    A-08/M-05). La tabla IP->MAC solo cambia de MAC desde una
+//    concesion DHCP autoritativa (LearnClient); el trafico de
+//    cliente/ARP solo aprende IPs nuevas, nunca sobrescribe.
 //    Si el NAT marca hairpinning, la trama vuelve por el AP; si no,
 //    sale por el upstream con MAC destino = siguiente salto.
 //  - RX en el upstream, IPv4 con destino = IP externa y puerto (o
@@ -168,7 +171,9 @@ public sealed class NatFrameRouter
     private readonly Dictionary<uint, byte[]> _clientMacs = new();
     // MAC sembradas desde concesiones DHCP: autoritativas. Una trama
     // con esa IP pero otra MAC es spoofing y no debe envenenar la
-    // tabla ni crear mapeos impersonando al cliente.
+    // tabla ni crear mapeos impersonando al cliente. Lo mismo vale
+    // para una MAC aprendida por captura (M-05): la primera vista
+    // manda hasta que una concesion DHCP autoritativa la cambie.
     private readonly HashSet<uint> _seededClients = new();
 
     private ushort _inboundPortRangeStart;
@@ -253,9 +258,13 @@ public sealed class NatFrameRouter
     }
 
     /// <summary>
-    /// Siembra la MAC de un cliente (p. ej. desde una concesion DHCP),
-    /// para poder entregarle respuestas aunque aun no hayamos visto
-    /// una trama suya por captura.
+    /// Siembra la MAC de un cliente desde una concesion DHCP
+    /// autoritativa, para poder entregarle respuestas aunque aun no
+    /// hayamos visto una trama suya por captura. Es la UNICA via que
+    /// puede cambiar la MAC de una IP ya conocida (M-05): quien
+    /// integra debe llamarla al conceder/renovar y al arrancar con
+    /// las concesiones activas recuperadas. El trafico de cliente y
+    /// el ARP solo aprenden IPs nuevas.
     /// </summary>
     public void LearnClient(IPAddress ip, byte[] mac)
     {
@@ -263,8 +272,7 @@ public sealed class NatFrameRouter
         lock (_gate)
         {
             uint ipValue = ToUInt(ip);
-            LearnClientLocked(ipValue, mac);
-            if (_clientMacs.ContainsKey(ipValue))
+            if (LearnClientLocked(ipValue, mac, authoritative: true))
                 _seededClients.Add(ipValue);
         }
     }
@@ -339,12 +347,15 @@ public sealed class NatFrameRouter
             && (srcMac[0] & 1) == 0 // MAC origen unicast
             && (srcMac[0] | srcMac[1] | srcMac[2]
                 | srcMac[3] | srcMac[4] | srcMac[5]) != 0; // ni MAC cero
-        bool spoofedSeededClient = srcIsClient
-            && _seededClients.Contains(ip.SrcIp)
-            && _clientMacs.TryGetValue(ip.SrcIp, out byte[]? seededMac)
-            && !seededMac.AsSpan().SequenceEqual(srcMac);
-        if (srcIsClient && !spoofedSeededClient)
-            LearnClientLocked(ip.SrcIp, srcMac);
+        // Impersonacion de un cliente ya conocido, sembrado por DHCP
+        // o solo aprendido por captura (M-05): antes, para el no
+        // sembrado, LearnClientLocked sobrescribia la MAC y las
+        // respuestas/hairpin de la victima iban al atacante.
+        bool spoofedKnownClient = srcIsClient
+            && _clientMacs.TryGetValue(ip.SrcIp, out byte[]? knownMac)
+            && !knownMac.AsSpan().SequenceEqual(srcMac);
+        if (srcIsClient && !spoofedKnownClient)
+            LearnClientLocked(ip.SrcIp, srcMac, authoritative: false);
 
         bool dstInternal = (ip.DstIp & _internalMask) == _internalNetwork;
         bool dstMulticast = (ip.DstIp >> 28) == 0xE;
@@ -358,12 +369,12 @@ public sealed class NatFrameRouter
             _stats.IgnoredLocal++;
             return RouteDecision.Ignore(RouteDecisionKind.IgnoreLocalTraffic);
         }
-        if (!srcIsClient || spoofedSeededClient)
+        if (!srcIsClient || spoofedKnownClient)
         {
             // Salida (o hairpin) que no viene de un cliente legitimo:
             // MAC origen multicast/broadcast/cero, IP de red,
             // broadcast o gateway, origen ajeno, o impersonacion de
-            // un cliente sembrado por DHCP. Antes esto solo se
+            // un cliente conocido (sembrado o aprendido). Antes esto solo se
             // rechazaba si srcIsClient era verdadero, asi que una MAC
             // multicast/broadcast (o la IP de red/broadcast) eludia
             // el anti-spoofing y se traducia a nombre de la victima
@@ -488,18 +499,35 @@ public sealed class NatFrameRouter
         return port >= _inboundPortRangeStart && port <= _inboundPortRangeEnd;
     }
 
-    private void LearnClientLocked(uint ip, byte[] mac)
+    /// <summary>
+    /// Aprende IP->MAC. Sin autoridad (trafico de cliente o ARP)
+    /// solo aprende IPs nuevas: una IP ya conocida con otra MAC NO
+    /// se sobrescribe (M-05), la primera MAC vista manda. Solo una
+    /// concesion DHCP autoritativa (<paramref name="authoritative"/>)
+    /// puede cambiarla, p. ej. al reasignar la IP a otro cliente.
+    /// Devuelve si la tabla quedo con esa MAC para esa IP.
+    /// </summary>
+    private bool LearnClientLocked(uint ip, byte[] mac, bool authoritative)
     {
         // Nunca aprender una MAC no unicast o cero: envenenaria la
         // entrega de respuestas (defensa en profundidad; los
         // llamadores ya lo filtran).
         if ((mac[0] & 1) != 0
             || (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
-            return;
-        if (_clientMacs.Count >= MaxLearnedClients
-            && !_clientMacs.ContainsKey(ip))
-            return; // acotado: no crecer sin limite por spoofing
+            return false;
+        if (_clientMacs.TryGetValue(ip, out byte[]? known))
+        {
+            if (known.AsSpan().SequenceEqual(mac))
+                return true;
+            if (!authoritative)
+                return false; // no envenenar una IP ya conocida
+            _clientMacs[ip] = (byte[])mac.Clone();
+            return true;
+        }
+        if (_clientMacs.Count >= MaxLearnedClients)
+            return false; // acotado: no crecer sin limite por spoofing
         _clientMacs[ip] = (byte[])mac.Clone();
+        return true;
     }
 
     private void LearnFromArpLocked(byte[] frame, int arpOffset, byte[] srcMac)
@@ -523,10 +551,9 @@ public sealed class NatFrameRouter
             || spa == _internalNetwork
             || spa == (_internalNetwork | ~_internalMask))
             return;
-        if (_clientMacs.TryGetValue(spa, out byte[]? known)
-            && !known.AsSpan().SequenceEqual(srcMac))
-            return;
-        LearnClientLocked(spa, srcMac);
+        // Sin autoridad: LearnClientLocked no sobrescribe una IP
+        // ya conocida con otra MAC (M-05, igual que el trafico IP).
+        LearnClientLocked(spa, srcMac, authoritative: false);
     }
 
     private static byte[] BuildFrame(byte[] dstMac, byte[] srcMac, byte[] ipPacket)

@@ -61,6 +61,17 @@ internal sealed class FilterDevice : IDisposable
 
     private readonly SafeFileHandle _handle;
 
+    // Buffer de READ_CAPTURE reutilizable (M-15): antes cada sondeo
+    // asignaba 256 KiB en el LOH (nat-dry-run sondea cada 20 ms:
+    // ~12,5 MiB/s de basura). CaptureParser copia los datos de cada
+    // paquete (ToArray), así que el CaptureBatch devuelto no retiene
+    // este buffer y puede reutilizarse en la siguiente lectura. El
+    // lock serializa lecturas concurrentes sobre el mismo buffer
+    // (los llamantes actuales son de un solo hilo, pero el buffer
+    // compartido no debe depender de eso).
+    private readonly object _captureGate = new();
+    private byte[]? _captureBuffer;
+
     private FilterDevice(SafeFileHandle handle) => _handle = handle;
 
     public static FilterDevice Open()
@@ -137,13 +148,29 @@ internal sealed class FilterDevice : IDisposable
         return InjectStatus.Parse(buffer, returned);
     }
 
-    /// <summary>Drena la cola de captura (registros completos).</summary>
+    /// <summary>
+    /// Drena la cola de captura (registros completos). Reutiliza un
+    /// buffer persistente de 256 KiB (M-15) y parsea solo los
+    /// bytesReturned de esta lectura; el lote devuelto lleva copias
+    /// propias de cada paquete, no vistas sobre el buffer.
+    /// </summary>
     public CaptureBatch ReadCapture()
     {
-        var buffer = new byte[Contract.CaptureReadBufferSize];
-        int returned = IoControl(
-            Contract.IoctlReadCapture, Contract.NewRequestBuffer(), buffer);
-        return CaptureParser.Parse(buffer, returned);
+        lock (_captureGate)
+        {
+            byte[] buffer = _captureBuffer ??=
+                new byte[Contract.CaptureReadBufferSize];
+            int returned = IoControl(
+                Contract.IoctlReadCapture, Contract.NewRequestBuffer(), buffer);
+            if (returned < 0 || returned > buffer.Length)
+            {
+                throw new FilterException(FilterErrorKind.Incompatible,
+                    $"READ_CAPTURE devolvió {returned} bytes con un " +
+                    $"buffer de {buffer.Length}.");
+            }
+            return CaptureParser.Parse(
+                buffer.AsSpan(0, returned), returned);
+        }
     }
 
     /// <summary>

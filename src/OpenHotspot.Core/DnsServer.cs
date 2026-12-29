@@ -40,6 +40,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace OpenHotspot.Core;
@@ -1232,7 +1233,11 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
         {
             IPEndPoint upstream = _upstreams[nextUpstream++];
             Interlocked.Increment(ref _upstreamAttempts);
-            ushort upstreamId = (ushort)Random.Shared.Next(65536);
+            // ID impredecible (M-06): con Random.Shared un atacante
+            // que observe IDs podia predecir el siguiente y forjar
+            // la respuesta upstream si ademas acierta el puerto.
+            ushort upstreamId =
+                (ushort)RandomNumberGenerator.GetInt32(65536);
             byte[] forwarded = (byte[])packet.Clone();
             forwarded[0] = (byte)(upstreamId >> 8);
             forwarded[1] = (byte)upstreamId;
@@ -1531,8 +1536,15 @@ public sealed class DnsServer : IAsyncDisposable, IDisposable
         int questions = ReadU16(packet, 4);
         if (questions == 0)
         {
-            // Algunos upstreams devuelven FORMERR/SERVFAIL sin pregunta.
-            return (flags & 0x000F) != RcodeNoError;
+            // Algunos upstreams devuelven errores sin pregunta, pero
+            // solo se aceptan los que no afirman nada sobre el
+            // nombre (M-06): FORMERR/SERVFAIL/REFUSED. Un NXDOMAIN
+            // o NOERROR sin pregunta coincidente podria ser un
+            // paquete forjado/malformado que casualmente acierta ID
+            // y puerto efimero; para esos se exige QDCOUNT=1 con la
+            // pregunta exacta (abajo).
+            return (flags & 0x000F) is RcodeFormErr
+                or RcodeServFail or RcodeRefused;
         }
 
         if (questions != 1)

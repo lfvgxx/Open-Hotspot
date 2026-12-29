@@ -50,14 +50,15 @@ internal static class ClientNameResolver
     {
         Task<Result?>[] attempts =
         {
-            TryAsync("mDNS", () => QueryPtrMulticastAsync(
+            TryAsync("mDNS", token => QueryPtrMulticastAsync(
                 ipAddress, IPAddress.Parse("224.0.0.251"), 5353,
-                unicastResponse: true, localAddress)),
-            TryAsync("NetBIOS", () => QueryNetBiosAsync(ipAddress)),
-            TryAsync("LLMNR", () => QueryPtrMulticastAsync(
+                unicastResponse: true, localAddress, token)),
+            TryAsync("NetBIOS", token => QueryNetBiosAsync(ipAddress, token)),
+            TryAsync("LLMNR", token => QueryPtrMulticastAsync(
                 ipAddress, IPAddress.Parse("224.0.0.252"), 5355,
-                unicastResponse: false, localAddress)),
-            TryAsync("DNS inverso", () => QueryReverseDnsAsync(ipAddress)),
+                unicastResponse: false, localAddress, token)),
+            TryAsync("DNS inverso",
+                token => QueryReverseDnsAsync(ipAddress, token)),
         };
 
         // Esperar a todos: corren en paralelo y cada uno está acotado por
@@ -67,19 +68,56 @@ internal static class ClientNameResolver
         return results.FirstOrDefault(r => r is not null);
     }
 
-    private static async Task<Result?> TryAsync(
-        string method, Func<Task<string?>> attempt)
+    private static Task<Result?> TryAsync(
+        string method, Func<CancellationToken, Task<string?>> attempt) =>
+        TryAsync(method, attempt, MethodTimeout);
+
+    /// <summary>
+    /// Un intento con timeout cooperativo (B-11): CTS enlazado por
+    /// intento que se pasa al método (socket/DNS lo observan) y
+    /// WaitAsync(timeout, token). Antes era WhenAny con un Task.Delay
+    /// sin token: la tarea perdedora quedaba abandonada sin cancelar
+    /// ni observar (excepciones no observadas y timers vivos). Si aun
+    /// así el método ignora el token, la tarea abandonada se observa
+    /// en una continuación que traga su excepción y dispone el CTS
+    /// cuando por fin termina. Nunca lanza.
+    /// </summary>
+    internal static async Task<Result?> TryAsync(
+        string method, Func<CancellationToken, Task<string?>> attempt,
+        TimeSpan timeout)
     {
+        var cts = new CancellationTokenSource();
+        cts.CancelAfter(timeout);
+        Task<string?>? task = null;
         try
         {
-            Task<string?> task = attempt();
-            Task finished = await Task.WhenAny(
-                task, Task.Delay(MethodTimeout)).ConfigureAwait(false);
-            if (finished != task)
-                return null;
-
-            string? name = Sanitize(await task.ConfigureAwait(false));
+            task = attempt(cts.Token);
+            string? name = Sanitize(
+                await task.WaitAsync(timeout, cts.Token)
+                    .ConfigureAwait(false));
             return name is null ? null : new Result(name, method);
+        }
+        catch (Exception ex) when (
+            ex is TimeoutException or OperationCanceledException)
+        {
+            // Timeout propio: cancelar el intento y observar la tarea
+            // abandonada hasta que termine (sin bloquear al llamante).
+            try { cts.Cancel(); } catch { /* best-effort */ }
+            if (task is not null && !task.IsCompleted)
+            {
+                _ = task.ContinueWith(
+                    static (finished, state) =>
+                    {
+                        _ = finished.Exception; // observada, no unobserved
+                        ((CancellationTokenSource)state!).Dispose();
+                    },
+                    cts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                cts = null!; // lo dispone la continuación
+            }
+            return null;
         }
         catch
         {
@@ -87,15 +125,19 @@ internal static class ClientNameResolver
             // nombre es un extra, jamás un error del hotspot.
             return null;
         }
+        finally
+        {
+            cts?.Dispose();
+        }
     }
 
     // ---- DNS inverso del sistema -------------------------------------------
 
-    private static async Task<string?> QueryReverseDnsAsync(IPAddress ipAddress)
+    private static async Task<string?> QueryReverseDnsAsync(
+        IPAddress ipAddress, CancellationToken token)
     {
-        using var cts = new CancellationTokenSource(MethodTimeout);
         IPHostEntry entry = await Dns.GetHostEntryAsync(
-                ipAddress.ToString(), AddressFamily.InterNetwork, cts.Token)
+                ipAddress.ToString(), AddressFamily.InterNetwork, token)
             .ConfigureAwait(false);
         string host = entry.HostName;
 
@@ -114,7 +156,7 @@ internal static class ClientNameResolver
 
     private static async Task<string?> QueryPtrMulticastAsync(
         IPAddress ipAddress, IPAddress group, int port, bool unicastResponse,
-        IPAddress? localAddress)
+        IPAddress? localAddress, CancellationToken token)
     {
         byte[] query = BuildPtrQuery(ipAddress, unicastResponse);
         using var udp = localAddress is null
@@ -127,13 +169,12 @@ internal static class ClientNameResolver
         // defecto sea el upstream (p. ej. USB tethering). La respuesta
         // unicast (bit QU en mDNS, unicast siempre en LLMNR) vuelve a este
         // puerto efímero.
-        await udp.SendAsync(query, new IPEndPoint(group, port))
+        await udp.SendAsync(query, new IPEndPoint(group, port), token)
             .ConfigureAwait(false);
 
-        using var cts = new CancellationTokenSource(MethodTimeout);
         while (true)
         {
-            UdpReceiveResult received = await udp.ReceiveAsync(cts.Token)
+            UdpReceiveResult received = await udp.ReceiveAsync(token)
                 .ConfigureAwait(false);
             string? name = ParsePtrResponse(received.Buffer);
             if (name is not null)
@@ -228,15 +269,15 @@ internal static class ClientNameResolver
 
     // ---- NetBIOS NBSTAT ------------------------------------------------------
 
-    private static async Task<string?> QueryNetBiosAsync(IPAddress ipAddress)
+    private static async Task<string?> QueryNetBiosAsync(
+        IPAddress ipAddress, CancellationToken token)
     {
         byte[] query = BuildNbstatQuery();
         using var udp = new UdpClient(AddressFamily.InterNetwork);
         udp.Connect(ipAddress, 137);
-        await udp.SendAsync(query).ConfigureAwait(false);
+        await udp.SendAsync(query, token).ConfigureAwait(false);
 
-        using var cts = new CancellationTokenSource(MethodTimeout);
-        UdpReceiveResult received = await udp.ReceiveAsync(cts.Token)
+        UdpReceiveResult received = await udp.ReceiveAsync(token)
             .ConfigureAwait(false);
         return ParseNbstatResponse(received.Buffer);
     }

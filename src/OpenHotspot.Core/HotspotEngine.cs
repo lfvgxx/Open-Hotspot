@@ -819,12 +819,19 @@ public sealed class HotspotEngine : IDisposable, IAsyncDisposable
         }
         try
         {
+            // B-12: el retorno temprano también exige no deber una
+            // restauración de SharedAccess ni poseer el runtime
+            // state; si una parada anterior dejó esos flags (p. ej.
+            // SharedAccess no rearrancó), esta parada reintenta la
+            // limpieza en vez de darla por hecha.
             if (_state == HotspotState.Detenido
                 && _wifiAp is null
                 && _icsActivation is null
                 && _ownNetworkState is null
                 && _dhcpServer is null
-                && _dnsServer is null)
+                && _dnsServer is null
+                && !_stoppedSharedAccess
+                && !_ownsRuntimeState)
             {
                 return;
             }
@@ -1784,24 +1791,45 @@ public sealed class HotspotEngine : IDisposable, IAsyncDisposable
     {
         if (!_stoppedSharedAccess)
             return;
-        _stoppedSharedAccess = false;
-        bool started = await Task.Run(() => SharedAccessService.Start(_log))
-            .ConfigureAwait(false);
-        if (started)
+
+        // B-12: el flag solo se limpia al éxito. Antes se ponía a
+        // false antes de intentar y un fallo dejaba SharedAccess
+        // parado sin que ninguna parada posterior lo reintentara.
+        // Reintentos acotados aquí (Start ya espera hasta 15 s a
+        // que conste RUNNING) y, si aun así falla, el flag queda
+        // puesto: la siguiente parada entra por el retorno temprano
+        // corregido y lo vuelve a intentar.
+        const int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            _log.Info("Red propia: SharedAccess restaurado.");
+            bool started = await Task.Run(
+                () => SharedAccessService.Start(_log))
+                .ConfigureAwait(false);
+            if (started)
+            {
+                _stoppedSharedAccess = false;
+                _log.Info("Red propia: SharedAccess restaurado.");
+                return;
+            }
+            if (attempt < maxAttempts)
+            {
+                _log.Warn(
+                    $"Red propia: SharedAccess no rearrancó " +
+                    $"(intento {attempt}/{maxAttempts}); reintentando...");
+                await Task.Delay(TimeSpan.FromSeconds(2))
+                    .ConfigureAwait(false);
+            }
         }
-        else
-        {
-            RaiseWarning(new DiagnosticWarning(
-                "SharedAccessRestoreFailed",
-                "No se pudo volver a arrancar el servicio SharedAccess (ICS) " +
-                "tras la sesión de red propia. Sin él no funcionarán el modo " +
-                "ICS ni el hotspot móvil de Windows: arráncalo a mano en " +
-                "services.msc («Conexión compartida a Internet (ICS)») o con " +
-                "«sc.exe start SharedAccess» como administrador.",
-                IsBlocking: false));
-        }
+
+        RaiseWarning(new DiagnosticWarning(
+            "SharedAccessRestoreFailed",
+            "No se pudo volver a arrancar el servicio SharedAccess (ICS) " +
+            "tras la sesión de red propia. Sin él no funcionarán el modo " +
+            "ICS ni el hotspot móvil de Windows: arráncalo a mano en " +
+            "services.msc («Conexión compartida a Internet (ICS)») o con " +
+            "«sc.exe start SharedAccess» como administrador. Se " +
+            "reintentará en la próxima parada del hotspot.",
+            IsBlocking: false));
     }
 
     private OwnNetworkDnsStatus SnapshotDnsStatus(DnsServer dns, bool running) =>
